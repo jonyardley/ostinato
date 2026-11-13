@@ -63,7 +63,8 @@ item's link.
 
 Fields marked optional may be left out. An empty list is left out rather
 than written as `[]`, and an empty `caps` is left out rather than written
-as `{}`; a reader takes a missing list as empty.
+as `{}`; a reader takes a missing list as empty. A list of sessions
+names each session once, with no spaces in an id.
 
 ### run_started
 
@@ -178,7 +179,8 @@ them on; they are never an error. `osti write` adds one with
   change that would make a version 1 reader misread a line does.
 - **A torn line** is one a writer did not finish: the last line, when it
   has no newline and is not a whole JSON object, or any line that stops in
-  the middle of a JSON value. Readers skip it. Before appending, `osti
+  the middle of a JSON value or of a character. Readers skip it, wherever
+  it is, and `osti check` lists it without failing. Before appending, `osti
   write` finishes a file that does not end in a newline by adding one, so a
   torn line stays torn rather than running into the next line.
 - **Anything else that does not match this page**, such as a known event

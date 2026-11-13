@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ostinato_github::IssueRef;
-use ostinato_price::SessionQuery;
+use ostinato_price::{PriceError, SessionCost, SessionQuery};
 use ostinato_record::{Event, KNOWN_FIELDS, Line, Outcome};
 use serde_json::{Map, Value};
 
@@ -319,13 +319,18 @@ fn cost(
     if no_price {
         return None;
     }
-    given.or_else(|| price(sessions, cwd))
+    given.or_else(|| price(sessions, cwd, ostinato_price::price_session))
 }
 
-/// The total cost of the sessions at API prices, rounded to four decimal
-/// places, or `None` when there are none, any one cannot be priced for any
-/// reason, or any one used a model with no price: never a partial sum.
-fn price(sessions: &[String], cwd: Option<&Path>) -> Option<f64> {
+/// The total cost of the sessions at API prices from `price_session`,
+/// rounded to four decimal places, or `None` when there are none, any one
+/// cannot be priced for any reason, or any one used a model with no price:
+/// never a partial sum.
+fn price(
+    sessions: &[String],
+    cwd: Option<&Path>,
+    price_session: impl Fn(&SessionQuery) -> Result<SessionCost, PriceError>,
+) -> Option<f64> {
     if sessions.is_empty() {
         return None;
     }
@@ -335,7 +340,7 @@ fn price(sessions: &[String], cwd: Option<&Path>) -> Option<f64> {
         if let Some(cwd) = cwd {
             query = query.with_cwd(cwd);
         }
-        let cost = ostinato_price::price_session(&query).ok()?;
+        let cost = price_session(&query).ok()?;
         if !cost.unknown_models.is_empty() {
             return None;
         }
@@ -376,4 +381,107 @@ fn read_body(file: &PathBuf) -> Result<String, String> {
     }
     std::fs::read_to_string(file)
         .map_err(|err| format!("could not read the note from {}: {err}", file.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sessions(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    /// A pricer that knows a few sessions by id.
+    fn pricer(query: &SessionQuery) -> Result<SessionCost, PriceError> {
+        let mut cost = SessionCost::default();
+        cost.session_id.clone_from(&query.session_id);
+        match query.session_id.as_str() {
+            "a" => cost.total_usd = 1.234_56,
+            "b" => cost.total_usd = 2.000_04,
+            "c" => cost.total_usd = 0.1,
+            "odd-model" => {
+                cost.total_usd = 5.0;
+                cost.unknown_models.push("claude-unknown".to_owned());
+            }
+            _ => return Err(PriceError::NotBuilt("no such session")),
+        }
+        Ok(cost)
+    }
+
+    #[test]
+    fn sessions_are_summed_and_rounded_to_four_places() {
+        assert_eq!(price(&sessions(&["a", "b"]), None, pricer), Some(3.2346));
+        assert_eq!(price(&sessions(&["c"]), None, pricer), Some(0.1));
+    }
+
+    #[test]
+    fn one_session_that_cannot_be_priced_leaves_the_cost_out() {
+        assert_eq!(price(&sessions(&["a", "missing", "b"]), None, pricer), None);
+    }
+
+    #[test]
+    fn a_model_with_no_price_leaves_the_cost_out() {
+        assert_eq!(price(&sessions(&["a", "odd-model"]), None, pricer), None);
+    }
+
+    #[test]
+    fn no_sessions_means_no_cost_and_no_pricing() {
+        let refuse = |_: &SessionQuery| -> Result<SessionCost, PriceError> {
+            panic!("nothing should be priced")
+        };
+        assert_eq!(price(&[], None, refuse), None);
+    }
+
+    #[test]
+    fn the_working_directory_narrows_each_query() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let record = |query: &SessionQuery| {
+            seen.borrow_mut().push(query.clone());
+            pricer(query)
+        };
+        assert_eq!(
+            price(
+                &sessions(&["a", "c"]),
+                Some(Path::new("/work/tree")),
+                record
+            ),
+            Some(1.3346)
+        );
+        let seen = seen.into_inner();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen.iter()
+                .all(|query| query.cwd.as_deref() == Some(Path::new("/work/tree")))
+        );
+    }
+
+    #[test]
+    fn a_given_cost_or_no_price_wins_over_pricing() {
+        assert_eq!(cost(false, Some(3.25), &sessions(&["a"]), None), Some(3.25));
+        assert_eq!(cost(true, Some(3.25), &sessions(&["a"]), None), None);
+        assert_eq!(cost(true, None, &sessions(&["a"]), None), None);
+    }
+
+    #[test]
+    fn notes_go_to_the_linked_issue_or_the_keys_issue() {
+        assert_eq!(
+            issue_for("jonyardley/intrada", "intrada#2806", None),
+            Ok(IssueRef::new("jonyardley/intrada", 2806))
+        );
+        assert_eq!(
+            issue_for("jonyardley/intrada", "cockpit#12", None),
+            Ok(IssueRef::new("jonyardley/cockpit", 12))
+        );
+        assert_eq!(
+            issue_for(
+                "jonyardley/intrada",
+                "intrada#2806",
+                Some("https://github.com/o/r/pull/7")
+            ),
+            Ok(IssueRef::new("o/r", 7))
+        );
+        for key in ["intrada#x", "intrada#0", "intrada", "intrada#-1"] {
+            assert!(issue_for("jonyardley/intrada", key, None).is_err(), "{key}");
+        }
+    }
 }

@@ -540,7 +540,10 @@ fn validate_known(line: &Line) -> Result<(), String> {
     match &line.event {
         Event::RunStarted { project, caps } => {
             check_project(project)?;
-            for (name, value) in caps {
+            for (index, (name, value)) in caps.iter().enumerate() {
+                if caps.iter().take(index).any(|(earlier, _)| earlier == name) {
+                    return Err(format!("the cap {name} is given twice"));
+                }
                 if !is_field_name(name) {
                     return Err(format!(
                         "the cap name {name:?} must be letters, digits and underscores"
@@ -677,11 +680,18 @@ fn check_attempt(attempt: Option<u32>) -> Result<(), String> {
 }
 
 fn check_sessions(sessions: &[String]) -> Result<(), String> {
-    for session in sessions {
+    for (index, session) in sessions.iter().enumerate() {
         if session.trim().is_empty() || session.chars().any(char::is_whitespace) {
             return Err(format!(
                 "a session id must be text with no spaces, not {session:?}"
             ));
+        }
+        if sessions
+            .iter()
+            .take(index)
+            .any(|earlier| earlier == session)
+        {
+            return Err(format!("the session {session} is named twice"));
         }
     }
     Ok(())
@@ -1046,6 +1056,35 @@ mod tests {
             },
         );
         assert!(blank_session.to_json().is_err());
+        let twice = Line::new(
+            "2026-11-13T14:02:11Z",
+            "r",
+            Event::Draft {
+                item: "a#1".to_owned(),
+                url: None,
+                pr: "a#2".to_owned(),
+                attempt: None,
+                sessions: vec!["s-1".to_owned(), "s-2".to_owned(), "s-1".to_owned()],
+            },
+        );
+        assert!(
+            twice
+                .to_json()
+                .is_err_and(|err| err.contains("named twice"))
+        );
+        let cap_twice = Line::new(
+            "2026-11-13T14:02:11Z",
+            "r",
+            Event::RunStarted {
+                project: "o/r".to_owned(),
+                caps: vec![("issues".to_owned(), 3.0), ("issues".to_owned(), 5.0)],
+            },
+        );
+        assert!(
+            cap_twice
+                .to_json()
+                .is_err_and(|err| err.contains("given twice"))
+        );
     }
 
     #[test]

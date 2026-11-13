@@ -187,7 +187,9 @@ fn scan(path: &Path) -> Result<Vec<(usize, Scanned)>, RecordError> {
     for (index, piece) in pieces.into_iter().enumerate() {
         let unfinished = !ends_in_newline && index + 1 == count;
         let outcome = match std::str::from_utf8(piece) {
-            Err(_) if unfinished => Scanned::Torn,
+            // A write cut short inside a character leaves it unfinished at
+            // the end of the line.
+            Err(err) if unfinished || err.error_len().is_none() => Scanned::Torn,
             Err(_) => Scanned::Invalid("not UTF-8 text".to_owned()),
             Ok(text) if text.trim().is_empty() => Scanned::Invalid("an empty line".to_owned()),
             Ok(text) => match parse_line(text) {
@@ -330,6 +332,23 @@ mod tests {
         let report = check(&path).unwrap();
         assert_eq!(report.torn, vec![2]);
         assert!(report.is_clean());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_torn_inside_a_character_stays_torn_after_the_next_append() {
+        let dir = scratch();
+        let path = dir.join("o__r.jsonl");
+        let mut whole = br#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"parked","item":"a#1","reason":"x","question":"Caf"#.to_vec();
+        whole.extend(b"\xc3\xa9?\"}");
+        let cut = whole.iter().position(|b| *b == 0xc3).unwrap() + 1;
+        std::fs::write(&path, whole.get(..cut).unwrap()).unwrap();
+        assert_eq!(read(&path).unwrap(), Vec::new());
+        append(&path, &stage(0)).unwrap();
+        assert_eq!(read(&path).unwrap(), vec![stage(0)]);
+        let report = check(&path).unwrap();
+        assert_eq!(report.torn, vec![1]);
+        assert!(report.is_clean(), "{report:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
