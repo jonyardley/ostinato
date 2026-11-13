@@ -3,10 +3,15 @@
 "## Review".
 
 "Look at" says what a reviewer should check by hand; "Review" records the
-code review before the owner's. A section counts as empty when it holds only
-an HTML comment, the Claude Code attribution footer, or a placeholder such as
-"Pending." standing in for the real text. Headings inside code fences do not
-end a section. The same shape as the Cockpit's PR description check.
+code review before the owner's. A section counts as filled only when it has
+at least one content line: a line that is not a sub-heading, a code fence,
+punctuation alone, or a placeholder. A placeholder is a line such as
+"Pending.", "TBD" or "Review pending", or any line that starts with
+pending, not run, to be done, tbd or todo, so "Pending review by Opus" and
+"Not run yet" hold a section's place without filling it. HTML comments and
+the Claude Code attribution footer are ignored, and headings inside code
+fences do not end a section. The same shape as the Cockpit's PR description
+check.
 
 Three ways to run it:
   in CI, it reads the event GitHub hands the job (GITHUB_EVENT_PATH);
@@ -42,23 +47,50 @@ PLACEHOLDERS = {
     "reviewpending",
     "pendingreview",
     "notyet",
+    "notrun",
+    "notrunyet",
+    "tobedone",
 }
+
+# A line that opens with one of these is a placeholder whatever follows, so
+# "Pending: high level code review" does not count as a review. Leading list
+# markers, quotes, emphasis and numbering are stripped first.
+PLACEHOLDER_START = re.compile(
+    r"^(?:pending|not\s+run|to\s+be\s+done|tbd|to\s*-?\s*do)\b", re.IGNORECASE
+)
+LEADING_MARKUP = re.compile(r"^[\s\d\-*+>#.()\[\]_`~|:]*")
 
 
 def _letters(line: str) -> str:
     return "".join(ch for ch in line if ch.isalpha()).lower()
 
 
-def is_placeholder(text: str) -> bool:
-    """True when every line with letters is a placeholder or a sub-heading,
-    and at least one is a placeholder."""
-    words = [
-        _letters(line)
-        for line in text.split("\n")
-        if not SUB_HEADING.match(line)
-    ]
-    words = [w for w in words if w]
-    return bool(words) and all(w in PLACEHOLDERS for w in words)
+def is_placeholder_line(line: str) -> bool:
+    """True when the line only holds a section's place."""
+    if _letters(line) in PLACEHOLDERS:
+        return True
+    return bool(PLACEHOLDER_START.match(LEADING_MARKUP.sub("", line)))
+
+
+def is_content_line(line: str, fenced: bool = False) -> bool:
+    """True when the line says something: not a fence, punctuation alone or
+    a placeholder, and outside a code fence not a sub-heading either."""
+    if FENCE.match(line) or (not fenced and SUB_HEADING.match(line)):
+        return False
+    if not any(ch.isalnum() for ch in line):
+        return False
+    return not is_placeholder_line(line)
+
+
+def is_filled(text: str) -> bool:
+    """True when a section's text has at least one content line."""
+    fenced = False
+    for line in text.split("\n"):
+        if FENCE.match(line):
+            fenced = not fenced
+        elif is_content_line(line, fenced):
+            return True
+    return False
 
 
 def _lines(body: str) -> list[tuple[str, bool]]:
@@ -76,7 +108,7 @@ def _lines(body: str) -> list[tuple[str, bool]]:
 
 
 def missing_sections(body: str) -> list[str]:
-    """The required sections that are absent, empty or a placeholder."""
+    """The required sections that are absent, empty or only placeholders."""
     lines = _lines(body)
     missing = []
     for name in REQUIRED:
@@ -90,7 +122,7 @@ def missing_sections(body: str) -> list[str]:
         rest = lines[at + 1 :]
         end = next((i for i, (_, h) in enumerate(rest) if h), len(rest))
         text = "\n".join(t for t, _ in rest[:end])
-        if text.strip() == "" or is_placeholder(text):
+        if not is_filled(text):
             missing.append(name)
     return missing
 

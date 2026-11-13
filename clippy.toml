@@ -1,5 +1,8 @@
-# Tests may unwrap, expect and panic: a failing assertion is the point of a
-# test. Everywhere else the workspace lints deny all three.
+# Tests may unwrap, expect, panic and index: a failing assertion is the
+# point of a test. Everywhere else the workspace lints deny all four. Only
+# `#[test]` functions and `#[cfg(test)]` modules count as tests, so helpers
+# in tests/ return a Result instead (CLAUDE.md).
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

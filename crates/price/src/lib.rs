@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 #[non_exhaustive]
 pub enum PriceError {
     /// Lane B has not built pricing yet. Callers that can do without a cost,
-    /// such as `osti write attempt-ended`, leave the cost out on this error.
+    /// such as `osti write attempt-ended`, leave the cost out on this error
+    /// and on every other.
     #[error("{0} is not built yet")]
     NotBuilt(&'static str),
 }

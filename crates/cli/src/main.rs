@@ -22,8 +22,8 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Add one line to a project's run record, and post the issue note for a
-    /// stage.
-    Write(WriteArgs),
+    /// stage. Boxed, as the largest by far.
+    Write(Box<WriteArgs>),
     /// Price one Claude Code session at API prices and print it as JSON.
     Price(PriceArgs),
     /// Run as a Claude Code `PreToolUse` hook on Bash, reading the event on
@@ -65,6 +65,40 @@ pub struct ItemArgs {
     pub url: Option<String>,
 }
 
+/// Fields no flag names. The format keeps unknown fields, so a loop can
+/// write one before the kit knows it. Given after the event, since clap
+/// would drop values given on both sides of it.
+#[derive(Debug, Args)]
+pub struct FieldArgs {
+    /// A field to add to the line as it is; repeat for each.
+    #[arg(long = "field", value_name = "KEY=VALUE", value_parser = parse_field)]
+    pub fields: Vec<(String, String)>,
+}
+
+/// Which attempt and sessions an event belongs to.
+#[derive(Debug, Args)]
+pub struct AttemptArgs {
+    /// Which attempt at the item, counting from 1.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub attempt: Option<u32>,
+    /// A Claude Code session the attempt ran; repeat for each.
+    #[arg(long = "session", value_name = "ID")]
+    pub sessions: Vec<String>,
+}
+
+/// The issue note an event posts, when it posts one.
+#[derive(Debug, Args)]
+pub struct NoteArgs {
+    /// The note's text in place of the usual one line: a heading such as
+    /// "Ostinato: built", then a summary, the pull request's link and its
+    /// CI state.
+    #[arg(long, value_name = "TEXT", conflicts_with = "body_file")]
+    pub body: Option<String>,
+    /// Read the note's text from this file; "-" reads standard input.
+    #[arg(long, value_name = "PATH")]
+    pub body_file: Option<PathBuf>,
+}
+
 /// One event per subcommand, named as in the record with dashes; the record's
 /// own underscore names work too.
 #[derive(Debug, Subcommand)]
@@ -76,14 +110,20 @@ pub enum WriteEvent {
         /// repeat for each.
         #[arg(long = "cap", value_name = "NAME=VALUE", value_parser = parse_cap)]
         caps: Vec<(String, f64)>,
+        #[command(flatten)]
+        extra: FieldArgs,
     },
     /// The loop picked an item.
     Picked {
         #[command(flatten)]
         item: ItemArgs,
         /// Which attempt at this item, counting from 1.
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         attempt: u32,
+        #[command(flatten)]
+        note: NoteArgs,
+        #[command(flatten)]
+        extra: FieldArgs,
     },
     /// A session finished a stage, such as brief, built, reviewed or qa.
     Stage {
@@ -91,6 +131,12 @@ pub enum WriteEvent {
         stage: String,
         #[command(flatten)]
         item: ItemArgs,
+        #[command(flatten)]
+        attempt: AttemptArgs,
+        #[command(flatten)]
+        note: NoteArgs,
+        #[command(flatten)]
+        extra: FieldArgs,
     },
     /// A session opened a draft pull request.
     Draft {
@@ -99,17 +145,29 @@ pub enum WriteEvent {
         /// The pull request, as a key such as intrada#2848.
         #[arg(long)]
         pr: String,
+        #[command(flatten)]
+        attempt: AttemptArgs,
+        #[command(flatten)]
+        note: NoteArgs,
+        #[command(flatten)]
+        extra: FieldArgs,
     },
     /// The attempt stopped with a question for the owner.
     Parked {
         #[command(flatten)]
         item: ItemArgs,
+        #[command(flatten)]
+        attempt: AttemptArgs,
+        #[command(flatten)]
+        note: NoteArgs,
         /// A short reason code.
         #[arg(long)]
         reason: String,
         /// The question for the owner.
         #[arg(long)]
         question: String,
+        #[command(flatten)]
+        extra: FieldArgs,
     },
     /// An attempt at an item ended; prices its sessions unless a cost is
     /// given.
@@ -121,17 +179,20 @@ pub enum WriteEvent {
         #[arg(long, value_enum)]
         outcome: OutcomeArg,
         /// The cost in US dollars, in place of pricing the sessions.
-        #[arg(long)]
+        #[arg(long, value_parser = parse_usd)]
         cost_usd: Option<f64>,
-        /// A Claude Code session the attempt ran; repeat for each.
-        #[arg(long = "session", value_name = "ID")]
-        sessions: Vec<String>,
+        #[command(flatten)]
+        attempt: AttemptArgs,
+        #[command(flatten)]
+        note: NoteArgs,
         /// The sessions' working directory, to find their transcripts.
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// Leave the cost out rather than pricing the sessions.
         #[arg(long, conflicts_with = "cost_usd")]
         no_price: bool,
+        #[command(flatten)]
+        extra: FieldArgs,
     },
     /// The run ended.
     #[command(alias = "run_ended")]
@@ -139,6 +200,8 @@ pub enum WriteEvent {
         /// How many attempts the run made.
         #[arg(long)]
         attempts: Option<u32>,
+        #[command(flatten)]
+        extra: FieldArgs,
     },
 }
 
@@ -202,11 +265,29 @@ pub struct ReportArgs {
 #[derive(Debug, Args)]
 pub struct CheckArgs {
     /// The project whose record to check, as owner/repo.
-    #[arg(long, env = "OSTINATO_PROJECT", conflicts_with = "file")]
+    #[arg(long, env = "OSTINATO_PROJECT")]
     pub project: Option<String>,
-    /// A record file to check.
+    /// A record file to check. Wins over --project, so a loop session's
+    /// `OSTINATO_PROJECT` does not get in the way.
     #[arg(long)]
     pub file: Option<PathBuf>,
+}
+
+/// Reads a money or cap value: a finite number, zero or more.
+fn parse_amount(text: &str) -> Result<f64, String> {
+    let value = text
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("{text:?} is not a number"))?;
+    if !value.is_finite() || value.is_sign_negative() {
+        return Err(format!("{text:?} must be a finite number, zero or more"));
+    }
+    Ok(value)
+}
+
+/// Reads `--cost-usd`.
+fn parse_usd(text: &str) -> Result<f64, String> {
+    parse_amount(text)
 }
 
 /// Reads `NAME=VALUE` for `--cap`.
@@ -214,14 +295,64 @@ fn parse_cap(text: &str) -> Result<(String, f64), String> {
     let (name, value) = text
         .split_once('=')
         .ok_or_else(|| format!("expected NAME=VALUE, got {text:?}"))?;
-    let value = value
-        .parse::<f64>()
-        .map_err(|_| format!("the value of {name} is not a number: {value:?}"))?;
+    if name.is_empty() {
+        return Err(format!("the cap in {text:?} has no name"));
+    }
+    let value = parse_amount(value).map_err(|err| format!("the value of {name}: {err}"))?;
     Ok((name.to_owned(), value))
+}
+
+/// Reads `KEY=VALUE` for `--field`. The key is a field name: letters,
+/// digits and underscores, not starting with a digit. The value is text;
+/// lane A decides how it is written.
+fn parse_field(text: &str) -> Result<(String, String), String> {
+    let (key, value) = text
+        .split_once('=')
+        .ok_or_else(|| format!("expected KEY=VALUE, got {text:?}"))?;
+    let well_formed = key
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !well_formed {
+        return Err(format!(
+            "the field name {key:?} must be letters, digits and underscores"
+        ));
+    }
+    Ok((key.to_owned(), value.to_owned()))
+}
+
+/// The exit code that makes Claude Code refuse a tool call. It refuses on
+/// no other code, so the guard hook leaves with this on every failure.
+const HOOK_REFUSE: u8 = 2;
+
+/// From here on, a panic refuses the command: it prints why and exits 2,
+/// rather than unwinding to Rust's usual exit code 101, which Claude Code
+/// would take as letting the command through. Exiting inside the hook also
+/// covers a build that aborts on panic.
+fn refuse_on_panic() {
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("osti guard refused this command: it failed unexpectedly. {info}");
+        std::process::exit(i32::from(HOOK_REFUSE));
+    }));
+}
+
+/// The guard hook's exit code: what the guard returned, or 2 for any error.
+fn hook_exit(result: cmd::CmdResult) -> ExitCode {
+    result.unwrap_or_else(|err| {
+        eprintln!("osti guard refused this command: {err}");
+        ExitCode::from(HOOK_REFUSE)
+    })
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::Guard(args) = &cli.command
+        && args.action.is_none()
+    {
+        refuse_on_panic();
+        return hook_exit(cmd::guard::run(args));
+    }
     let result = match cli.command {
         Command::Write(args) => cmd::write::run(&args),
         Command::Price(args) => cmd::price::run(&args),
@@ -243,6 +374,14 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    fn write(args: &[&str]) -> WriteArgs {
+        let cli = Cli::try_parse_from(["osti", "write"].iter().chain(args)).unwrap();
+        let Command::Write(write) = cli.command else {
+            panic!("expected write");
+        };
+        *write
+    }
+
     #[test]
     fn arguments_are_well_formed() {
         Cli::command().debug_assert();
@@ -250,9 +389,7 @@ mod tests {
 
     #[test]
     fn write_stage_parses() {
-        let cli = Cli::try_parse_from([
-            "osti",
-            "write",
+        let args = write(&[
             "--project",
             "jonyardley/intrada",
             "--run",
@@ -261,13 +398,9 @@ mod tests {
             "built",
             "--item",
             "intrada#2806",
-        ])
-        .unwrap();
-        let Command::Write(args) = cli.command else {
-            panic!("expected write");
-        };
+        ]);
         assert_eq!(args.project.as_deref(), Some("jonyardley/intrada"));
-        let WriteEvent::Stage { stage, item } = args.event else {
+        let WriteEvent::Stage { stage, item, .. } = args.event else {
             panic!("expected stage");
         };
         assert_eq!(stage, "built");
@@ -276,9 +409,7 @@ mod tests {
 
     #[test]
     fn write_flags_may_follow_the_event() {
-        let cli = Cli::try_parse_from([
-            "osti",
-            "write",
+        let args = write(&[
             "attempt_ended",
             "--item",
             "intrada#2806",
@@ -290,27 +421,221 @@ mod tests {
             "b",
             "--run",
             "r-1",
-        ])
-        .unwrap();
-        let Command::Write(args) = cli.command else {
-            panic!("expected write");
-        };
+        ]);
         assert_eq!(args.run.as_deref(), Some("r-1"));
         let WriteEvent::AttemptEnded {
-            outcome, sessions, ..
+            outcome, attempt, ..
         } = args.event
         else {
             panic!("expected attempt_ended");
         };
         assert_eq!(outcome, OutcomeArg::Draft);
-        assert_eq!(sessions, ["a", "b"]);
+        assert_eq!(attempt.sessions, ["a", "b"]);
+    }
+
+    #[test]
+    fn note_body_comes_as_text_or_a_file() {
+        let args = write(&[
+            "stage",
+            "built",
+            "--item",
+            "intrada#2806",
+            "--body",
+            "Ostinato: built\n\nA summary.\n\nDraft intrada#2848, CI green.",
+        ]);
+        let WriteEvent::Stage { note, .. } = args.event else {
+            panic!("expected stage");
+        };
+        assert!(
+            note.body
+                .is_some_and(|b| b.starts_with("Ostinato: built\n"))
+        );
+        for event in [
+            &["picked", "--item", "i#1"][..],
+            &["stage", "qa", "--item", "i#1"],
+            &["draft", "--item", "i#1", "--pr", "i#2"],
+            &[
+                "parked",
+                "--item",
+                "i#1",
+                "--reason",
+                "r",
+                "--question",
+                "q",
+            ],
+            &["attempt-ended", "--item", "i#1", "--outcome", "parked"],
+        ] {
+            let mut line = event.to_vec();
+            line.extend(["--body-file", "-"]);
+            let parsed = write(&line);
+            let note = match parsed.event {
+                WriteEvent::Picked { note, .. }
+                | WriteEvent::Stage { note, .. }
+                | WriteEvent::Draft { note, .. }
+                | WriteEvent::Parked { note, .. }
+                | WriteEvent::AttemptEnded { note, .. } => note,
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(note.body_file.as_deref(), Some(std::path::Path::new("-")));
+        }
+        let both = Cli::try_parse_from([
+            "osti",
+            "write",
+            "stage",
+            "built",
+            "--item",
+            "i#1",
+            "--body",
+            "x",
+            "--body-file",
+            "f",
+        ]);
+        assert!(both.is_err());
+    }
+
+    #[test]
+    fn events_name_their_attempt_and_sessions() {
+        for event in [
+            &["stage", "built", "--item", "i#1"][..],
+            &["draft", "--item", "i#1", "--pr", "i#2"],
+            &[
+                "parked",
+                "--item",
+                "i#1",
+                "--reason",
+                "r",
+                "--question",
+                "q",
+            ],
+            &["attempt-ended", "--item", "i#1", "--outcome", "draft"],
+        ] {
+            let mut line = event.to_vec();
+            line.extend(["--attempt", "2", "--session", "s-1", "--session", "s-2"]);
+            let parsed = write(&line);
+            let attempt = match parsed.event {
+                WriteEvent::Stage { attempt, .. }
+                | WriteEvent::Draft { attempt, .. }
+                | WriteEvent::Parked { attempt, .. }
+                | WriteEvent::AttemptEnded { attempt, .. } => attempt,
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(attempt.attempt, Some(2));
+            assert_eq!(attempt.sessions, ["s-1", "s-2"]);
+        }
+        let zero = Cli::try_parse_from([
+            "osti",
+            "write",
+            "stage",
+            "b",
+            "--item",
+            "i#1",
+            "--attempt",
+            "0",
+        ]);
+        assert!(zero.is_err());
+    }
+
+    #[test]
+    fn fields_repeat_on_every_event() {
+        for event in [
+            &["run-started", "--cap", "issues=3"][..],
+            &["picked", "--item", "i#1"],
+            &["stage", "built", "--item", "i#1"],
+            &["draft", "--item", "i#1", "--pr", "i#2"],
+            &[
+                "parked",
+                "--item",
+                "i#1",
+                "--reason",
+                "r",
+                "--question",
+                "q",
+            ],
+            &["attempt-ended", "--item", "i#1", "--outcome", "draft"],
+            &["run-ended"],
+        ] {
+            let mut line = event.to_vec();
+            line.extend(["--field", "loop=crew", "--field", "note=a=b"]);
+            let extra = match write(&line).event {
+                WriteEvent::RunStarted { extra, .. }
+                | WriteEvent::Picked { extra, .. }
+                | WriteEvent::Stage { extra, .. }
+                | WriteEvent::Draft { extra, .. }
+                | WriteEvent::Parked { extra, .. }
+                | WriteEvent::AttemptEnded { extra, .. }
+                | WriteEvent::RunEnded { extra, .. } => extra,
+            };
+            assert_eq!(
+                extra.fields,
+                [
+                    ("loop".to_owned(), "crew".to_owned()),
+                    ("note".to_owned(), "a=b".to_owned()),
+                ]
+            );
+        }
+        let bad = Cli::try_parse_from(["osti", "write", "run-ended", "--field", "no-equals"]);
+        assert!(bad.is_err());
+        let before = Cli::try_parse_from(["osti", "write", "--field", "a=b", "run-ended"]);
+        assert!(
+            before.is_err(),
+            "a field before the event must not be dropped quietly"
+        );
+        assert!(parse_field("=x").is_err());
+        assert!(parse_field("1x=y").is_err());
+        assert!(parse_field("a b=y").is_err());
+        assert_eq!(parse_field("_k="), Ok(("_k".to_owned(), String::new())));
     }
 
     #[test]
     fn caps_parse() {
         assert_eq!(parse_cap("issues=3"), Ok(("issues".to_owned(), 3.0)));
+        assert_eq!(
+            parse_cap("spend_24h_usd=0"),
+            Ok(("spend_24h_usd".to_owned(), 0.0))
+        );
         assert!(parse_cap("issues").is_err());
         assert!(parse_cap("issues=many").is_err());
+        assert!(parse_cap("=3").is_err());
+    }
+
+    #[test]
+    fn amounts_must_be_finite_and_not_negative() {
+        for bad in [
+            "NaN", "nan", "inf", "-inf", "infinity", "1e999", "-1", "-0", "-0.01",
+        ] {
+            assert!(parse_amount(bad).is_err(), "{bad}");
+            assert!(parse_cap(&format!("issues={bad}")).is_err(), "{bad}");
+        }
+        assert_eq!(parse_usd("12.5"), Ok(12.5));
+        let base = [
+            "osti",
+            "write",
+            "attempt-ended",
+            "--item",
+            "i#1",
+            "--outcome",
+            "draft",
+        ];
+        for bad in ["--cost-usd=-1", "--cost-usd=NaN", "--cost-usd=inf"] {
+            let mut line = base.to_vec();
+            line.push(bad);
+            assert!(Cli::try_parse_from(line).is_err(), "{bad}");
+        }
+        let mut line = base.to_vec();
+        line.push("--cost-usd=3.25");
+        assert!(Cli::try_parse_from(line).is_ok());
+        let cap = Cli::try_parse_from(["osti", "write", "run-started", "--cap", "issues=-3"]);
+        assert!(cap.is_err());
+    }
+
+    #[test]
+    fn check_takes_a_file_or_a_project() {
+        let cli = Cli::try_parse_from(["osti", "check", "--file", "r.jsonl", "--project", "o/r"])
+            .unwrap();
+        let Command::Check(args) = cli.command else {
+            panic!("expected check");
+        };
+        assert!(args.file.is_some());
     }
 
     #[test]
@@ -328,5 +653,31 @@ mod tests {
                 action: Some(GuardAction::Install { .. })
             })
         ));
+    }
+
+    #[test]
+    fn guard_errors_refuse() {
+        let refused = hook_exit(Err("the guard broke".into()));
+        assert_eq!(format!("{refused:?}"), format!("{:?}", ExitCode::from(2)));
+        let allowed = hook_exit(Ok(ExitCode::SUCCESS));
+        assert_eq!(format!("{allowed:?}"), format!("{:?}", ExitCode::SUCCESS));
+    }
+
+    /// Runs itself again as a child that installs the guard's panic hook and
+    /// panics, and checks the child exits 2.
+    #[test]
+    fn guard_panics_refuse() {
+        if std::env::var_os("OSTI_GUARD_PANIC_CHILD").is_some() {
+            refuse_on_panic();
+            panic!("a guard bug");
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::guard_panics_refuse", "--test-threads=1"])
+            .env("OSTI_GUARD_PANIC_CHILD", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2));
     }
 }

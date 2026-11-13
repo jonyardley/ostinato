@@ -18,11 +18,10 @@ jobs:
   pr-body:
     # Drafts are skipped, not failed: every PR opens with its review still to
     # come. Going ready runs it, and the hook in .claude/settings.json checks
-    # the same rules before an agent's `gh pr ready`. A title only edit cannot
-    # change the result, so only body edits rerun it.
-    if: >-
-      !github.event.pull_request.draft &&
-      (github.event.action != 'edited' || github.event.changes.body)
+    # the same rules before an agent's `gh pr ready`. A ready PR runs it on
+    # every event, title only edits included: a skipped run on the same
+    # commit would replace an earlier failure with a pass.
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

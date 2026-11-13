@@ -15,8 +15,9 @@ just install
 osti --help
 ```
 
-To work on it, also install cargo-deny and gitleaks, then run
-`just install-hooks` once so every commit runs `just check`.
+To work on it, also install cargo-deny, gitleaks and python3, then run
+`just install-hooks` once so every commit runs `just pre-commit`, the
+commit sized `just check`.
 
 ## Status
 

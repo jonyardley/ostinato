@@ -2,8 +2,10 @@
 //! to the lane named at its top.
 //!
 //! Every `run` returns the exit code to leave with, or an error that `main`
-//! prints before exiting with 1. A guard must not fail open, so `guard`
-//! turns its own errors into a refusal rather than returning them.
+//! prints before exiting with 1. The guard hook is the exception: Claude
+//! Code refuses a command only on exit 2, so for bare `osti guard` main
+//! turns any error into exit 2, and a panic too. `guard` returns
+//! `ExitCode::from(2)` itself to refuse.
 
 pub mod check;
 pub mod guard;

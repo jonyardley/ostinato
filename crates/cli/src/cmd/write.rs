@@ -3,7 +3,7 @@
 //! Builds the line for the event, appends it to the project's record, posts
 //! the issue note for a stage, and at `attempt_ended` prices the sessions
 //! through `ostinato_price::price_session`, leaving the cost out when pricing
-//! says it is not built. Prints nothing on success.
+//! returns any error, not only "not built". Prints nothing on success.
 
 use super::CmdResult;
 use crate::WriteArgs;
