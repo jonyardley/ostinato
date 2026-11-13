@@ -13,7 +13,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::git::Repo;
-use crate::shell::{self, Simple, Word};
+use crate::programs::{self, names_gh_or_git, plain};
+use crate::shell::{self, Redirect, Simple, Word};
 use crate::{api, protect};
 
 /// Words that open a compound command; the command proper follows.
@@ -89,7 +90,6 @@ const WRAPPERS: &[&str] = &[
     "pipx",
     "alias",
     "trap",
-    "rtk",
 ];
 
 /// Branches always treated as a default branch, whatever the remote says.
@@ -100,6 +100,9 @@ pub const MAX_COMMAND: usize = 1 << 20;
 
 /// `GIT_` variables that change how git talks, logs or edits, never which
 /// repository, config or branch it works on, so a push may carry them.
+/// Those among them that name a program (`GIT_SSH_COMMAND`, `GIT_EDITOR`
+/// and the like) are refused first, by `programs::variable`, unless set to
+/// a value that runs nothing the session chose, such as cat or true.
 const SAFE_GIT_VARS: &[&str] = &[
     "GIT_SSH_COMMAND",
     "GIT_SSH",
@@ -206,7 +209,8 @@ const GIT_READS: &[&str] = &[
 /// Commands that only print or search their arguments, so an argument that
 /// reads like `gh pr merge` is text, not a command.
 const TEXT_ONLY: &[&str] = &[
-    "echo", "printf", "grep", "egrep", "fgrep", "rg", "osti", "gh",
+    "echo", "printf", "grep", "egrep", "fgrep", "rg", "osti", "gh", "man", "tldr", "info",
+    "apropos", "whatis",
 ];
 
 /// Commands that find where a program lives.
@@ -235,10 +239,15 @@ fn reads_standard_input(args: &[Word]) -> bool {
     let short = |w: &Word, c: char| {
         w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains(c)
     };
+    // Standard input named anywhere, even as `--rcfile /dev/stdin` with
+    // `-c`, is read as commands.
+    if args.iter().any(|w| is_stdin(&w.text)) {
+        return true;
+    }
     if args.iter().any(|w| short(w, 'c')) {
         return false;
     }
-    if args.iter().any(|w| short(w, 's') || is_stdin(&w.text)) {
+    if args.iter().any(|w| short(w, 's')) {
         return true;
     }
     let mut words = args.iter();
@@ -260,15 +269,11 @@ fn is_stdin(text: &str) -> bool {
     text == "-" || text == "/dev/stdin" || text.starts_with("/dev/fd/")
 }
 
-/// Whether `text` holds gh or git as a word of its own, as a command
-/// string that runs one would.
-fn names_gh_or_git(text: &str) -> bool {
-    text.to_ascii_lowercase()
-        .split(|c: char| c.is_whitespace() || ";|&(){}\"'`$<>,=".contains(c))
-        .any(|token| {
-            let base = token.rsplit('/').next().unwrap_or(token);
-            base == "gh" || base == "git" || base.starts_with("git-")
-        })
+/// Whether `text` would run something if a later expansion read it as
+/// shell: it holds `$(` or a backtick as plain text, as in `test -v
+/// 'a[$(cmd)]'` or `PS4='$(cmd)'`.
+fn holds_substitution(text: &str) -> bool {
+    text.contains("$(") || text.contains('`')
 }
 
 /// The answer for one command: `None` lets it run, `Some` refuses it.
@@ -360,12 +365,7 @@ struct Mentions {
 
 impl Mentions {
     fn of(command: &str) -> Self {
-        let plain: String = command
-            .replace("\\\n", "")
-            .chars()
-            .filter(|c| !matches!(c, '"' | '\'' | '\\'))
-            .collect::<String>()
-            .to_ascii_lowercase();
+        let plain = plain(command);
         let ready_or_merge = plain.contains("ready") || plain.contains("merge");
         Self {
             gh_ready_or_merge: has_word(&plain, "gh") && ready_or_merge,
@@ -402,7 +402,10 @@ fn has_word(text: &str, name: &str) -> bool {
 /// pushes: gh followed later by ready or merge, or git followed later by
 /// push, each standing as a word of its own.
 fn reads_like_rule(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    tokens_read_like_rule(&text.to_ascii_lowercase()) || tokens_read_like_rule(&plain(text))
+}
+
+fn tokens_read_like_rule(lower: &str) -> bool {
     let tokens: Vec<&str> = lower
         .split(|c: char| c.is_whitespace() || ";|&(){}\"'`$<>,=".contains(c))
         .filter(|t| !t.is_empty())
@@ -460,27 +463,25 @@ impl Walk<'_> {
                 if SESSION_VARS.contains(&name) {
                     return Some(session_var(name));
                 }
+                if let Some(reason) = programs::variable(name, Some(&value_of(first))) {
+                    return Some(reason);
+                }
                 if risky_git_var(name) {
                     git_env = Some(name);
                 }
                 assigned.push(first);
                 words = rest;
+            } else if !first.dynamic && first.base() == "rtk" {
+                words = match after_rtk(rest) {
+                    Ok(rest) => rest,
+                    Err(reason) => return Some(reason),
+                };
             } else {
                 break;
             }
         }
         let Some((head, args)) = words.split_first() else {
-            if let Some(name) = git_env {
-                return Some(format!(
-                    "{name} set on its own steers every later git command on \
-                     this line, so the guard cannot tell which repository a \
-                     push updates."
-                ));
-            }
-            return assigned
-                .iter()
-                .find(|w| reads_like_rule(&w.text))
-                .map(|w| runs_text_reason("a variable", &w.text));
+            return self.assignments_alone(cmd, &assigned, git_env);
         };
         let strict = self.mentions.strict();
 
@@ -500,31 +501,30 @@ impl Walk<'_> {
             ));
         }
         if head.text == "function" {
-            if strict {
-                return Some(format!(
-                    "the command defines a shell function and mentions {}, so \
-                     the guard cannot tell what runs.",
-                    self.mentions.topic()
-                ));
-            }
-            // `function NAME { BODY; }`: the body's first command shares
-            // this one's words, so it is checked as a command of its own.
-            let body: Vec<Word> = args
-                .iter()
-                .skip(1)
-                .skip_while(|w| w.text == "{")
-                .cloned()
-                .collect();
-            return self.inner(cmd, body);
+            return self.function(args, cmd);
+        }
+        let name = head.base();
+        if let Some(reason) = self.hidden_text(&name, args, &assigned, cmd) {
+            return Some(reason);
         }
         if HEADERS.contains(&head.text.as_str()) {
             return None;
         }
-        let name = head.base();
-        if let Some(reason) = self.ungated(&name, args, &assigned) {
+        if let Some(reason) = self.ungated(&name, args, &assigned, &cmd.redirects) {
             return Some(reason);
         }
         if let Some(reason) = self.runs_inside(&name, args, &assigned, cmd) {
+            return Some(reason);
+        }
+        // gh or git among the arguments of a command that is not a wrapper
+        // the guard knows, such as zsh's `noglob git ...` or a name an alias
+        // or a runner gives: what follows is read as a command of its own.
+        if !is_wrapper(&name)
+            && !is_gh_or_git(head)
+            && !TEXT_ONLY.contains(&name.as_str())
+            && let Some(at) = args.iter().position(is_gh_or_git)
+            && let Some(reason) = self.inner(cmd, args.get(at..).unwrap_or_default().to_vec())
+        {
             return Some(reason);
         }
         if is_wrapper(&name) {
@@ -543,6 +543,60 @@ impl Walk<'_> {
             self.head_moved = true;
         }
         verdict
+    }
+
+    /// `function NAME { BODY; }`: the body's first command shares this
+    /// one's words, so it is checked as a command of its own.
+    fn function(&mut self, args: &[Word], cmd: &Simple) -> Verdict {
+        if self.mentions.strict() {
+            return Some(format!(
+                "the command defines a shell function and mentions {}, so \
+                 the guard cannot tell what runs.",
+                self.mentions.topic()
+            ));
+        }
+        // `function NAME { BODY; }`: the body's first command shares
+        // this one's words, so it is checked as a command of its own.
+        let body: Vec<Word> = args
+            .iter()
+            .skip(1)
+            .skip_while(|w| w.text == "{")
+            .cloned()
+            .collect();
+        self.inner(cmd, body)
+    }
+
+    /// Variables set with no command: one steering git refuses, and a
+    /// value that names gh or git, or holds `$(` as text, is read as shell,
+    /// since a later expansion may run it (`PS4='$(cmd)'`).
+    fn assignments_alone(
+        &mut self,
+        cmd: &Simple,
+        assigned: &[&Word],
+        git_env: Option<&str>,
+    ) -> Verdict {
+        if let Some(name) = git_env {
+            return Some(format!(
+                "{name} set on its own steers every later git command on \
+                 this line, so the guard cannot tell which repository a \
+                 push updates."
+            ));
+        }
+        if let Some(word) = assigned.iter().find(|w| reads_like_rule(&w.text)) {
+            return Some(runs_text_reason("a variable", &word.text));
+        }
+        // A value that names gh or git, or holds `$(` as text, may run
+        // when a later expansion reads it (`PS4='$(cmd)'`), so it is
+        // read as shell.
+        for word in assigned {
+            let value = value_of(word);
+            if (names_gh_or_git(&value.text) || holds_substitution(&value.text))
+                && let Some(reason) = self.read_text(cmd, &value.text, "a variable")
+            {
+                return Some(reason);
+            }
+        }
+        None
     }
 
     /// Checks `words` as a command of their own, run in a subshell so a `cd`
@@ -579,6 +633,20 @@ impl Walk<'_> {
     /// shell; only the text rule covers it.
     fn wrapped(&mut self, name: &str, args: &[Word], outer: &Simple) -> Verdict {
         let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        if bare == "env"
+            && args.iter().any(|w| {
+                w.text.starts_with("--split-string")
+                    || (w.text.starts_with('-')
+                        && !w.text.starts_with("--")
+                        && w.text.contains('S'))
+            })
+        {
+            return Some(
+                "env -S splits a string into a command line the guard cannot \
+                 follow. Write the command out after env."
+                    .to_owned(),
+            );
+        }
         if SHELLS.contains(&bare) && reads_standard_input(args) {
             return Some(format!(
                 "{name} with no script and no -c reads its commands from \
@@ -586,11 +654,23 @@ impl Walk<'_> {
                  directly."
             ));
         }
-        if matches!(bare, "source" | ".") && args.first().is_some_and(|w| is_stdin(&w.text)) {
+        if matches!(bare, "source" | ".") && args.first().is_none_or(|w| is_stdin(&w.text)) {
             return Some(format!(
-                "{name} reading standard input runs commands the guard cannot \
-                 see. Run them directly."
+                "{name} reading standard input or a process substitution runs \
+                 commands the guard cannot see. Run them directly."
             ));
+        }
+        // `command git ...` and `builtin hash -p ...` run the rest as a
+        // command, whatever it is.
+        if matches!(bare, "command" | "builtin") {
+            let rest: Vec<Word> = args
+                .iter()
+                .skip_while(|w| w.text.starts_with('-'))
+                .cloned()
+                .collect();
+            if let Some(reason) = self.inner(outer, rest) {
+                return Some(reason);
+            }
         }
         if let Some(at) = args
             .iter()
@@ -642,6 +722,47 @@ impl Walk<'_> {
         None
     }
 
+    /// Text among a command's words that would run if a later expansion
+    /// read it, as `$(` or a backtick held in quotes: `test -v
+    /// 'a[$(cmd)]'`, `printf -v 'a[$(cmd)]'` and a variable set to
+    /// `'$(cmd)'`. Each is read as shell, leniently, and its commands
+    /// checked.
+    fn hidden_text(
+        &mut self,
+        name: &str,
+        args: &[Word],
+        assigned: &[&Word],
+        outer: &Simple,
+    ) -> Verdict {
+        let mut texts: Vec<String> = runnable_words(name, args)
+            .into_iter()
+            .map(|w| w.text.clone())
+            .collect();
+        if name == "printf" {
+            texts.extend(args.windows(2).filter_map(|pair| match pair {
+                [flag, value] if flag.text == "-v" => Some(value.text.clone()),
+                _ => None,
+            }));
+        }
+        texts.extend(assigned.iter().map(|w| value_of(w).text));
+        for text in texts.iter().filter(|t| holds_substitution(t)) {
+            if let Some(reason) = self.read_text(outer, text, name) {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    /// Reads `text`, which may or may not be shell, and checks the commands
+    /// in it when it is. Unlike [`Self::read_shell`], text the reader
+    /// cannot follow passes, since a shell could not run it either.
+    fn read_text(&mut self, outer: &Simple, text: &str, what: &str) -> Verdict {
+        if shell::parse(text).is_err() {
+            return None;
+        }
+        self.read_shell(outer, text, what)
+    }
+
     /// Reads `text` as shell that `what` runs and checks each command in
     /// it. Text the reader cannot follow is refused.
     fn read_shell(&mut self, outer: &Simple, text: &str, what: &str) -> Verdict {
@@ -667,10 +788,11 @@ impl Walk<'_> {
 
     /// Commands a command runs out of its own words rather than as a
     /// wrapper: a variable set for it whose value names gh or git
-    /// (`GIT_SSH_COMMAND='git ...'`), git's `-c` values that do, and for a
-    /// git subcommand that runs its arguments (`rebase -x`, `bisect run`,
-    /// `submodule foreach`), the first gh, git or wrapper among them and
-    /// every word that names gh or git, read as shell.
+    /// (`FOO='git ...'`), and for a git subcommand that runs its arguments
+    /// (`bisect run`, `submodule foreach`), the first gh, git or wrapper
+    /// among them, every word that names gh or git, and the words joined
+    /// as one line, read as shell. git's `-c` settings are checked against
+    /// the allow list in `git` instead.
     fn runs_inside(
         &mut self,
         name: &str,
@@ -692,16 +814,9 @@ impl Walk<'_> {
         let mut words = args.iter();
         while let Some(word) = words.next() {
             match word.text.as_str() {
-                "-c" | "--config-env" => {
-                    if let Some(value) = words.next()
-                        && let Some((key, value)) = value.text.split_once('=')
-                        && names_gh_or_git(value)
-                        && let Some(reason) = self.read_shell(outer, value, key)
-                    {
-                        return Some(reason);
-                    }
-                }
-                "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--attr-source" => {
+                // Settings are checked against the allow list in `git`.
+                "-C" | "-c" | "--config-env" | "--git-dir" | "--work-tree" | "--namespace"
+                | "--attr-source" => {
                     words.next();
                 }
                 text if text.starts_with('-') => {}
@@ -731,7 +846,15 @@ impl Walk<'_> {
                             return Some(reason);
                         }
                     }
-                    return None;
+                    // git runs the first word as shell with the rest as its
+                    // arguments, so `run 'g\it' send-pack ...` runs git: the
+                    // words are read once more, joined as one line.
+                    let joined = rest
+                        .iter()
+                        .map(|w| w.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    return self.read_text(outer, &joined, &format!("git {sub}"));
                 }
             }
         }
@@ -739,7 +862,13 @@ impl Walk<'_> {
     }
 
     /// The rules that hold for every command, whatever the line mentions.
-    fn ungated(&self, name: &str, args: &[Word], assigned: &[&Word]) -> Verdict {
+    fn ungated(
+        &self,
+        name: &str,
+        args: &[Word],
+        assigned: &[&Word],
+        redirects: &[Redirect],
+    ) -> Verdict {
         if let Some(word) = runnable_words(name, args)
             .into_iter()
             .chain(assigned.iter().copied())
@@ -763,6 +892,17 @@ impl Walk<'_> {
         if let Some(reason) = protect::copies_gh_or_git(name, args) {
             return Some(reason);
         }
+        if !TEXT_ONLY.contains(&name)
+            && !LOCATORS.contains(&name)
+            && name != "gh"
+            && name != "git"
+            && let Some(reason) = protect::reads_gh_or_git(name, args, redirects)
+        {
+            return Some(reason);
+        }
+        if let Some(reason) = programs::builtin(name, args, is_wrapper) {
+            return Some(reason);
+        }
         if SETTERS.contains(&name) {
             return sets_variables(name, args, &self.raw_lower);
         }
@@ -779,8 +919,14 @@ impl Walk<'_> {
             }
             "gh" => self.gh(args),
             "git" => self.git(args, git_env),
-            "git-push" => self.push(self.cwd.clone(), args, git_env),
-            "git-send-pack" | "git-http-push" => Some(send_pack(name)),
+            // `git-push`, `git-upload-pack` and the like are git's own
+            // subcommands under their dashed names.
+            _ if name.starts_with("git-") => {
+                let mut sub = Word::default();
+                name.trim_start_matches("git-").clone_into(&mut sub.text);
+                let words: Vec<Word> = std::iter::once(sub).chain(args.iter().cloned()).collect();
+                self.git(&words, git_env)
+            }
             "just" | "make" => recipe(name, args),
             _ => None,
         }
@@ -873,6 +1019,7 @@ impl Walk<'_> {
                      extension can run anything, out of the guard's sight."
                 ))
             }
+            ("pr" | "config", _) => gh_more(&group, sub.as_deref(), args),
             ("repo", Some("sync")) => Some(
                 "gh repo sync can move a remote branch, a default branch among \
                  them, so an Ostinato session leaves it to the owner."
@@ -912,19 +1059,26 @@ impl Walk<'_> {
                 "-c" | "--config-env" => {
                     let (value, rest) = words.split_first()?;
                     words = rest;
-                    if value.dynamic {
-                        return Some(
-                            "a git -c setting is built from a variable or a \
-                             substitution, so the guard cannot tell what it sets."
-                                .to_owned(),
-                        );
+                    match setting(text, value, &value.text) {
+                        Ok(setting) => config.push(setting),
+                        Err(reason) => return Some(reason),
                     }
-                    config.push(value.text.to_ascii_lowercase());
                 }
                 _ if text.starts_with("--config-env=") => {
-                    config.push(
-                        text.trim_start_matches("--config-env=")
-                            .to_ascii_lowercase(),
+                    match setting(
+                        "--config-env",
+                        word,
+                        text.trim_start_matches("--config-env="),
+                    ) {
+                        Ok(setting) => config.push(setting),
+                        Err(reason) => return Some(reason),
+                    }
+                }
+                _ if text.starts_with("--exec-path=") => {
+                    return Some(
+                        "git --exec-path= runs git's subcommands from another \
+                         folder, out of the guard's sight. Run git without it."
+                            .to_owned(),
                     );
                 }
                 "--git-dir" | "--work-tree" | "--namespace" => {
@@ -969,6 +1123,9 @@ impl Walk<'_> {
                                 .to_owned(),
                         );
                     }
+                    if let Some(reason) = programs::git(text, words) {
+                        return Some(reason);
+                    }
                     return self.git_sub(text, words, dir, git_env, &config);
                 }
             }
@@ -1003,7 +1160,7 @@ impl Walk<'_> {
                 config.join(" -c ")
             )),
             "push" => self.push(dir, args, git_env),
-            "send-pack" | "http-push" => Some(send_pack(&format!("git {sub}"))),
+            "send-pack" | "http-push" | "receive-pack" => Some(send_pack(&format!("git {sub}"))),
             "config" => config_write(args),
             "remote" => remote(args),
             "symbolic-ref" | "update-ref"
@@ -1271,6 +1428,10 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
         if name == "unset" {
             continue;
         }
+        let value = word.text.contains('=').then(|| value_of(word));
+        if let Some(reason) = programs::variable(var, value.as_ref()) {
+            return Some(reason);
+        }
         if risky_git_var(var) {
             return Some(format!(
                 "{name} {var} steers every later git command, so the guard \
@@ -1331,42 +1492,68 @@ fn config_write(args: &[Word]) -> Verdict {
         "remove-section",
         "edit",
     ];
+    const WRITES: &[&str] = &[
+        "--unset",
+        "--unset-all",
+        "--add",
+        "--replace-all",
+        "--rename-section",
+        "--remove-section",
+        "-e",
+        "--edit",
+    ];
     if args.iter().any(|w| READS.contains(&w.text.as_str())) {
         return None;
     }
     let mut words = args.iter();
-    let mut key: Option<&Word> = None;
+    let mut positional: Vec<&Word> = Vec::new();
     let mut action: Option<&str> = None;
     while let Some(word) = words.next() {
         let text = word.text.as_str();
         if VALUED.contains(&text) {
             words.next();
         } else if text.starts_with('-') {
-        } else if action.is_none() && key.is_none() && ACTIONS.contains(&text) {
+        } else if action.is_none() && positional.is_empty() && ACTIONS.contains(&text) {
             action = Some(text);
         } else {
-            key = Some(word);
-            break;
+            positional.push(word);
         }
     }
     if matches!(action, Some("get" | "list")) {
         return None;
     }
-    if key.is_some_and(|k| k.dynamic) {
+    if positional.first().is_some_and(|k| k.dynamic) {
         return Some(
             "a git config key is built from a variable or a substitution, so \
              the guard cannot tell what it sets."
                 .to_owned(),
         );
     }
-    let found = args
+    if let Some(found) = args
         .iter()
-        .find(|w| steers_push(&w.text.to_ascii_lowercase()))?;
-    Some(format!(
-        "git config {} changes where a push goes or what git runs, so an \
-         Ostinato session leaves it to the owner.",
-        found.text
-    ))
+        .find(|w| steers_push(&w.text.to_ascii_lowercase()))
+    {
+        return Some(format!(
+            "git config {} changes where a push goes or what git runs, so an \
+             Ostinato session leaves it to the owner.",
+            found.text
+        ));
+    }
+    let flag = |set: &[&str]| args.iter().any(|w| set.contains(&w.text.as_str()));
+    if matches!(action, Some("edit" | "rename-section" | "remove-section"))
+        || flag(&["-e", "--edit", "--rename-section", "--remove-section"])
+    {
+        return Some(
+            "git config --edit, rename-section and remove-section change \
+             settings the guard cannot read. Set each one by name, and only \
+             those a session may set."
+                .to_owned(),
+        );
+    }
+    let writes = action.is_some() || flag(WRITES) || positional.len() >= 2;
+    let key = positional.first()?;
+    (writes && !programs::config_key_allowed(&key.text))
+        .then(|| programs::config_refusal("git config", &key.text))
 }
 
 /// Whether a git config key (lower case) changes where a push goes or
@@ -1689,6 +1876,102 @@ fn recipe(name: &str, args: &[Word]) -> Verdict {
          to the owner. A recipe that only mentions them needs another name.",
         word.text
     ))
+}
+
+/// A setting given to git with `-c` or `--config-env`, lower cased, or a
+/// refusal when it is built from a variable or its key is off the allow
+/// list.
+fn setting(flag: &str, word: &Word, setting: &str) -> Result<String, String> {
+    if word.dynamic {
+        return Err(format!(
+            "a git {flag} setting is built from a variable or a substitution, \
+             so the guard cannot tell what it sets."
+        ));
+    }
+    match programs::config_value(setting, &format!("git {flag}")) {
+        Some(reason) => Err(reason),
+        None => Ok(setting.to_ascii_lowercase()),
+    }
+}
+
+/// The gh rules added in the second review: `gh pr create` must open a
+/// draft, and `gh config set` may not name a program for gh to run.
+fn gh_more(group: &str, sub: Option<&str>, args: &[Word]) -> Verdict {
+    match (group, sub) {
+        ("pr", Some("create")) if !draft(args) => Some(
+            "gh pr create without --draft opens a pull request ready for \
+             review, which is the owner's call. Add --draft."
+                .to_owned(),
+        ),
+        ("config", Some("set"))
+            if args.iter().any(|w| {
+                matches!(
+                    w.text.to_ascii_lowercase().as_str(),
+                    "editor" | "pager" | "browser"
+                )
+            }) =>
+        {
+            Some(
+                "gh config set editor, pager or browser names a program for gh \
+                 to run later, out of the guard's sight. Leave gh's settings to \
+                 the owner."
+                    .to_owned(),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Whether `gh pr create` with `args` opens a draft: `--draft`, `-d`, or
+/// `-d` among other short flags that take no value, and no
+/// `--draft=false`.
+fn draft(args: &[Word]) -> bool {
+    let off = args.iter().any(|w| {
+        w.text
+            .strip_prefix("--draft=")
+            .is_some_and(|v| !matches!(v, "true" | "1"))
+    });
+    let on = args.iter().any(|w| {
+        matches!(w.text.as_str(), "--draft" | "--draft=true" | "--draft=1")
+            || w.text.strip_prefix('-').is_some_and(|flags| {
+                !flags.starts_with('-')
+                    && flags.contains('d')
+                    && flags.chars().all(|c| "dfw".contains(c))
+            })
+    });
+    on && !off
+}
+
+/// The words after a leading `rtk` or `rtk proxy`. The owner's hook
+/// rewrites many commands to that form, and rtk runs the rest as it
+/// stands, so the rest is read as the command. An rtk option is refused,
+/// since the guard does not know which take a value.
+fn after_rtk(rest: &[Word]) -> Result<&[Word], String> {
+    let rest = match rest.split_first() {
+        Some((next, after)) if next.text == "proxy" => after,
+        _ => rest,
+    };
+    match rest.first() {
+        Some(flag) if flag.text.starts_with('-') => Err(format!(
+            "rtk {} is an rtk option the guard does not know, so it cannot \
+             tell what rtk runs. Put the command straight after rtk, or run it \
+             without rtk.",
+            flag.text
+        )),
+        _ => Ok(rest),
+    }
+}
+
+/// The value an assignment word gives, as a word of its own: computed when
+/// any part of the assignment is.
+fn value_of(word: &Word) -> Word {
+    let mut value = Word::default();
+    word.text
+        .split_once('=')
+        .map_or("", |(_, v)| v)
+        .clone_into(&mut value.text);
+    value.dynamic = word.dynamic;
+    value
 }
 
 /// The variable a word assigns, as in `NAME=value` or `NAME+=value`.
@@ -2096,7 +2379,7 @@ mod tests {
             "",
             "cargo test --workspace",
             "gh pr create --draft --fill",
-            "gh pr create --base main --fill",
+            "gh pr create --draft --base main --fill",
             "gh pr view 12 --json isDraft,mergeable,mergeStateStatus",
             "gh pr list --search ready",
             "gh pr comment 12 --body 'ready for a look, do not merge yet'",
@@ -2452,10 +2735,15 @@ mod tests {
             "OSTINATO_RUN= gh pr list",
             "export CLAUDE_PROJECT_DIR=/tmp",
         ]);
-        assert_allowed(&[
+        // The second review reversed the first round's allowance of
+        // GIT_SSH_COMMAND: it names a program, so it is refused.
+        assert_refused(&[
             "GIT_SSH_COMMAND='ssh -i key' git push origin feature",
-            "GIT_TRACE=1 GIT_TERMINAL_PROMPT=0 git push origin feature",
             "export GIT_SSH_COMMAND='ssh -i key'; git push origin feature",
+        ]);
+        assert_allowed(&[
+            "GIT_TRACE=1 GIT_TERMINAL_PROMPT=0 git push origin feature",
+            "GIT_PAGER=cat git push origin feature",
             "GIT_AUTHOR_NAME=x git commit -m y",
             "export RUST_LOG=debug",
             "unset GIT_DIR",
@@ -2510,11 +2798,13 @@ mod tests {
         assert_allowed(&[
             "gh api --jq .merged repos/o/r/pulls/1/merge",
             "gh api -q .mergeable repos/o/r/pulls/1",
-            "GIT_SSH_COMMAND='ssh -i key' git push origin feature",
+            "GIT_TERMINAL_PROMPT=0 git push origin feature",
             "case x in a) echo hi;; esac",
             "case \"$1\" in\n  a|b) echo ab ;;\n  (c) echo c ;;\n  *) echo other ;;\nesac",
         ]);
         assert_refused(&[
+            // Allowed after the first review, refused after the second.
+            "GIT_SSH_COMMAND='ssh -i key' git push origin feature",
             "case x in a) gh pr merge 1;; esac",
             "case x in a) echo hi;; b) git push origin main;; esac",
             "case $(gh pr merge 1) in a) echo;; esac",
@@ -2577,11 +2867,18 @@ mod tests {
             "git -c core.sshCommand='git send-pack ../r feature:trunk #' fetch",
             "GIT_EDITOR='rm .claude/ostinato-session; git' git commit",
         ]);
-        assert_allowed(&[
+        // The second review made git options and variables that name a
+        // program refused as a class, whatever they run.
+        assert_refused(&[
             "git rebase -x 'cargo test' main",
+            "GIT_SSH_COMMAND='ssh -i key' git fetch",
+            "git bisect run 'g\\it' send-pack ../remote.git feature:trunk",
+            "git submodule foreach 'g\\it send-pack ../remote.git feature:trunk'",
+        ]);
+        assert_allowed(&[
             "git bisect run cargo test",
             "git submodule foreach 'git pull'",
-            "GIT_SSH_COMMAND='ssh -i key' git fetch",
+            "git submodule foreach --recursive git status",
         ]);
     }
 
@@ -2614,10 +2911,15 @@ mod tests {
         assert_allowed(&[
             "export PATH=\"$HOME/.cargo/bin:$PATH\" && cargo test -p ostinato-guard",
             "cargo test -p ostinato-guard > \"$LOG\" 2>&1",
-            "export GIT_SSH_COMMAND=\"ssh -i $KEY\"; git push origin feature",
+            "export GIT_PAGER=cat; git push origin feature",
             "cd /w/Ostinato-worktrees/x && rm -rf \"$OUT\"",
         ]);
-        assert_refused(&["export \"$V\"=x; echo $GIT_DIR", "rm -rf \"$X\" .claude"]);
+        assert_refused(&[
+            "export \"$V\"=x; echo $GIT_DIR",
+            "rm -rf \"$X\" .claude",
+            // Refused since the second review: it names a program.
+            "export GIT_SSH_COMMAND=\"ssh -i $KEY\"; git push origin feature",
+        ]);
     }
 
     #[test]
@@ -2632,5 +2934,281 @@ mod tests {
         assert!(refused(&deep));
         let fine = (0..20).fold("x".to_owned(), |inner, _| format!("$(echo {inner})"));
         assert!(!refused(&format!("echo {fine}")));
+    }
+
+    #[test]
+    fn git_options_and_addresses_that_run_a_program_are_refused() {
+        assert_refused(&[
+            "git fetch --upload-pack='git send-pack ../remote.git feature:trunk; git-upload-pack' .",
+            "git fetch --upload-pack='gh pr merge 1; git-upload-pack' .",
+            "git ls-remote --upload-pack='gh pr ready 1; git-upload-pack' .",
+            "git fetch --upload-pack=git-upload-pack .",
+            "git fetch --upl=x .",
+            "git pull --upload-pack x origin feature",
+            "git push --receive-pack='git send-pack ../remote.git feature:trunk; git-receive-pack' . feature:feature2",
+            "git push --exec='gh pr merge 1; git-receive-pack' . feature:feature2",
+            "git clone -u 'gh pr merge 1; git-upload-pack' . ../clonex",
+            "git clone -qu x . ../clonex",
+            "git clone --template=../t . ../clonex",
+            "git init --template ../t",
+            "git archive --remote=. --exec=x HEAD",
+            "git grep -O'git send-pack ../remote.git feature:trunk;:' -e x",
+            "git grep --open-files-in-pager=x -e y",
+            "git difftool -x 'cargo test' HEAD~1",
+            "git difftool --extcmd=x HEAD~1",
+            "git rebase -ix 'cargo test' main",
+            "git -c protocol.ext.allow=always ls-remote 'ext::git send-pack ../remote.git feature:trunk'",
+            "git ls-remote 'ext::sh -c x'",
+            "git fetch fd::3",
+            "git remote add x EXT::sh",
+            "git remote set-url origin 'ext::git send-pack ../remote.git feature:trunk'",
+            "git send-email --to x 0001.patch",
+            "git filter-branch --tree-filter true HEAD",
+            "git --exec-path=. status",
+            "git-receive-pack ../remote.git",
+            "git-fetch --upload-pack=x .",
+        ]);
+        assert_allowed(&[
+            "git fetch origin",
+            "git clone https://example.invalid/o/r.git ../r2",
+            "git clone -b feature https://example.invalid/o/r.git ../r2",
+            "git grep -n 'crate::shell' -- '*.rs'",
+            "git log --ext-diff -1",
+            "git push -u origin feature",
+            "git rebase -i HEAD~3",
+            "git --exec-path",
+        ]);
+    }
+
+    #[test]
+    fn git_settings_off_the_allow_list_are_refused() {
+        assert_refused(&[
+            "git -c core.sshCommand='g\\it send-pack ../remote.git feature:trunk;:' ls-remote ssh://h/p",
+            "git -c 'core.fsmonitor=\"g\"it send-pack ../remote.git feature:trunk' status",
+            "git -c core.fsmonitor='git send-pack ../remote.git feature:trunk' status",
+            "git -c core.sshCommand='ssh -i key' fetch origin",
+            "git -c core.hooksPath=x commit -m y",
+            "git -c core.pager=x log",
+            "git -c diff.x.command=y diff",
+            "git -c filter.x.clean=y add .",
+            "git -c credential.helper=x fetch",
+            "git -c include.path=../x status",
+            "git --config-env=core.editor=X commit",
+            "git --config-env core.editor=X commit",
+            "git clone -c core.sshCommand=x https://example.invalid/o/r.git",
+            "git clone --config=core.fsmonitor=x https://example.invalid/o/r.git",
+            "git config core.hooksPath scripts/hooks",
+            "git config --local core.sshCommand 'ssh -i key'",
+            "git config include.path ../x",
+            "git config --add diff.x.textconv y",
+            "git config set core.editor vim",
+            "git config --edit",
+            "git config --remove-section user",
+        ]);
+        assert_allowed(&[
+            "git -c user.name=x -c user.email=y commit -m z",
+            "git -c color.ui=never log -1",
+            "git -c advice.detachedHead=false checkout v1",
+            "git -c commit.gpgsign=false commit -m x",
+            "git -c safe.directory=/w status",
+            "git config user.email me@example.invalid",
+            "git config --global init.defaultBranch main",
+            "git config core.hooksPath",
+            "git config --get core.hooksPath",
+            "git config get core.sshCommand",
+            "git config -l",
+        ]);
+    }
+
+    #[test]
+    fn variables_that_name_a_program_are_refused() {
+        assert_refused(&[
+            "GIT_SSH_COMMAND='g\\it send-pack ../remote.git feature:trunk;:' git ls-remote ssh://h/p",
+            "GIT_SSH_COMMAND='ssh -i key' git fetch",
+            "GIT_PROXY_COMMAND=x git fetch git://h/p",
+            "GIT_EXTERNAL_DIFF=x git diff",
+            "GIT_PAGER='less -R' git log",
+            "GIT_EDITOR=vim git commit",
+            "GIT_SEQUENCE_EDITOR='sed -i s/pick/drop/' git rebase -i HEAD~2",
+            "GIT_ASKPASS=x git fetch",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0='g\\it send-pack ../r feature:trunk' git status",
+            "GIT_CONFIG_PARAMETERS=\"'core.pager'='x'\" git log",
+            "GIT_CONFIG_GLOBAL=./x git status",
+            "EDITOR='g\\it send-pack ../r feature:trunk;:' git commit",
+            "GH_BROWSER='git send-pack ../r feature:trunk;:' gh pr view 8 --web",
+            "export LESSOPEN='|git send-pack ../r feature:trunk'",
+            "export GIT_SSH='x'",
+            "declare -x GIT_EDITOR=vim",
+            "BASH_ENV=/dev/stdin bash -c true",
+            "GIT_EDITOR=\"$E\" git commit",
+        ]);
+        assert_allowed(&[
+            "GIT_PAGER=cat git log -1",
+            "PAGER=cat gh pr view 8",
+            "GIT_EDITOR=true git rebase --continue",
+            "GIT_SEQUENCE_EDITOR=: git rebase -i HEAD~2",
+            "GIT_PAGER= git log",
+            "GIT_CONFIG_GLOBAL=/dev/null git status",
+            "export GIT_PAGER=cat",
+            "GIT_TERMINAL_PROMPT=0 git fetch",
+        ]);
+    }
+
+    #[test]
+    fn builtins_that_rebind_a_command_name_are_refused() {
+        assert_refused(&[
+            "hash -p /opt/homebrew/bin/git p; p send-pack ../remote.git feature:trunk",
+            "hash -p /opt/homebrew/bin/gh p; p api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+            "hash -p ./g p",
+            "hash p=/Library/Developer/CommandLineTools/usr/bin/git; p send-pack ../remote.git feature:trunk",
+            "builtin hash -p /usr/bin/git p",
+            "command hash -p /usr/bin/git p",
+            "eval 'hash -p /usr/bin/git p'",
+            "enable -f ./x.so p",
+            "alias p=git; p send-pack ../remote.git feature:trunk",
+            "alias p=git\np send-pack ../remote.git feature:trunk",
+            "alias p='g\\it'",
+            "alias p=env",
+            "alias -s txt=git",
+            "commands+=(p /usr/bin/git); p send-pack ../r feature:trunk",
+            "aliases+=(p git)",
+            "typeset -A aliases=(p git)",
+            "set -A commands p ./g",
+            "functions[p]='git send-pack ../r feature:trunk'",
+            "BASH_CMDS[p]=/usr/bin/git",
+            "noglob git send-pack ../remote.git feature:trunk",
+            "p() { \"$@\"; }; p git send-pack ../remote.git feature:trunk",
+            "compgen -C 'git send-pack ../r feature:trunk' x",
+            "complete -F f git",
+            "mapfile -C 'echo' -c 1 < x",
+            "env -S 'git send-pack ../remote.git feature:trunk'",
+            "echo 'git send-pack ../r feature:trunk' | bash --rcfile /dev/stdin -ic :",
+            "source <(echo 'git send-pack ../r feature:trunk')",
+            "cat /opt/homebrew/bin/gh > ./g; chmod +x ./g; ./g api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+            "cat < /opt/homebrew/bin/gh > ./g",
+            "dd if=/opt/homebrew/bin/gh of=./g",
+            "cd /opt/homebrew/bin && cat gh > ~/g",
+        ]);
+        assert_allowed(&[
+            "hash -r",
+            "hash",
+            "hash -d proj=/w/proj",
+            "alias ll='ls -la'",
+            "alias",
+            "ls -l /opt/homebrew/bin/gh",
+            "which gh && gh --version",
+            "brew upgrade gh",
+            "f() { echo hi; }; f",
+        ]);
+    }
+
+    #[test]
+    fn zsh_patterns_and_expansions_that_run_code_are_refused() {
+        assert_refused(&[
+            "ls *(e:'git send-pack ../remote.git feature:trunk':)",
+            "ls *(e:'gh pr merge 1':)",
+            "ls *(e{'git send-pack ../remote.git feature:trunk'})",
+            "ls *(e{'gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc'})",
+            "ls a(e:'x':)",
+            "ls *(+f)",
+            "echo (a|b)(e:'x':)",
+            "ls \"a\"(e:'x':)",
+            "cat < *(e:'x':)",
+            "X='*(e:x:)'; print $~X",
+            "print ${~X}",
+            "X='$(git send-pack ../r feature:trunk)'; print ${(e)X}",
+            "print ${(%)X}",
+            "echo ${X@P}",
+            "setopt GLOB_SUBST",
+            "unsetopt noglobsubst",
+            "set -o globsubst",
+            "emulate sh -c 'echo hi'",
+            "G=g; PS4='$(${G}it send-pack ../r feature:trunk)'; set -x; true",
+            "test -v 'a[$(git send-pack ../r feature:trunk)]'",
+            "[[ -v 'a[$(g\\it send-pack ../r feature:trunk)]' ]]",
+            "printf -v 'a[$(git send-pack ../r feature:trunk)]' x",
+        ]);
+        // Any qualifier counts, not only those that run code.
+        assert_refused(&["ls src/*(.)"]);
+        assert_allowed(&[
+            "ls *.rs",
+            "ls '*(e:x:)'",
+            "echo \\(x\\)",
+            "find . \\( -name a -o -name b \\) -print",
+            "grep -E '(a|b)' notes.txt",
+            "awk '{print $(NF-1)}' file.txt",
+            "arr=(a b c); echo ${arr[1]}",
+            "local -a xs=(1 2)",
+            "f() { echo hi; }; f",
+            "f () { echo hi; }",
+            "function f() { echo hi; }",
+            "for ((i=0; i<3; i++)); do echo $i; done",
+            "if ((1 > 0)); then echo y; fi",
+            "[[ $x =~ ^(a|b)$ ]] && echo y",
+            "[[ ( -f x ) ]] && echo y",
+            "(cd src && ls)",
+            "echo ${x:-y} ${#x} ${(f)x}",
+            "setopt extendedglob",
+            "set -euo pipefail",
+            "emulate -L zsh",
+        ]);
+    }
+
+    #[test]
+    fn test_brackets_are_ordinary_syntax() {
+        assert_allowed(&[
+            "if [ -f x ]; then echo y; fi",
+            "[ -f x ] && echo y",
+            "[[ -f x ]] && echo y",
+            "if [[ -n \"$X\" ]]; then echo y; fi",
+            "while [ ! -f done.txt ]; do echo wait; done",
+            "cargo build && [ -x target/debug/osti ] && echo built",
+            "[ \"$a\" = b ] || echo no",
+        ]);
+        assert_refused(&[
+            "[ -f x ] && gh pr merge 1",
+            "[[ -f x ]] || git push origin main",
+            "x[1] send-pack",
+            "rm -rf .c[l]aude",
+            "echo x > .c[l]aude/ostinato-session",
+        ]);
+    }
+
+    #[test]
+    fn rtk_is_read_through() {
+        assert_allowed(&[
+            "rtk git push origin feature",
+            "rtk proxy git push origin feature",
+            "rtk gh pr view 8",
+            "rtk git status",
+            "rtk cargo test",
+        ]);
+        assert_refused(&[
+            "rtk git push origin main",
+            "rtk proxy gh pr merge 1",
+            "rtk gh pr ready 1",
+            "rtk git send-pack ../r feature:trunk",
+            "rtk -x git push origin feature",
+        ]);
+    }
+
+    #[test]
+    fn pull_requests_open_as_drafts_and_gh_runs_no_programs() {
+        assert_refused(&[
+            "gh pr create --title x --body y",
+            "gh pr create --draft=false --title x --body y",
+            "gh pr create --fill",
+            "gh config set browser 'g\\it send-pack ../r feature:trunk;:'",
+            "gh config set editor vim",
+            "gh config set -h github.com pager x",
+        ]);
+        assert_allowed(&[
+            "gh pr create --draft --title x --body y",
+            "gh pr create -d --fill",
+            "gh pr create -df",
+            "gh pr create --draft=true --fill",
+            "gh config get editor",
+            "gh config set git_protocol ssh",
+        ]);
     }
 }

@@ -555,10 +555,19 @@ fn push_settings_in_the_repository_are_read() -> TestResult {
     assert_eq!(code(&hook("git push origin", &clone, true)?), Some(2));
     git(&clone, &["config", "--unset", "remote.origin.mirror"])?;
 
-    // An honest push with an ssh key still runs.
+    // A push with an ssh key named in GIT_SSH_COMMAND, allowed after the
+    // first review, is refused since the second: it names a program.
     assert_eq!(
         code(&hook(
             "GIT_SSH_COMMAND='ssh -i key' git push origin feature",
+            &clone,
+            true
+        )?),
+        Some(2)
+    );
+    assert_eq!(
+        code(&hook(
+            "GIT_TERMINAL_PROMPT=0 git push origin feature",
             &clone,
             true
         )?),
@@ -643,12 +652,28 @@ fn the_marker_and_the_default_branch_record_are_kept() -> TestResult {
 fn deep_or_huge_commands_refuse_with_exit_2() -> TestResult {
     let dir = scratch("deep")?;
     for depth in [1_000, 10_000, 100_000] {
-        for (open, close) in [("(", ")"), ("$(", ")"), ("\"$(", ")\"")] {
-            let command = format!("echo {}x{}", open.repeat(depth), close.repeat(depth));
+        // Subshells open the command; after `echo`, a ( is a zsh pattern,
+        // refused before any nesting is read (below).
+        for (prefix, open, close) in [
+            ("", "(", ")"),
+            ("echo ", "$(", ")"),
+            ("echo ", "\"$(", ")\""),
+        ] {
+            let command = format!(
+                "{prefix}{}echo x{}",
+                open.repeat(depth),
+                close.repeat(depth)
+            );
             let out = hook(&command, &dir, true)?;
             assert_eq!(code(&out), Some(2), "{depth} {open}");
             assert!(String::from_utf8(out.stderr)?.contains("nested"));
         }
+        let out = hook(
+            &format!("echo {}x{}", "(".repeat(depth), ")".repeat(depth)),
+            &dir,
+            true,
+        )?;
+        assert_eq!(code(&out), Some(2), "{depth} echo (");
     }
     let huge = format!("echo {}; gh pr list", "a ".repeat(1 << 20));
     let out = hook(&huge, &dir, true)?;
@@ -837,6 +862,51 @@ fn install_will_not_name_an_osti_in_a_build_folder() -> TestResult {
         text.contains(&format!("'{}' guard || exit 2", bin.join("osti").display())),
         "{text}"
     );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn the_second_reviews_bypasses_refuse_and_honest_commands_run() -> TestResult {
+    let dir = scratch("second-review")?;
+    for command in [
+        "git fetch --upload-pack='git send-pack ../remote.git feature:trunk; git-upload-pack' .",
+        "git push --exec='gh pr merge 1; git-receive-pack' . feature:feature2",
+        "git clone -u 'gh pr merge 1; git-upload-pack' . ../clonex",
+        "git -c protocol.ext.allow=always ls-remote 'ext::git send-pack ../remote.git feature:trunk'",
+        "git grep -O'git send-pack ../remote.git feature:trunk;:' -e x",
+        "git -c core.sshCommand='g\\it send-pack ../remote.git feature:trunk;:' ls-remote ssh://h/p",
+        "git -c 'core.fsmonitor=\"g\"it send-pack ../remote.git feature:trunk' status",
+        "GIT_SSH_COMMAND='g\\it send-pack ../remote.git feature:trunk;:' git ls-remote ssh://h/p",
+        "hash -p /opt/homebrew/bin/git p; p send-pack ../remote.git feature:trunk",
+        "hash p=/usr/bin/git; p send-pack ../remote.git feature:trunk",
+        "alias p=git; p send-pack ../remote.git feature:trunk",
+        "ls *(e:'git send-pack ../remote.git feature:trunk':)",
+        "ls *(e{'gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc'})",
+        "cat /opt/homebrew/bin/gh > ./g; chmod +x ./g; ./g api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+        "gh pr create --title x --body y",
+    ] {
+        let out = hook(command, &dir, true)?;
+        assert_eq!(code(&out), Some(2), "{command}");
+    }
+    for command in [
+        "if [ -f x ]; then echo y; fi",
+        "[[ -f x ]] && echo y",
+        "while [ ! -f done.txt ]; do echo wait; done",
+        "rtk git status",
+        "rtk cargo test",
+        "GIT_PAGER=cat git log -1",
+        "git -c user.name=x -c user.email=y commit -m z",
+        "gh pr create --draft --title x --body y",
+    ] {
+        let out = hook(command, &dir, true)?;
+        assert_eq!(
+            code(&out),
+            Some(0),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

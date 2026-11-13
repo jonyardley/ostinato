@@ -21,6 +21,9 @@ pub struct Word {
     /// The characters that stood outside quotes, where a brace list
     /// expands.
     unquoted: String,
+    /// Whether an unquoted `[` stood in the word: a pattern, unless the word
+    /// is the test command `[` or `[[` itself.
+    bracket: bool,
 }
 
 impl Word {
@@ -230,6 +233,15 @@ impl<'a> Reader<'a> {
                     self.redirect(parsed, &mut cmd)?;
                 }
                 '(' => {
+                    if self.glob_paren(&cmd, word.as_ref()) {
+                        return Err(Syntax::new(
+                            "a ( straight after a word or among a command's \
+                             arguments, which zsh reads as a pattern whose glob \
+                             qualifiers, such as e:...: and +cmd, run code. \
+                             Quote the parentheses, or use find or ls without \
+                             qualifiers",
+                        ));
+                    }
                     end_word(&mut cmd, &mut word);
                     parsed.indirect.push("a subshell");
                     self.i += 1;
@@ -290,6 +302,72 @@ impl<'a> Reader<'a> {
             && self
                 .peek(4)
                 .is_none_or(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | ')'))
+    }
+
+    /// Whether the parameter expansion whose body starts here runs its
+    /// value: zsh's `${~x}` (a pattern, so glob qualifiers run), zsh flags
+    /// `e` or `%` (`${(e)x}` substitutes again, `${(%)x}` expands as a
+    /// prompt), or bash's `${x@P}` (a prompt, whose `$(...)` runs).
+    fn runs_value(&self) -> bool {
+        let body: String = self
+            .src
+            .get(self.i..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|c| **c != '}')
+            .collect();
+        if body.starts_with(['~', '^', '=']) && body.contains('~') {
+            return true;
+        }
+        if let Some(flags) = body.strip_prefix('(') {
+            let flags = flags.split(')').next().unwrap_or_default();
+            if flags.contains(['e', '%', '~']) {
+                return true;
+            }
+        }
+        body.contains("@P")
+    }
+
+    /// Whether the `(` about to be read opens a zsh pattern rather than a
+    /// subshell: it follows a word with no space, or stands among a
+    /// command's arguments. In zsh, `ls *(e:'cmd':)`, `ls x(+f)` and `ls
+    /// (a|b)(e{'cmd'})` run code through glob qualifiers; in bash the same
+    /// shapes are errors or extended patterns. A function definition
+    /// (`name()`, `name ()`), an array (`name=(...)`) and grouping inside
+    /// `[[ ]]`, where zsh does not glob, are not patterns.
+    fn glob_paren(&self, cmd: &Simple, word: Option<&Word>) -> bool {
+        const OPENERS: &[&str] = &[
+            "!", "{", "then", "else", "elif", "do", "if", "while", "until", "time", "for",
+            "function",
+        ];
+        if cmd.words.first().is_some_and(|w| w.text == "[[") {
+            return false;
+        }
+        let empty = {
+            let mut at = self.i + 1;
+            while matches!(self.src.get(at), Some(' ' | '\t')) {
+                at += 1;
+            }
+            self.src.get(at) == Some(&')')
+        };
+        let args: Vec<&Word> = cmd
+            .words
+            .iter()
+            .filter(|w| !OPENERS.contains(&w.text.as_str()))
+            .collect();
+        match word {
+            Some(current) => {
+                let array = current
+                    .text
+                    .strip_suffix('=')
+                    .map(|name| name.strip_suffix('+').unwrap_or(name))
+                    .is_some_and(|name| {
+                        !name.is_empty() && name.chars().all(is_name_char) && !current.dynamic
+                    });
+                !(array || (empty && args.is_empty()))
+            }
+            None => !(args.is_empty() || (empty && args.len() == 1)),
+        }
     }
 
     /// Reads a `case` pattern up to its closing `)`. A pattern is not a
@@ -383,9 +461,12 @@ impl<'a> Reader<'a> {
             '$' => self.dollar(parsed, word, false)?,
             '`' => self.backtick(parsed, word)?,
             _ => {
-                if matches!(c, '*' | '?' | '[') || (c == '=' && word.text.is_empty()) {
+                if matches!(c, '*' | '?') || (c == '=' && word.text.is_empty()) {
                     // A pattern, or zsh's =cmd, which expands to a path.
                     word.dynamic = true;
+                }
+                if c == '[' {
+                    word.bracket = true;
                 }
                 word.text.push(c);
                 word.unquoted.push(c);
@@ -440,6 +521,13 @@ impl<'a> Reader<'a> {
                 // checked too.
                 word.dynamic = true;
                 self.i += 2;
+                if self.runs_value() {
+                    return Err(Syntax::new(
+                        "a parameter expansion that runs the variable's value \
+                         as code or a pattern (zsh's ${~x} or ${(e)x}, bash's \
+                         ${x@P}). Write the command out instead",
+                    ));
+                }
                 let mut depth = 1_usize;
                 while let Some(ch) = self.peek(0) {
                     if ch == '$' && self.peek(1) == Some('(') {
@@ -479,6 +567,10 @@ impl<'a> Reader<'a> {
                     }
                 }
             }
+            Some('~') if !quoted => Err(Syntax::new(
+                "zsh's $~x, which runs the variable's value as a pattern whose \
+                 glob qualifiers can run code. Write the pattern out instead",
+            )),
             Some(next) if is_name_char(next) || "@*#?$!-".contains(next) => {
                 word.dynamic = true;
                 self.i += 2;
@@ -545,6 +637,9 @@ impl<'a> Reader<'a> {
         }
         if self.i == start {
             return Err(Syntax::new(format!("{op} with no target")));
+        }
+        if target.bracket {
+            target.dynamic = true;
         }
         if (op == "<<" || op == "<<-") && (target.dynamic || target.text.is_empty()) {
             return Err(Syntax::new(
@@ -626,6 +721,11 @@ fn has_brace_list(text: &str) -> bool {
 fn end_word(cmd: &mut Simple, word: &mut Option<Word>) {
     if let Some(mut done) = word.take() {
         if has_brace_list(&done.unquoted) {
+            done.dynamic = true;
+        }
+        // `[` and `[[` are the test commands; a `[` anywhere else may be a
+        // pattern.
+        if done.bracket && !matches!(done.unquoted.as_str(), "[" | "[[") {
             done.dynamic = true;
         }
         cmd.words.push(done);
@@ -820,5 +920,25 @@ mod tests {
             ..Word::default()
         };
         assert_eq!(word.base(), "gh");
+    }
+
+    #[test]
+    fn test_brackets_are_words_and_code_running_patterns_are_refused() {
+        let parsed = parse("[ -f x ] && [[ -n y ]]").unwrap();
+        assert!(
+            parsed
+                .commands
+                .iter()
+                .all(|c| c.words.iter().all(|w| !w.dynamic))
+        );
+        assert!(parse("ls x[1]").unwrap().commands[0].words[1].dynamic);
+        assert!(parse("ls *(e:x:)").is_err());
+        assert!(parse("ls a(e{x})").is_err());
+        assert!(parse("print ${(e)x}").is_err());
+        assert!(parse("print ${~x}").is_err());
+        assert!(parse("print $~x").is_err());
+        assert!(parse("f() { echo; }").is_ok());
+        assert!(parse("xs=(a b)").is_ok());
+        assert!(parse("[[ ( -f x ) ]]").is_ok());
     }
 }

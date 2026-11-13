@@ -8,6 +8,7 @@ mod api;
 mod git;
 mod install;
 mod json;
+mod programs;
 mod protect;
 mod rules;
 mod shell;

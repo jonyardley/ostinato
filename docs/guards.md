@@ -99,6 +99,21 @@ owner's own guard stays on, and protection on GitHub's side is a separate
 question. Where a precise rule would be hard, it refuses the risky shape
 outright when an honest session would rarely meet it.
 
+The strategy, after two rounds of review: refuse whole classes of
+capability that run a program, rather than read what they run. git and the
+shells have too many ways to start a program (options such as
+`--upload-pack`, settings such as `core.fsmonitor`, variables such as
+`GIT_SSH_COMMAND`, builtins such as `hash -p`, zsh glob qualifiers), and
+every round of reading their contents found another spelling that slipped
+past. So in an Ostinato session each class is refused whatever it names,
+as long as honest sessions rarely need it, and each refusal says what to
+do instead.
+
+The hard lock is on GitHub's side, not here. Intrada's main has a ruleset
+with no bypass, so no push or merge from a session can land there whatever
+the guard misses. Ostinato's own main has no such ruleset, so in this
+repository the guard and the owner's review are all there is.
+
 In order:
 
 1. The event is checked. It must be JSON with `hook_event_name` set to
@@ -212,11 +227,10 @@ Hiding what runs:
   to any command except those that only print or search their arguments:
   `echo`, `printf`, `grep`, `rg`, `osti`, gh, and git after a subcommand
   other than `rebase`, `bisect`, `submodule`, `filter-branch`,
-  `difftool`, `mergetool` and `config`. git's own options before the
-  subcommand (`-c core.sshCommand=...`) and variables set for a command
-  (`GIT_EDITOR=...`) are always read, since git runs them. So `git rebase
-  -x 'gh pr merge 1'` and `awk 'BEGIN{system("gh pr merge 1")}'` are
-  refused, and `git commit -m "... gh pr merge ..."` runs.
+  `difftool`, `mergetool` and `config`, and `man` and the like. git's own
+  options before the subcommand and variables set for a command are
+  always read, since git runs them. So `awk 'BEGIN{system("gh pr merge
+  1")}'` is refused, and `git commit -m "... gh pr merge ..."` runs.
 - What a wrapper runs, read as a command of its own even when the line
   never mentions the rules: the first gh, git or wrapper among a
   wrapper's arguments (`timeout 60 gh api ...`, `command git send-pack`,
@@ -224,28 +238,109 @@ Hiding what runs:
   -c`, `eval`, `ssh`, `trap`, `alias` and the like) read as shell, and the
   body of `function f { ...; }`. A shell string the reader cannot follow,
   or one built from a variable (`bash -c "$X"`), is refused; nesting is
-  followed eight deep. The same goes for what git runs: a variable set
-  for a command, or a `git -c` value, that names gh or git
-  (`GIT_SSH_COMMAND='git ...'`), and for `rebase`, `bisect`, `submodule`
-  and the other git subcommands that run their arguments, the first gh,
-  git or wrapper after the subcommand and every word naming gh or git.
-  Code for python, perl, awk, node and the like is not read as shell; the
-  argument rule above catches only text reading like ready, merge or
-  push in it (see Known limits).
+  followed eight deep. The same goes for any other command given gh or
+  git as an argument (zsh's `noglob git ...`, `p git ...` after a
+  function `p`): what follows is read as a command. For `bisect run` and
+  `submodule foreach`, which run their arguments, the first gh, git or
+  wrapper after the subcommand, every word naming gh or git, and the
+  words joined into one line are read as shell, so `run 'g\it' ...` is
+  caught. A variable set for a command, or on its own, whose value names
+  gh or git or holds `$(` or a backtick as text (`PS4='$(...)'`), is read
+  as shell too, and so is any argument holding `$(` or a backtick as text
+  (`test -v 'a[$(...)]'`, `printf -v`). Code for python, perl, awk, node
+  and the like is not read as shell; the argument rule above catches only
+  text reading like ready, merge or push in it (see Known limits).
 - A shell reading its commands from standard input (no script and no
-  `-c`, or `-s`, `-`, `/dev/stdin`), as in `echo '...' | sh` or `bash
-  <<'EOF'`, and `source /dev/stdin`; and `xargs` or `parallel` running gh
-  or git, whose words then come from standard input.
+  `-c`, or `-s`, `-`, `/dev/stdin`, `--rcfile /dev/stdin` even with
+  `-c`), as in `echo '...' | sh` or `bash <<'EOF'`; `source /dev/stdin`
+  and `source <(...)`; `env -S`, which splits a string into a command;
+  and `xargs` or `parallel` running gh or git, whose words then come from
+  standard input.
 - Any command whose first words are `pr ready` or `pr merge`, which reads
   like gh under another name; `ln`, `cp`, `mv`, `install`, `rsync` or
-  `ditto` naming gh or git; and a substitution that looks up where gh or
-  git lives (`$(which gh)`, `$(command -v git)`).
+  `ditto` naming gh or git; any other command that reads the gh or git
+  program, by path (`cat /opt/homebrew/bin/gh > ./g`, `dd if=...`), with
+  `<`, or while writing to a file (`cat gh > ~/g`), `ls`, `file`, `stat`
+  and the like aside; and a substitution that looks up where gh or git
+  lives (`$(which gh)`, `$(command -v git)`).
 - `export`, `declare`, `typeset`, `local` or `readonly` of a `GIT_`
   variable that steers git, and such a variable set on its own. Those that
-  only change how git talks, logs or edits are fine: `GIT_SSH_COMMAND`,
-  `GIT_SSH`, `GIT_TERMINAL_PROMPT`, `GIT_ASKPASS`, `GIT_TRACE*`,
-  `GIT_CURL_VERBOSE`, the editor and pager, and the author and committer
-  names, emails and dates.
+  only change how git talks or logs are fine: `GIT_TERMINAL_PROMPT`,
+  `GIT_TRACE*`, `GIT_CURL_VERBOSE`, and the author and committer names,
+  emails and dates. Those that name a program are refused, below.
+
+Naming a program to run, refused as whole classes since the second
+review, whatever the program is:
+
+- A git option, on any subcommand, that names a program for git to run,
+  or any start of one, since git takes `--upl` for `--upload-pack`:
+  `--upload-pack` (fetch, pull, clone, ls-remote, fetch-pack),
+  `--receive-pack` and `--exec` (push, send-pack, fetch-pack, ls-remote,
+  archive, and rebase's command after each commit), `--template` (clone,
+  init: its hooks run), `--open-files-in-pager` (grep), `--extcmd`
+  (difftool), and the short forms `clone -u`, `grep -O`, `rebase -x` and
+  `difftool -x`; `git --exec-path=<dir>`; and `git send-email`,
+  `filter-branch`, `daemon`, `instaweb` and `web--browse`, which run
+  programs named in their options. The list, with the git manual page for
+  each, is in crates/guard/src/programs.rs.
+- An `ext::` or `fd::` address anywhere in a git command, in any case
+  (`git ls-remote 'ext::sh -c ...'`, `git remote add x ext::...`): git
+  runs the command it names.
+- Any git setting off a short allow list, set with `git -c`,
+  `--config-env`, `git clone -c` or `--config`, or written with `git
+  config` (reads pass): the allow list is `user.name`, `user.email`,
+  `color.*`, `advice.*`, `commit.gpgsign`, `tag.gpgsign`,
+  `init.defaultBranch`, `core.quotepath`, `core.autocrlf`,
+  `core.safecrlf`, `pull.rebase`, `pull.ff`, `merge.conflictStyle`,
+  `rebase.autoSquash`, `rebase.autoStash`, `safe.directory`,
+  `protocol.version`, `gc.auto` and `maintenance.auto`. Everything else is
+  refused, since git has many settings that run a program
+  (`core.sshCommand`, `core.fsmonitor`, `core.hooksPath`, `core.pager`,
+  `core.editor`, `diff.*.command`, `filter.*`, `credential.helper`,
+  `*.textconv`, `include.path`, `protocol.*.allow`) or send a push
+  elsewhere. `git config --edit`, `rename-section` and `remove-section`
+  are refused too.
+- A variable that names a program, a settings file or shell for
+  something to run later, set on a command, on its own, or with `export`
+  and the like: `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_PROXY_COMMAND`,
+  `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`,
+  `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`,
+  `GIT_CONFIG*` (`GIT_CONFIG_COUNT`, `_KEY_n`, `_VALUE_n`,
+  `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_GLOBAL` and the like),
+  `GIT_ALLOW_PROTOCOL`, `EDITOR`, `VISUAL`, `PAGER`, `GH_PAGER`,
+  `GH_EDITOR`, `GH_BROWSER`, `BROWSER`, `LESSOPEN`, `LESSCLOSE`,
+  `BASH_ENV`, `ENV`, `ZDOTDIR` and `PROMPT_COMMAND`. Each may still be
+  set to nothing, `cat`, `true`, `:`, `less` or `/dev/null`, which run
+  nothing the session chose (`GIT_PAGER=cat`, `GIT_EDITOR=true`). This
+  reverses the first round, which allowed `GIT_SSH_COMMAND`.
+- `gh config set` of `editor`, `pager` or `browser`.
+- Builtins that rebind a command name: `hash -p` and zsh's `hash
+  name=path` (`hash -d` is fine), `enable -f`, an alias whose value names
+  gh or git or starts with a wrapper (`alias p=git`; `alias ll='ls -la'`
+  is fine), and setting bash's `BASH_ALIASES` or `BASH_CMDS` or zsh's
+  `aliases`, `commands`, `functions` and the like, by assignment,
+  `typeset`, `set -A` or `read`.
+- Builtins that run a string later: `compgen` and `complete` with `-C` or
+  `-F`, `bind -x`, `mapfile` or `readarray` with `-C`, zsh's `sched`,
+  `zle` and `zstyle -e`.
+- zsh patterns that can run code: a `(` straight after a word or among a
+  command's arguments, which zsh reads as glob qualifiers (`ls
+  *(e:'...':)`, `ls *(e{'...'})`, `ls x(+f)`) or a pattern group (`echo
+  (a|b)(e:...:)`). Any qualifier counts, `*(.)` too, since telling them
+  apart is reading again. Not counted: a subshell at the start of a
+  command, a function definition (`f()`), an array (`xs=(a b)`) and
+  grouping inside `[[ ]]`, where zsh does not glob. Also refused: zsh's
+  `$~x` and `${~x}`, parameter flags holding `e` or `%` (`${(e)x}`),
+  bash's `${x@P}`, the `glob_subst` and `prompt_subst` options in any
+  spelling (`setopt`, `unsetopt no...`, `set -o`), and `emulate sh`,
+  `ksh`, `bash` or `csh`, which turn `glob_subst` on.
+- `gh pr create` without `--draft` (or `-d`), or with `--draft=false`:
+  the pull request would open ready for review.
+
+A leading `rtk`, or `rtk proxy`, is read through: the owner's hook
+rewrites many commands to that form and rtk runs the rest as it stands,
+so `rtk git push origin feature` is read as the push. An rtk option
+before the command is refused. No other runner is read this way.
 
 When a command mentions gh with ready or merge, or git with push (quotes
 and backslashes ignored, so `g"h"` and `pu\sh` count), anything that could
@@ -315,15 +410,46 @@ Refusals an honest session will meet, and how to get past them:
 - Naming `.claude` with anything but a reader, `mkdir -p .claude` and
   `git add .claude` included.
 
+Added by the second review:
+
+- `GIT_SSH_COMMAND='ssh -i key' git push` and `git -c
+  core.sshCommand=...`, which the first round allowed: put the key in
+  `~/.ssh/config` for the host, or leave the push to the owner.
+- `GIT_EDITOR=vim`, `GIT_PAGER='less -R'`, `EDITOR=...` and the other
+  program variables with any value but nothing, `cat`, `true`, `:`,
+  `less` or `/dev/null`: use `GIT_EDITOR=true`, `GIT_PAGER=cat` or
+  `--no-pager`.
+- `git -c` or `git config` with a setting off the allow list, such as
+  `git config core.hooksPath scripts/hooks` (this repository's own
+  `just install-hooks` runs that; leave it to the owner) or `git -c
+  core.pager=cat log` (use `--no-pager`).
+- `git rebase -x 'cargo test'` and `git difftool -x`: run the command
+  after each step yourself. `git fetch --upload-pack=...`: leave the
+  option out.
+- `gh pr create` without `--draft`: add `--draft`.
+- zsh glob qualifiers, harmless ones included (`ls *(.)`, `ls *(om)`):
+  use `ls`, `find` or `ls -t` instead. An unquoted `(` after a word, as in
+  `echo (x)`: quote it.
+- `alias p=git`, `hash -p`, `compgen -C`, `mapfile -C`, `env -S`, `source
+  <(...)` and zsh's `${(e)x}`: write the command out.
+- Text holding `$(` or a backtick around a refused command, in an
+  argument or a variable (`echo '$(gh pr merge 1)'` aside, since echo
+  only prints): put the text in a file.
+- `cat`, `head` or `dd` on the gh or git program by path: use `which`,
+  `ls -l` or `file`.
+
 Look alikes that run: `gh pr create --draft`, `gh pr view --json
 mergeable`, `gh pr comment` with "ready" or "gh pr merge" in the text, a
 GET of `pulls/<n>/merge` (with `--jq` before or after the path), an issue
 comment through `gh api`, `git push origin feature/main-menu`,
-`GIT_SSH_COMMAND='ssh -i key' git push origin feature`, `git commit -m`
-with "git push origin main" in the message, `grep` for the same words, a
-`case` statement, `git clean -fd -e .claude`, and heredoc bodies that
-only hold them as text. crates/guard/src/rules.rs has the full lists as
-tests.
+`GIT_TERMINAL_PROMPT=0 git push origin feature`, `GIT_PAGER=cat git log`,
+`GIT_EDITOR=true git rebase --continue`, `git -c user.name=x commit`,
+`git config user.email x`, `git commit -m` with "git push origin main" in
+the message, `grep` for the same words, a `case` statement, `git clean
+-fd -e .claude`, `[ -f x ]`, `[[ -n "$X" ]]`, `while [ ! -f done ]`,
+`rtk git push origin feature`, `f() { ...; }`, `xs=(a b)`, `for ((i=0;
+i<3; i++))`, and heredoc bodies that only hold them as text.
+crates/guard/src/rules.rs has the full lists as tests.
 
 ## Installing it
 
@@ -362,8 +488,23 @@ argument parsing, which is the foundation's.
   the session (`git p` for push), a workflow with an innocent name, other
   task runners (`npm run`, `cargo xtask`), git hooks, or a program that
   calls the GitHub API itself.
-- A copy of gh or git under another name, made outside the session, runs
-  unseen unless its first words are `pr ready` or `pr merge`.
+- A copy of gh or git under another name, made outside the session or
+  downloaded in it (`curl -o g ...`), or made by code the guard does not
+  read (python's `shutil.copy`), runs unseen unless its first words are
+  `pr ready` or `pr merge`.
+- git and gh settings already in place when the session starts, in
+  `.git/config`, `~/.gitconfig`, gh's own config or the environment Claude
+  Code passes on, are the owner's and are not read, except the push
+  settings the push rule asks git for. A program one of them names (a
+  `core.fsmonitor`, a `credential.helper`, a pager) runs as usual. So does
+  a remote helper, `git-remote-<name>`, that sits on the PATH.
+- The program classes are lists, taken from git's manual pages and the
+  bash and zsh manuals, except the git settings, which are an allow list.
+  An option, variable or builtin that runs a program and is missing from
+  them, or added to git or a shell later, is not refused until the lists
+  in crates/guard/src/programs.rs are brought up to date.
+- The guard reads the command as bash and zsh would; another shell's own
+  ways to run a string (fish, for one) are not known to it.
 - Code run by python, perl, awk, node and the like is not read as shell.
   Text in it that reads like ready, merge or push is refused, but code
   that runs another write (`os.system("git send-pack ...")`, a `gh api`

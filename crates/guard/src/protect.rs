@@ -209,6 +209,39 @@ pub fn copies_gh_or_git(name: &str, args: &[Word]) -> Option<String> {
     ))
 }
 
+/// Commands that may name the gh or git program by path, since they only
+/// say where it is or what it is, never what is in it.
+const PATH_ONLY: &[&str] = &[
+    "ls", "stat", "file", "readlink", "realpath", "du", "test", "[", "[[", "basename", "dirname",
+    "codesign", "otool",
+];
+
+/// Whether a word names the gh or git program itself, as a path or as
+/// `if=<path>`: its last part is exactly gh or git.
+fn names_program(word: &Word, by_path: bool) -> bool {
+    matches!(word.base().as_str(), "gh" | "git") && (!by_path || word.text.contains('/'))
+}
+
+/// A command that reads the gh or git program, which could copy it under
+/// another name (`cat /opt/homebrew/bin/gh > ./g`, `dd if=...`): one that
+/// names it by path, or reads it with `<`, or names it at all while writing
+/// to a file.
+pub fn reads_gh_or_git(name: &str, args: &[Word], redirects: &[Redirect]) -> Option<String> {
+    let by_path = !PATH_ONLY.contains(&name) && args.iter().any(|w| names_program(w, true));
+    let read_in = redirects
+        .iter()
+        .any(|r| !r.writes() && names_program(&r.target, true));
+    let written =
+        redirects.iter().any(Redirect::writes) && args.iter().any(|w| names_program(w, false));
+    (by_path || read_in || written).then(|| {
+        format!(
+            "{name} reads the gh or git program itself, which could copy it \
+             under another name, out of the guard's sight. Run gh or git by \
+             name, and use which or ls to see where it lives."
+        )
+    })
+}
+
 /// Whether the shell pattern `pattern` matches all of `name`: `*`, `?` and
 /// bracket lists, with `!` or `^` to negate and `a-z` ranges. As in the
 /// shell, a leading `.` in the name must be matched by a `.` in the
