@@ -23,8 +23,8 @@ subshells, and splits at `;`, `&&`, `||`, `|`, `&` and newlines. Every
 mentions gh and ready or merge, anything that could hide what runs is
 refused rather than guessed at: command substitution, backticks, subshells,
 process substitution, a heredoc that expands, a wrapper such as `bash -c`,
-`eval`, `xargs`, `env` or `sudo`, a shell function, and a command name built
-from a variable or a pattern. `gh api` calls that mark a pull request ready
+`eval`, `xargs`, `env` or `sudo`, gh given as an argument to anything, a
+shell function, and a command name built from a variable or a pattern. `gh api` calls that mark a pull request ready
 or merge one are refused outright, since which pull request cannot be told
 from the call.
 """
@@ -168,6 +168,8 @@ class _Reader:
                 end_cmd("\n")
                 self.i += 1
                 self.read_heredocs()
+            elif c == "\\" and self.peek(1) == "\n" and word is None:
+                self.i += 2  # a line continuation between words
             elif c == "#" and word is None:
                 while self.i < len(self.src) and self.peek() != "\n":
                     self.i += 1
@@ -277,6 +279,7 @@ class _Reader:
         elif nxt == "{":
             word.dynamic = True
             depth = 0
+            start = self.i
             while self.i < len(self.src):
                 ch = self.peek()
                 self.i += 1
@@ -285,6 +288,9 @@ class _Reader:
                 elif ch == "}":
                     depth -= 1
                     if depth == 0:
+                        body = self.src[start : self.i]
+                        if "$(" in body or "`" in body:
+                            self.parsed.indirect.append("command substitution")
                         return
             raise ShellSyntax("an unclosed ${")
         elif nxt == "'" and not quoted:
@@ -485,7 +491,7 @@ def ready_calls(command: str, cwd: str | None) -> list[ReadyCall]:
     """Every `gh pr ready` the command runs, in order. Raises Refusal when
     the command could run one, or mark ready or merge another way, in a way
     the hook cannot check."""
-    plain = re.sub(r"[\"'\\]", "", command)
+    plain = re.sub(r"[\"'\\]", "", command.replace("\\\n", ""))
     mentions_gh = bool(GH_WORD.search(plain))
     strict = bool(STRICT_WORD.search(plain))
     expands = "$" in command or "`" in command
@@ -536,6 +542,12 @@ def ready_calls(command: str, cwd: str | None) -> list[ReadyCall]:
             continue
         head = words[i]
         args = words[i + 1 :]
+        if strict and mentions_gh and any(_base(w) == "gh" for w in args):
+            raise Refusal(
+                f"gh is an argument of {head.text or 'a computed command'} in "
+                "a command that mentions ready or merge, so the hook cannot "
+                "tell whether it runs. Run gh directly."
+            )
         if head.text == "function" and not head.dynamic:
             if strict:
                 raise Refusal(

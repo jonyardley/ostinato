@@ -56,7 +56,7 @@ PLACEHOLDERS = {
 # "Pending: high level code review" does not count as a review. Leading list
 # markers, quotes, emphasis and numbering are stripped first.
 PLACEHOLDER_START = re.compile(
-    r"^(?:pending|not\s+run|to\s+be\s+done|tbd|to\s*-?\s*do)\b", re.IGNORECASE
+    r"^(?:pending|not\s+run|to\s+be\s+done|tbd|to-?do)\b", re.IGNORECASE
 )
 LEADING_MARKUP = re.compile(r"^[\s\d\-*+>#.()\[\]_`~|:]*")
 

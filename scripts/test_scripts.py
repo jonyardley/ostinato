@@ -94,6 +94,7 @@ class PrBody(unittest.TestCase):
             "Nothing to run by hand.",
             "Run `osti write --help` and read the flags.",
             "The review found one pending question, answered in the comments.",
+            "To do this by hand, run osti write --help.",
             "Pending.\n\nCode review high: no findings.",
             "```\ncargo run -q -- guard\n```",
         ):
@@ -223,6 +224,10 @@ class GuardReady(unittest.TestCase):
             'g"h" pr re\\ady 5',
             "if true; then gh pr ready 5; fi",
             "time gh pr ready 5",
+            "gh pr \\\n  ready 5",
+            "gh \\\n  pr ready 5",
+            "\\\n  gh pr ready 5",
+            "g\\\nh pr ready 5",
         ):
             self.assertTrue(self.refused(command), command)
 
@@ -311,6 +316,9 @@ class GuardReady(unittest.TestCase):
             "alias r='gh pr ready'",
             "git -c alias.r='!gh pr ready 5' r",
             "function f { gh pr ready 5; }; f",
+            "time -p gh pr ready 5",
+            "noglob gh pr ready 5",
+            "nocorrect gh pr ready 5",
         ):
             self.assertTrue(self.refused(command, body=FILLED), command)
 
@@ -326,6 +334,8 @@ class GuardReady(unittest.TestCase):
             "x=$(gh pr ready 5)",
             "gh pr ready $(echo 5)",
             "cat <<EOF\n$(gh pr ready 5)\nEOF",
+            "echo ${X:-$(gh pr ready 5)}",
+            "echo ${X:-`gh pr ready 5`}",
             'git commit -m "$(cat <<\'EOF\'\nfix gh pr ready\nEOF\n)"',
         ):
             self.assertTrue(self.refused(command, body=FILLED), command)
@@ -434,6 +444,15 @@ class GuardReadyProcess(unittest.TestCase):
 
 class RemoteUrls(unittest.TestCase):
     """The repo a directory belongs to, from real git repos."""
+
+    def setUp(self):
+        # Git hands hooks GIT_DIR and GIT_INDEX_FILE; without this the temp
+        # repos below would be the real one.
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in [n for n in os.environ if n.startswith("GIT_")]:
+            del os.environ[name]
 
     def repo(self, tmp: str, url: str | None) -> str:
         path = os.path.join(tmp, "r")
