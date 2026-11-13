@@ -1,0 +1,302 @@
+# The run record, version 1
+
+A run record is what an unattended loop did on one project: which items it
+picked, the stages its sessions finished, the drafts they opened, the
+questions they parked, how each attempt ended and what it cost. Loops write
+it through `osti write`; readers such as the Cockpit card and the weekly
+report read it. Nothing is read back from GitHub to know where a run is.
+
+## Where it lives
+
+One file per project, on the machine, never in a repo:
+
+- the folder is `$OSTINATO_HOME` when that is set and not empty, otherwise
+  `~/.local/state/ostinato/records/`;
+- the file is the project's `owner/repo` with the slash written as two
+  underscores and the whole name in lower case, plus `.jsonl`: the project
+  `jonyardley/intrada` writes to `jonyardley__intrada.jsonl`.
+
+An owner or repo name is letters, digits, dots, dashes and underscores, and
+is never `.` or `..`, so a project name cannot reach outside the folder.
+
+## Lines
+
+The file is UTF-8, one JSON object per line, each line ending in a newline.
+Lines are only ever appended. Every line has these four fields:
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `v` | whole number | The format version, 1 here |
+| `at` | text | When it happened, in UTC: `2026-11-13T14:02:11Z`. Fractions of a second are allowed when reading; `osti write` writes whole seconds, dropping any fraction given to `--at` |
+| `run` | text, not empty | The run the line belongs to, named by the loop, such as `r-1402` |
+| `event` | text | What happened: one of the events below |
+
+`osti write` puts these four first, then the event's own fields, then any
+extra fields, but a reader must not rely on the order.
+
+## Runs, attempts and sessions
+
+A run is one go of a loop, from `run_started` to `run_ended`. Within a run,
+the loop makes attempts at items; an attempt starts at `picked` and ends at
+`attempt_ended`, and the same item may be attempted again, in the same run
+or a later one, with the next attempt number. An attempt runs one or more
+Claude Code sessions, named by their session ids.
+
+That covers both shapes of loop:
+
+- a loop that starts one session per issue: a short run, one session per
+  attempt;
+- a standing team: one long run, attempts that overlap, and several
+  sessions per attempt (a writer of the criteria, a developer, a reviewer,
+  a tester), each named on the lines it writes.
+
+## Items
+
+An item is a host neutral key: the repo's name, `#`, and the issue's number
+on the host, such as `intrada#2806`. A pull request is a key of the same
+shape, such as `intrada#2848`. Either side of the `#` is letters, digits,
+dots, dashes and underscores; GitHub keys have a number after it, other
+hosts may use their own id. Any event about an item may carry `url`, the
+item's link.
+
+## Events
+
+Fields marked optional may be left out. An empty list is left out rather
+than written as `[]`, and an empty `caps` is left out rather than written
+as `{}`; a reader takes a missing list as empty. A list of sessions
+names each session once, with no spaces in an id, and `caps` gives each
+cap once.
+
+### run_started
+
+A loop started a run.
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `project` | text | The project, as `owner/repo` |
+| `caps` | object, optional | The run's caps by name, each a number zero or more, such as `{"issues":3,"session_hours":3,"silence_min":45,"spend_24h_usd":150}` |
+
+### picked
+
+The loop picked an item and starts an attempt at it.
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `item` | key | The item |
+| `url` | text, optional | Its link |
+| `attempt` | whole number from 1 | Which attempt at this item |
+
+### stage
+
+A session finished a stage of its work. Stage names are free text; the
+usual ones are `brief`, `built`, `reviewed` and `qa`, and a standing team
+might add `criteria` or `retro`.
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `item` | key | The item |
+| `url` | text, optional | Its link |
+| `stage` | text, not empty | The stage's name |
+| `attempt` | whole number from 1, optional | Which attempt |
+| `sessions` | list of text, optional | The sessions behind this stage |
+
+### draft
+
+A session opened a draft pull request for the item.
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `item` | key | The item |
+| `url` | text, optional | Its link |
+| `pr` | key | The pull request, such as `intrada#2848` |
+| `attempt` | whole number from 1, optional | Which attempt |
+| `sessions` | list of text, optional | The sessions behind it |
+
+### parked
+
+The attempt stopped with a question for the owner.
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `item` | key | The item |
+| `url` | text, optional | Its link |
+| `reason` | code | Why, as a short code of lower case letters, digits, underscores and dashes, so the weekly report can count them. Codes in use: `permission_prompt`, `needs_decision`, `silence`, `time_cap`, `spend_cap`, `sensitive_diff`, `no_draft` |
+| `question` | text, not empty | The question for the owner |
+| `attempt` | whole number from 1, optional | Which attempt |
+| `sessions` | list of text, optional | The sessions behind it |
+
+### attempt_ended
+
+An attempt at an item ended.
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `item` | key | The item |
+| `url` | text, optional | Its link |
+| `outcome` | text, not empty | One of `draft`, `parked`, `stalled`, `capped`, `failed`, `cancelled`. `osti write` writes only these; a reader keeps an outcome it does not know as text, so a newer loop can add one |
+| `cost_usd` | number zero or more, optional | What the attempt's sessions cost at API prices: a weight, never a bill. The sum of their running totals, so it double counts a session shared with other attempts (see below) |
+| `attempt` | whole number from 1, optional | Which attempt |
+| `sessions` | list of text, optional | Every session the attempt ran |
+| `session_costs` | object, optional | Each session's running total in US dollars at API prices when the line was written, by session id, such as `{"9f1c2a4e-0b7d-4c55-8e21-3a6d5b0c7e11":11.42}`. Names only sessions in `sessions`; a session that could not be priced is left out |
+
+`osti write attempt-ended` prices each named session through the price
+crate. Each session priced in full goes into `session_costs` at its
+running total, rounded to four decimal places, and `cost_usd` is the sum
+of those figures, rounded the same way, so the two always agree. A
+session is not priced in full when pricing fails for any reason, when it
+used a model with no price, or when any of its subagent transcripts could
+not be read; it is left out of `session_costs`, and `cost_usd` is left out
+too, so a cost is never a partial sum. With no sessions both are left out.
+When `cost_usd` is left out this way, `osti write` still writes the line
+and exits 0, and prints one line on standard error saying why. Transcript
+lines that are not valid JSON do not count against a session: one killed
+mid write leaves one torn last line, which pricing counts and skips.
+`--cost-usd` gives the cost directly and `--no-price` leaves it out, both
+without a word and without `session_costs`.
+
+**Shared sessions.** A session's figure is its running total: everything
+it has cost so far, not only its work on this attempt. A standing team's
+criteria writer, say, works on several attempts and is named on each of
+their `attempt_ended` lines, so adding up `cost_usd` across attempts
+counts it once per attempt. A session on one attempt only is unaffected.
+Readers that add up costs use `session_costs` instead:
+
+- **Per attempt**: a session's cost is shared out by the increase in its
+  running total since the previous `attempt_ended` line, in file order and
+  in any run, that named it in `session_costs`. The first attempt to name
+  it gets its whole figure. When a later figure is lower than the one
+  before (prices changed, say), that attempt gets nothing from it, and the
+  later figure becomes the base for the next. A line with no
+  `session_costs` counts its `cost_usd`, as before.
+- **Total spend** counts each session once, at its latest figure.
+
+### run_ended
+
+The run ended.
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `attempts` | whole number, optional | How many attempts the run made |
+
+## Extra fields
+
+A line may carry fields this page does not name. Readers keep them and pass
+them on; they are never an error. `osti write` adds one with
+`--field KEY=VALUE`, given after the event:
+
+- the value is always written as a JSON string, exactly as given, so
+  `--field seat=dev` writes `"seat":"dev"` and `--field tokens=1200` writes
+  `"tokens":"1200"`; a reader that wants a number parses it;
+- the key is letters, digits and underscores, not starting with a digit;
+- a key the format names for any event (`v`, `at`, `run`, `event`,
+  `project`, `caps`, `item`, `url`, `attempt`, `stage`, `pr`, `reason`,
+  `question`, `outcome`, `cost_usd`, `sessions`, `session_costs`,
+  `attempts`) is refused, on
+  every event, so one name never means two things; use the event's own flag
+  instead;
+- the same key twice on one line is refused.
+
+## Reading rules
+
+A reader reads on past a line it cannot use wherever this page says so,
+and `osti check` reports every line either way:
+
+| A line that | Readers | `osti check` |
+| --- | --- | --- |
+| is torn | skip it | lists it, exit 0 |
+| is an unknown event | skip it | lists it, exit 0 |
+| has a newer version | skip it | lists it, exit 0 |
+| has an outcome this version does not know | keep it, with the outcome as text | passes it |
+| names a session twice in a list | keep it | a problem, exit 1 |
+| has `session_costs` naming a session not in `sessions`, or, alongside `cost_usd`, not pricing every session or not adding up to it | keep it | a problem, exit 1 |
+| breaks this page in any other way | stop with an error naming the line | a problem, exit 1 |
+
+- **Unknown events** are skipped by readers, not errors, so a newer loop can
+  write an event an older reader does not know.
+- **A newer version**: a line whose `v` is above 1 is skipped the same way.
+  Additions such as new fields, new events or new outcomes do not change
+  `v`; only a change that would make a version 1 reader misread a line
+  does.
+- **A torn line** is one a writer did not finish: it is not a whole JSON
+  object, because it stops in the middle of a JSON value, or in the middle
+  of a character with what comes before stopping in the middle of a JSON
+  value. It is usually the last line, with no newline. Before appending,
+  `osti write` finishes a file that does not end in a newline by adding
+  one, so a torn line stays on its own and stays torn; readers skip it
+  wherever it is. A whole JSON object is never torn, newline or not: when
+  it breaks this page it is reported like any other line.
+- **Names given twice**: a writer names each session once in a list and
+  gives each cap once (`osti write` refuses a line that does not), but a
+  reader keeps such a line rather than lose the rest of the record. JSON
+  readers keep one of two keys with the same name, so a cap given twice
+  never reaches a reader.
+- **Costs that do not match**: `osti write` writes `session_costs` that
+  match the line's sessions and its `cost_usd`, and refuses a line that
+  does not; a reader keeps such a line, with its fields as they are.
+- **Anything else that does not match this page**, such as a known event
+  missing a field, a field of the wrong type, a line that is not JSON or
+  not UTF-8, or an empty line, stops a reader with an error naming the
+  line, since a reader that went on could misreport the run. `osti check`
+  reports each one with its line number.
+
+## Writing rules
+
+- Each line is appended with one write, under an exclusive lock on the
+  file, so two sessions writing at once never interleave.
+- `osti write` checks the line against this page before writing it, so a
+  line it writes always passes `osti check`.
+- The line is written before the issue note is posted. If posting fails,
+  the line stays, and `osti write` exits 3 saying so: do not run the same
+  write again, or the record gets the line twice. Exit 1 means nothing was
+  written: the write was refused, or the record could not be written.
+
+## The issue note
+
+`picked`, `stage`, `draft`, `parked` and `attempt-ended` also post a note
+on the item's issue through gh, in the same call, unless `--no-note` is
+given; the run's own events post none. The note goes to the issue `--url`
+links to when it is a github.com (or www.github.com) issue or pull request
+link, otherwise to the project's owner, the key's repo and the key's
+number, so `intrada#2806` in `jonyardley/intrada` is issue 2806 of
+`jonyardley/intrada`. A note on a pull request goes through
+`gh issue comment` with the pull request's number, which gh takes as
+well. These need `--no-note`, and without it are refused before the line
+is written:
+
+- a key with no number and no GitHub link;
+- a github.com link that is not `/owner/repo/issues/N` or
+  `/owner/repo/pull/N`, such as a discussion or a pull request's files,
+  rather than the note going to the key's issue instead;
+- an issue gh would refuse, such as a repo name starting with a dash.
+
+Without `--body` or `--body-file`, the note is one heading and a line:
+
+| Event | Usual note |
+| --- | --- |
+| picked | **Ostinato: picked**, then "Attempt 1." |
+| stage | **Ostinato: built**, named for the stage |
+| draft | **Ostinato: draft**, then "Draft pull request intrada#2848." |
+| parked | **Ostinato: parked** (the reason), then the question |
+| attempt-ended | **Ostinato: attempt 1 ended, draft** |
+
+`--body TEXT` or `--body-file PATH` (`-` reads standard input) posts the
+text as it is in place of the usual note, so the caller writes the heading,
+the summary, the pull request's link and its CI state. An empty note is
+refused before the line is written.
+
+## An example
+
+One issue from ready to a draft pull request, with an illustrative cost:
+
+```json
+{"v":1,"at":"2026-11-13T14:22:30Z","run":"r-1422","event":"run_started","project":"jonyardley/intrada","caps":{"issues":3,"session_hours":3,"silence_min":45,"spend_24h_usd":150}}
+{"v":1,"at":"2026-11-13T14:22:47Z","run":"r-1422","event":"picked","item":"intrada#2806","url":"https://github.com/jonyardley/intrada/issues/2806","attempt":1}
+{"v":1,"at":"2026-11-13T14:23:31Z","run":"r-1422","event":"stage","item":"intrada#2806","stage":"brief","attempt":1,"sessions":["9f1c2a4e-0b7d-4c55-8e21-3a6d5b0c7e11"]}
+{"v":1,"at":"2026-11-13T14:39:48Z","run":"r-1422","event":"draft","item":"intrada#2806","pr":"intrada#2848","attempt":1,"sessions":["9f1c2a4e-0b7d-4c55-8e21-3a6d5b0c7e11"]}
+{"v":1,"at":"2026-11-13T14:40:05Z","run":"r-1422","event":"attempt_ended","item":"intrada#2806","outcome":"draft","cost_usd":11.42,"attempt":1,"sessions":["9f1c2a4e-0b7d-4c55-8e21-3a6d5b0c7e11"],"session_costs":{"9f1c2a4e-0b7d-4c55-8e21-3a6d5b0c7e11":11.42}}
+{"v":1,"at":"2026-11-13T14:40:06Z","run":"r-1422","event":"run_ended","attempts":1}
+```
+
+fixtures/records holds whole records written by hand: this run in full, a
+parked attempt that is picked again, a record with a torn last line, and a
+standing team.
