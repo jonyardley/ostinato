@@ -226,13 +226,32 @@ fn names_program(word: &Word, by_path: bool) -> bool {
 /// another name (`cat /opt/homebrew/bin/gh > ./g`, `dd if=...`): one that
 /// names it by path, or reads it with `<`, or names it at all while writing
 /// to a file.
-pub fn reads_gh_or_git(name: &str, args: &[Word], redirects: &[Redirect]) -> Option<String> {
-    let by_path = !PATH_ONLY.contains(&name) && args.iter().any(|w| names_program(w, true));
+pub fn reads_gh_or_git(
+    name: &str,
+    args: &[Word],
+    redirects: &[Redirect],
+    wrapper: bool,
+) -> Option<String> {
+    if PATH_ONLY.contains(&name) {
+        return None;
+    }
+    // A wrapper whose command is gh or git runs it (`timeout 60
+    // /opt/homebrew/bin/gh pr view 8`); that gh is checked as gh.
+    let runs_it = wrapper
+        && args
+            .iter()
+            .find(|w| {
+                !w.text.starts_with('-')
+                    && !w.text.contains('=')
+                    && !w.text.starts_with(|c: char| c.is_ascii_digit())
+            })
+            .is_some_and(|w| names_program(w, false));
+    let by_path = !runs_it && args.iter().any(|w| names_program(w, true));
     let read_in = redirects
         .iter()
         .any(|r| !r.writes() && names_program(&r.target, true));
     let written =
-        redirects.iter().any(Redirect::writes) && args.iter().any(|w| names_program(w, false));
+        redirects.iter().any(writes_a_file) && args.iter().any(|w| names_program(w, false));
     (by_path || read_in || written).then(|| {
         format!(
             "{name} reads the gh or git program itself, which could copy it \
@@ -240,6 +259,21 @@ pub fn reads_gh_or_git(name: &str, args: &[Word], redirects: &[Redirect]) -> Opt
              name, and use which or ls to see where it lives."
         )
     })
+}
+
+/// Whether a redirection writes to a file that keeps what it is given:
+/// not a copy of another descriptor (`2>&1`) and not `/dev/null` or the
+/// terminal's own streams.
+fn writes_a_file(redirect: &Redirect) -> bool {
+    let target = redirect.target.text.as_str();
+    let duplicate =
+        redirect.op == ">&" && (target == "-" || target.chars().all(|c| c.is_ascii_digit()));
+    redirect.writes()
+        && !duplicate
+        && !matches!(
+            target,
+            "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty"
+        )
 }
 
 /// Whether the shell pattern `pattern` matches all of `name`: `*`, `?` and

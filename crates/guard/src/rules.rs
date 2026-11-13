@@ -896,7 +896,7 @@ impl Walk<'_> {
             && !LOCATORS.contains(&name)
             && name != "gh"
             && name != "git"
-            && let Some(reason) = protect::reads_gh_or_git(name, args, redirects)
+            && let Some(reason) = protect::reads_gh_or_git(name, args, redirects, is_wrapper(name))
         {
             return Some(reason);
         }
@@ -3209,6 +3209,34 @@ mod tests {
             "gh pr create --draft=true --fill",
             "gh config get editor",
             "gh config set git_protocol ssh",
+        ]);
+    }
+
+    #[test]
+    fn honest_lines_near_the_new_classes_run() {
+        assert_allowed(&[
+            "command -v gh >/dev/null 2>&1 && gh --version",
+            "hash git 2>/dev/null || echo missing",
+            "brew install gh 2>&1 | tail -3",
+            "ls -l /opt/homebrew/bin/gh 2>/dev/null",
+            "timeout 60 /opt/homebrew/bin/gh pr view 8",
+            "/opt/homebrew/bin/gh pr view 8 2>/dev/null",
+            "echo $(( 2 * (3 + 4) ))",
+            "(( n > (m + 1) )) && echo y",
+            "ENV=production npm run build",
+            "BROWSER=none npm start",
+            "which git > where.txt",
+        ]);
+        assert_refused(&[
+            "(( $(git send-pack ../r feature:trunk) ))",
+            "echo $(( $(g\\it send-pack ../r feature:trunk) + 1 ))",
+            "echo $(( `git send-pack ../r feature:trunk` ))",
+            "((cd x) ; git send-pack ../r feature:trunk)",
+            "timeout 60 cat /opt/homebrew/bin/gh > g",
+            "env cat /opt/homebrew/bin/gh > g",
+            "cat /opt/homebrew/bin/gh &> g",
+            "cat gh >& g",
+            "ENV=/dev/stdin sh -ic :",
         ]);
     }
 }

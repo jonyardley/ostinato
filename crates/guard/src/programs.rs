@@ -127,9 +127,10 @@ const PROGRAM_VARS: &[&str] = &[
 ];
 
 /// Values a program variable may still take: none of them runs anything
-/// the session chose. `GIT_PAGER=cat`, `GIT_EDITOR=true` and
-/// `GIT_CONFIG_GLOBAL=/dev/null` are the honest uses.
-const SAFE_PROGRAM_VALUES: &[&str] = &["", "cat", "true", ":", "less", "/dev/null"];
+/// the session chose. `GIT_PAGER=cat`, `GIT_EDITOR=true`,
+/// `GIT_CONFIG_GLOBAL=/dev/null` and `BROWSER=none` are the honest uses.
+const SAFE_PROGRAM_VALUES: &[&str] =
+    &["", "cat", "true", "false", ":", "less", "none", "/dev/null"];
 
 /// Shell variables that hold command names: bash's `BASH_ALIASES` and
 /// `BASH_CMDS`, and zsh's `aliases`, `commands`, `functions` and the like.
@@ -296,7 +297,12 @@ pub fn variable(name: &str, value: Option<&Word>) -> Option<String> {
     if !program {
         return None;
     }
-    let safe = value.is_none_or(|v| !v.dynamic && SAFE_PROGRAM_VALUES.contains(&v.text.trim()));
+    let safe = value.is_none_or(|v| {
+        // Only an interactive shell reads ENV, as a path; `ENV=production`
+        // names no file.
+        let plain_env = base == "ENV" && !v.text.contains(['/', '$']);
+        !v.dynamic && (plain_env || SAFE_PROGRAM_VALUES.contains(&v.text.trim()))
+    });
     (!safe).then(|| {
         format!(
             "{base} names a program or a settings file for git, gh or the shell \

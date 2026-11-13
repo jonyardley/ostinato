@@ -652,10 +652,11 @@ fn the_marker_and_the_default_branch_record_are_kept() -> TestResult {
 fn deep_or_huge_commands_refuse_with_exit_2() -> TestResult {
     let dir = scratch("deep")?;
     for depth in [1_000, 10_000, 100_000] {
-        // Subshells open the command; after `echo`, a ( is a zsh pattern,
-        // refused before any nesting is read (below).
+        // Spaced subshells open the command (`((` is arithmetic); after
+        // `echo`, a ( is a zsh pattern, refused before any nesting is read
+        // (below).
         for (prefix, open, close) in [
-            ("", "(", ")"),
+            ("", "( ", " )"),
             ("echo ", "$(", ")"),
             ("echo ", "\"$(", ")\""),
         ] {

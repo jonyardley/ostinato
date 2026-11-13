@@ -260,9 +260,11 @@ Hiding what runs:
   like gh under another name; `ln`, `cp`, `mv`, `install`, `rsync` or
   `ditto` naming gh or git; any other command that reads the gh or git
   program, by path (`cat /opt/homebrew/bin/gh > ./g`, `dd if=...`), with
-  `<`, or while writing to a file (`cat gh > ~/g`), `ls`, `file`, `stat`
-  and the like aside; and a substitution that looks up where gh or git
-  lives (`$(which gh)`, `$(command -v git)`).
+  `<`, or while writing to a file (`cat gh > ~/g`; `2>&1` and `/dev/null`
+  do not count), `ls`, `file`, `stat` and the like aside, and a wrapper
+  whose own command is gh or git (`timeout 60 /opt/homebrew/bin/gh ...`)
+  aside; and a substitution that looks up where gh or git lives (`$(which
+  gh)`, `$(command -v git)`).
 - `export`, `declare`, `typeset`, `local` or `readonly` of a `GIT_`
   variable that steers git, and such a variable set on its own. Those that
   only change how git talks or logs are fine: `GIT_TERMINAL_PROMPT`,
@@ -309,9 +311,10 @@ review, whatever the program is:
   `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_GLOBAL` and the like),
   `GIT_ALLOW_PROTOCOL`, `EDITOR`, `VISUAL`, `PAGER`, `GH_PAGER`,
   `GH_EDITOR`, `GH_BROWSER`, `BROWSER`, `LESSOPEN`, `LESSCLOSE`,
-  `BASH_ENV`, `ENV`, `ZDOTDIR` and `PROMPT_COMMAND`. Each may still be
-  set to nothing, `cat`, `true`, `:`, `less` or `/dev/null`, which run
-  nothing the session chose (`GIT_PAGER=cat`, `GIT_EDITOR=true`). This
+  `BASH_ENV`, `ENV` (when it names a path), `ZDOTDIR` and
+  `PROMPT_COMMAND`. Each may still be set to nothing, `cat`, `true`,
+  `false`, `:`, `less`, `none` or `/dev/null`, which run nothing the
+  session chose (`GIT_PAGER=cat`, `GIT_EDITOR=true`, `BROWSER=none`). This
   reverses the first round, which allowed `GIT_SSH_COMMAND`.
 - `gh config set` of `editor`, `pager` or `browser`.
 - Builtins that rebind a command name: `hash -p` and zsh's `hash
@@ -324,7 +327,8 @@ review, whatever the program is:
   `-F`, `bind -x`, `mapfile` or `readarray` with `-C`, zsh's `sched`,
   `zle` and `zstyle -e`.
 - zsh patterns that can run code: a `(` straight after a word or among a
-  command's arguments, which zsh reads as glob qualifiers (`ls
+  command's arguments, outside arithmetic (`$(( 2 * (3 + 4) ))` is
+  fine), which zsh reads as glob qualifiers (`ls
   *(e:'...':)`, `ls *(e{'...'})`, `ls x(+f)`) or a pattern group (`echo
   (a|b)(e:...:)`). Any qualifier counts, `*(.)` too, since telling them
   apart is reading again. Not counted: a subshell at the start of a

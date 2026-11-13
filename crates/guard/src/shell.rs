@@ -104,6 +104,12 @@ pub fn parse(command: &str) -> Result<Parsed, Syntax> {
     Ok(parsed)
 }
 
+/// Reserved words that may open a command before its own words, and
+/// `function`, which may come before a function's name.
+const OPENERS: &[&str] = &[
+    "!", "{", "then", "else", "elif", "do", "if", "while", "until", "time", "for", "function",
+];
+
 /// Reserved words that may come before `case` in the same command.
 const BEFORE_CASE: &[&str] = &[
     "!", "{", "then", "else", "elif", "do", "if", "while", "until", "time",
@@ -233,6 +239,16 @@ impl<'a> Reader<'a> {
                     self.redirect(parsed, &mut cmd)?;
                 }
                 '(' => {
+                    // `((...))` at the start of a command is arithmetic.
+                    if word.is_none()
+                        && self.peek(1) == Some('(')
+                        && cmd.words.iter().all(|w| OPENERS.contains(&w.text.as_str()))
+                        && let Some(end) = self.arith_end(self.i + 2)
+                    {
+                        self.i += 2;
+                        self.arith(parsed, end)?;
+                        continue;
+                    }
                     if self.glob_paren(&cmd, word.as_ref()) {
                         return Err(Syntax::new(
                             "a ( straight after a word or among a command's \
@@ -304,6 +320,44 @@ impl<'a> Reader<'a> {
                 .is_none_or(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | ')'))
     }
 
+    /// Where arithmetic whose body starts at `from`, just after its `((`,
+    /// ends: the index past its closing `))`. `None` when the parentheses
+    /// close another way, as in `((cmd) )`, which is two subshells.
+    fn arith_end(&self, from: usize) -> Option<usize> {
+        let mut depth = 0_usize;
+        let mut at = from;
+        while let Some(&c) = self.src.get(at) {
+            match c {
+                '\'' | '"' => {
+                    let close = (at + 1..self.src.len()).find(|&k| self.src.get(k) == Some(&c))?;
+                    at = close + 1;
+                    continue;
+                }
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                ')' => return (self.src.get(at + 1) == Some(&')')).then_some(at + 2),
+                _ => {}
+            }
+            at += 1;
+        }
+        None
+    }
+
+    /// Reads arithmetic up to `end`. Its parentheses only group, but a
+    /// substitution in it runs, so that is read like any other.
+    fn arith(&mut self, parsed: &mut Parsed, end: usize) -> Result<(), Syntax> {
+        let mut scratch = Word::default();
+        while self.i + 2 < end {
+            match self.peek(0) {
+                Some('$') => self.dollar(parsed, &mut scratch, true)?,
+                Some('`') => self.backtick(parsed, &mut scratch)?,
+                _ => self.i += 1,
+            }
+        }
+        self.i = end;
+        Ok(())
+    }
+
     /// Whether the parameter expansion whose body starts here runs its
     /// value: zsh's `${~x}` (a pattern, so glob qualifiers run), zsh flags
     /// `e` or `%` (`${(e)x}` substitutes again, `${(%)x}` expands as a
@@ -336,10 +390,6 @@ impl<'a> Reader<'a> {
     /// (`name()`, `name ()`), an array (`name=(...)`) and grouping inside
     /// `[[ ]]`, where zsh does not glob, are not patterns.
     fn glob_paren(&self, cmd: &Simple, word: Option<&Word>) -> bool {
-        const OPENERS: &[&str] = &[
-            "!", "{", "then", "else", "elif", "do", "if", "while", "until", "time", "for",
-            "function",
-        ];
         if cmd.words.first().is_some_and(|w| w.text == "[[") {
             return false;
         }
@@ -511,6 +561,12 @@ impl<'a> Reader<'a> {
         match self.peek(1) {
             Some('(') => {
                 word.dynamic = true;
+                if self.peek(2) == Some('(')
+                    && let Some(end) = self.arith_end(self.i + 3)
+                {
+                    self.i += 3;
+                    return self.arith(parsed, end);
+                }
                 parsed.indirect.push("command substitution");
                 self.i += 2;
                 self.nest(parsed, ')')
