@@ -91,7 +91,7 @@ fn names_protected(text: &str) -> bool {
 /// Whether the raw command mentions the marker or `.claude` anywhere, so a
 /// word built from a variable could name it.
 pub fn line_mentions_marker(raw_lower: &str) -> bool {
-    raw_lower.contains(".claude") || raw_lower.contains("ostinato")
+    raw_lower.contains(".claude") || raw_lower.contains("ostinato-session")
 }
 
 fn is_pattern(text: &str) -> bool {

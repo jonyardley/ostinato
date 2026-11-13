@@ -1,12 +1,14 @@
 //! A small shell reader: enough of sh, bash and zsh to find every simple
 //! command a Bash tool call runs, at every depth, and to notice what it
-//! cannot follow. A port of the reader in `scripts/hooks/guard_ready.py`, so
-//! the two hooks read a command the same way.
+//! cannot follow. It began as a port of the reader in
+//! `scripts/hooks/guard_ready.py`; since then it also follows `case`, keeps
+//! redirection targets and limits nesting depth, which the Python reader
+//! does not, so the two no longer read every command the same way.
 //!
 //! It knows quotes, escapes, comments, redirections, heredocs, `$(...)`,
-//! backticks and subshells, and splits at `;`, `&&`, `||`, `|`, `&` and
-//! newlines. It does not run or expand anything: a word whose value the
-//! shell would compute is marked dynamic instead.
+//! backticks, subshells and `case`, and splits at `;`, `&&`, `||`, `|`, `&`
+//! and newlines. It does not run or expand anything: a word whose value
+//! the shell would compute is marked dynamic instead.
 
 /// One shell word after quote removal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

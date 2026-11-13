@@ -59,23 +59,23 @@ appeared, and `claude agents --json` listed neither afterwards.
   hooks. Both launches printed "Starting background service", so this
   shows only that a freshly started service passes the launcher's
   environment on; it does not show that one already running does.
+- The owner's own hooks in ~/.claude still run as well; the guard adds to
+  them and does not replace them.
 
-Which signal to rely on: the loop sets both, and either one is enough to
-guard a session. `OSTINATO_RUN` is the stronger, because the hook's
-environment comes from Claude Code, not from the session's shell, so
-nothing the session runs can unset it; but it was shown to reach the
-hooks only of a freshly started background service. The marker file
-does not depend on the service, but it sits in the worktree, where the
-session can reach it, so the guard refuses commands that would remove or
-change it (see below). Neither is enough on its own: the variable may not
-arrive, and the marker could still be changed by a tool other than Bash.
+Which signal to rely on: the loop sets both. Whichever one the guard
+sees marks the session, but neither can be relied on alone, for
+different reasons. `OSTINATO_RUN` cannot be changed by the session,
+because the hook's environment comes from Claude Code, not from the
+session's shell; but it was shown to reach the hooks only of a freshly
+started background service. The marker file does not depend on the
+service, but it sits in the worktree, where the session can reach it, so
+the guard refuses Bash commands that would remove or change it (see
+below), and a tool other than Bash could still change it.
 
 Still open, and not proved in this check: that `CLAUDE_PROJECT_DIR`
 reaches a background session's hooks, and that the event's `cwd` follows
 a `cd` the session ran earlier. The guard uses both when they are there
 and does not depend on either.
-- The owner's own hooks in ~/.claude still run as well; the guard adds to
-  them and does not replace them.
 
 ### Limits of the check
 
@@ -125,8 +125,9 @@ In order:
 4. Outside an Ostinato session, every well formed event is allowed, and
    the command is not read at all.
 5. In one, other tools are allowed, and a Bash command is read by a small
-   shell reader (a port of the one in `scripts/hooks/guard_ready.py`) and
-   checked against the rules below. A command the reader cannot follow,
+   shell reader (it began as a port of the one in
+   `scripts/hooks/guard_ready.py`, and now also follows `case` and limits
+   depth, which that one does not) and checked against the rules below. A command the reader cannot follow,
    such as one with an unclosed quote, is refused, and so is one longer
    than 1 MiB or with substitutions, subshells or backticks nested more
    than 200 deep.
@@ -209,11 +210,21 @@ Hiding what runs:
 - An argument that reads like a command line marking ready, merging or
   pushing (gh followed by ready or merge, or git followed by push), given
   to any command except those that only print or search their arguments:
-  `echo`, `printf`, `grep`, `rg`, `osti`, gh, and git other than
-  `rebase`, `bisect`, `submodule`, `filter-branch`, `difftool`,
-  `mergetool` and `config`. So `git rebase -x 'gh pr merge 1'` and
-  `awk 'BEGIN{system("gh pr merge 1")}'` are refused, and `git commit -m
-  "... gh pr merge ..."` runs.
+  `echo`, `printf`, `grep`, `rg`, `osti`, gh, and git after a subcommand
+  other than `rebase`, `bisect`, `submodule`, `filter-branch`,
+  `difftool`, `mergetool` and `config`. git's own options before the
+  subcommand (`-c core.sshCommand=...`) and variables set for a command
+  (`GIT_EDITOR=...`) are always read, since git runs them. So `git rebase
+  -x 'gh pr merge 1'` and `awk 'BEGIN{system("gh pr merge 1")}'` are
+  refused, and `git commit -m "... gh pr merge ..."` runs.
+- What a wrapper runs, read as a command of its own even when the line
+  never mentions the rules: the first gh, git or wrapper among a
+  wrapper's arguments (`timeout 60 gh api ...`, `command git send-pack`,
+  `sudo -u me bash -c ...`), every argument of a shell (`bash -c`, `sh
+  -c`, `eval`, `ssh`, `trap`, `alias` and the like) read as shell, and the
+  body of `function f { ...; }`. A shell string the reader cannot follow
+  is refused; nesting is followed eight deep. Code for python, perl, node
+  and the like is not read as shell; the argument rule above covers it.
 - Any command whose first words are `pr ready` or `pr merge`, which reads
   like gh under another name; `ln`, `cp`, `mv`, `install`, `rsync` or
   `ditto` naming gh or git; and a substitution that looks up where gh or
@@ -329,6 +340,9 @@ argument parsing, which is the foundation's.
   Write tool changing the marker, `.git/config` or a script. The push
   rule reads git's push settings at push time, so an edited
   `.git/config` is still caught there.
+- A comment, label or review that a merge bot or workflow acts on (an
+  automerge label, a bot command in a comment) can merge out of sight;
+  the guard allows comments and labels.
 - The guard reads only the command in front of it. It cannot see inside a
   script file, a recipe with an innocent name, a git alias set up before
   the session (`git p` for push), a workflow with an innocent name, other

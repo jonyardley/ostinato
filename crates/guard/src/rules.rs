@@ -212,6 +212,17 @@ const TEXT_ONLY: &[&str] = &[
 /// Commands that find where a program lives.
 const LOCATORS: &[&str] = &["which", "whereis", "type", "where"];
 
+/// Wrappers that run a string as shell, so their arguments are read as
+/// shell too.
+const SHELL_STRINGS: &[&str] = &[
+    "bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "csh", "tcsh", "yash", "busybox", "eval",
+    "su", "runuser", "ssh", "watch", "script", "flock", "parallel", "trap", "alias",
+];
+
+/// How deep commands run by other commands (`sudo bash -c '...'`) are
+/// followed before the guard refuses.
+const MAX_INNER: usize = 8;
+
 /// The answer for one command: `None` lets it run, `Some` refuses it.
 pub type Verdict = Option<String>;
 
@@ -267,6 +278,7 @@ pub fn check(command: &str, cwd: Option<&Path>, branches: &[String], repo: &dyn 
         repo,
         branches,
         raw_lower: command.to_ascii_lowercase(),
+        depth: 0,
     };
     for cmd in &parsed.commands {
         if let Some(reason) = walk.command(cmd) {
@@ -372,6 +384,8 @@ struct Walk<'a> {
     repo: &'a dyn Repo,
     branches: &'a [String],
     raw_lower: String,
+    /// How many commands run by other commands the walk is inside.
+    depth: usize,
 }
 
 impl Walk<'_> {
@@ -438,13 +452,22 @@ impl Walk<'_> {
             ));
         }
         if head.text == "function" {
-            return strict.then(|| {
-                format!(
+            if strict {
+                return Some(format!(
                     "the command defines a shell function and mentions {}, so \
                      the guard cannot tell what runs.",
                     self.mentions.topic()
-                )
-            });
+                ));
+            }
+            // `function NAME { BODY; }`: the body's first command shares
+            // this one's words, so it is checked as a command of its own.
+            let body: Vec<Word> = args
+                .iter()
+                .skip(1)
+                .skip_while(|w| w.text == "{")
+                .cloned()
+                .collect();
+            return self.inner(cmd, body);
         }
         if HEADERS.contains(&head.text.as_str()) {
             return None;
@@ -454,14 +477,15 @@ impl Walk<'_> {
             return Some(reason);
         }
         if is_wrapper(&name) {
-            return strict.then(|| {
-                format!(
+            if strict {
+                return Some(format!(
                     "the command runs something through {} and mentions {}, so \
                      the guard cannot tell what runs. Run it directly.",
                     head.text,
                     self.mentions.topic()
-                )
-            });
+                ));
+            }
+            return self.wrapped(&name, args, cmd);
         }
         let verdict = self.dispatch(&name, args, piped, git_env.is_some());
         if moves_head(&name, args) {
@@ -470,13 +494,86 @@ impl Walk<'_> {
         verdict
     }
 
+    /// Checks `words` as a command of their own, run in a subshell so a `cd`
+    /// in them does not carry.
+    fn inner(&mut self, outer: &Simple, words: Vec<Word>) -> Verdict {
+        if words.is_empty() {
+            return None;
+        }
+        if self.depth >= MAX_INNER {
+            return Some(format!(
+                "commands run by other commands nest more than {MAX_INNER} deep, \
+                 more than the guard reads."
+            ));
+        }
+        let cmd = Simple {
+            words,
+            redirects: Vec::new(),
+            nested: true,
+            sep: outer.sep.clone(),
+        };
+        self.depth += 1;
+        let verdict = self.command(&cmd);
+        self.depth -= 1;
+        verdict
+    }
+
+    /// A command that runs another: as its arguments (`timeout 60 git
+    /// ...`, `sudo bash -c ...`), from the first gh, git or wrapper among
+    /// them, with any assignments just before it; or, for a shell, as a
+    /// string (`bash -c '...'`, `trap '...' EXIT`), read as shell. Code for
+    /// python and the like is not read as shell; the text rules cover it.
+    fn wrapped(&mut self, name: &str, args: &[Word], outer: &Simple) -> Verdict {
+        if let Some(at) = args.iter().position(|w| {
+            let base = w.base();
+            is_gh_or_git(w) || is_wrapper(&base)
+        }) {
+            let mut start = at;
+            while start > 0
+                && args
+                    .get(start - 1)
+                    .is_some_and(|w| assignment(&w.text).is_some())
+            {
+                start -= 1;
+            }
+            let words = args.get(start..).unwrap_or_default().to_vec();
+            if let Some(reason) = self.inner(outer, words) {
+                return Some(reason);
+            }
+        }
+        let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        if !SHELL_STRINGS.contains(&bare) {
+            return None;
+        }
+        for word in args.iter().filter(|w| !w.text.starts_with('-')) {
+            let parsed = match shell::parse(&word.text) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return Some(format!(
+                        "could not read the command {name} runs ({err}), so the \
+                         guard cannot tell what it does."
+                    ));
+                }
+            };
+            for found in parsed.commands {
+                let words = found.words.clone();
+                if let Some(reason) = protect::redirects(&found.redirects, &self.raw_lower) {
+                    return Some(reason);
+                }
+                if let Some(reason) = self.inner(outer, words) {
+                    return Some(reason);
+                }
+            }
+        }
+        None
+    }
+
     /// The rules that hold for every command, whatever the line mentions.
     fn ungated(&self, name: &str, args: &[Word], assigned: &[&Word]) -> Verdict {
-        if !text_only(name, args)
-            && let Some(word) = args
-                .iter()
-                .chain(assigned.iter().copied())
-                .find(|w| reads_like_rule(&w.text))
+        if let Some(word) = runnable_words(name, args)
+            .into_iter()
+            .chain(assigned.iter().copied())
+            .find(|w| reads_like_rule(&w.text))
         {
             return Some(runs_text_reason(name, &word.text));
         }
@@ -961,28 +1058,36 @@ fn gh_words(args: &[Word]) -> bool {
         .any(|pair| matches!(pair, [pr, sub] if pr == "pr" && (sub == "ready" || sub == "merge")))
 }
 
-/// Whether `name` with `args` only prints or searches its arguments.
-fn text_only(name: &str, args: &[Word]) -> bool {
+/// The words of `name`'s `args` that it may run as a command, rather than
+/// only print or search: none for the text only commands; for git, its own
+/// options (a `-c core.sshCommand=...` runs) and, after a subcommand that
+/// runs its arguments, the rest; every word for anything else.
+fn runnable_words<'w>(name: &str, args: &'w [Word]) -> Vec<&'w Word> {
     if name == "git" {
-        return git_subcommand(args).is_some_and(|sub| !GIT_RUNS_ARGS.contains(&sub));
-    }
-    TEXT_ONLY.contains(&name)
-}
-
-/// git's subcommand: the first word after git's own options.
-fn git_subcommand(args: &[Word]) -> Option<&str> {
-    let mut words = args.iter();
-    while let Some(word) = words.next() {
-        match word.text.as_str() {
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
-            | "--attr-source" => {
-                words.next();
+        let mut words = args.iter();
+        let mut found = Vec::new();
+        while let Some(word) = words.next() {
+            match word.text.as_str() {
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+                | "--attr-source" => {
+                    found.push(word);
+                    found.extend(words.next());
+                }
+                text if text.starts_with('-') => found.push(word),
+                text => {
+                    if GIT_RUNS_ARGS.contains(&text) {
+                        found.extend(words);
+                    }
+                    return found;
+                }
             }
-            text if text.starts_with('-') => {}
-            text => return Some(text),
         }
+        return found;
     }
-    None
+    if TEXT_ONLY.contains(&name) {
+        return Vec::new();
+    }
+    args.iter().collect()
 }
 
 /// `export`, `declare` and the like that set a variable steering git, or
@@ -1002,11 +1107,17 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
                  cannot tell which repository or branch a push updates."
             ));
         }
-        if word.dynamic && (raw_lower.contains("git_") || raw_lower.contains("ostinato")) {
+        // A name built from a variable, as in export "$V"=x or export $(...).
+        if word.dynamic
+            && var.is_empty()
+            && ["git_", "ostinato_run", "claude_project_dir"]
+                .iter()
+                .any(|v| raw_lower.contains(v))
+        {
             return Some(format!(
                 "{name} sets a variable whose name is built from a variable, on \
-                 a line that mentions GIT_ or OSTINATO, so the guard cannot tell \
-                 what it sets."
+                 a line that mentions GIT_, OSTINATO_RUN or CLAUDE_PROJECT_DIR, \
+                 so the guard cannot tell what it sets."
             ));
         }
     }
@@ -2238,6 +2349,62 @@ mod tests {
             "case x in a) echo hi;; b) git push origin main;; esac",
             "case $(gh pr merge 1) in a) echo;; esac",
         ]);
+    }
+
+    #[test]
+    fn wrappers_and_functions_do_not_hide_the_rules() {
+        assert_refused(&[
+            "timeout 60 gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+            "command git send-pack ../remote.git feature:trunk",
+            "env git remote set-head origin -d",
+            "nohup git config remote.origin.push HEAD:trunk",
+            "sudo -u me bash -c 'git remote set-head origin -d'",
+            "bash -c 'gh api repos/o/r/contents/README.md -X PUT -f branch=main -f message=x'",
+            "sh -c 'rm .claude/ostinato-session'",
+            "bash -c 'echo x > .claude/ostinato-session'",
+            "eval 'rm -rf .c*'",
+            "trap 'git send-pack ../r feature:trunk' EXIT",
+            "xargs git remote set-head origin -d < /dev/null",
+            "function f { rm .claude/ostinato-session; }; f",
+            "function f { git send-pack ../r feature:trunk; }",
+            "bash -c 'echo \"open'",
+            "bash -c \"bash -c 'bash -c \\\"git remote rm origin\\\"'\"",
+        ]);
+        assert_allowed(&[
+            "bash -c 'cargo test'",
+            "timeout 600 cargo test",
+            "env RUST_LOG=debug cargo run",
+            "bash scripts/build.sh",
+            "sudo -n true",
+            "nohup git fetch origin",
+            "function f { echo hi; }",
+            "python3 -c 'print(1)'",
+        ]);
+    }
+
+    #[test]
+    fn values_git_runs_are_read() {
+        assert_refused(&[
+            "GIT_SSH_COMMAND='gh pr merge 1 #' git ls-remote ssh://x/y",
+            "git -c core.sshCommand='gh pr merge 1 #' fetch",
+            "GIT_EDITOR='gh pr merge 1 #' git commit --allow-empty",
+            "git -c core.editor='git push origin main' commit",
+        ]);
+        assert_allowed(&[
+            "git commit -m 'gh pr merge 1 is the owner'\\''s'",
+            "GIT_EDITOR=true git commit --allow-empty",
+        ]);
+    }
+
+    #[test]
+    fn ordinary_lines_naming_ostinato_run() {
+        assert_allowed(&[
+            "export PATH=\"$HOME/.cargo/bin:$PATH\" && cargo test -p ostinato-guard",
+            "cargo test -p ostinato-guard > \"$LOG\" 2>&1",
+            "export GIT_SSH_COMMAND=\"ssh -i $KEY\"; git push origin feature",
+            "cd /w/Ostinato-worktrees/x && rm -rf \"$OUT\"",
+        ]);
+        assert_refused(&["export \"$V\"=x; echo $GIT_DIR", "rm -rf \"$X\" .claude"]);
     }
 
     #[test]
