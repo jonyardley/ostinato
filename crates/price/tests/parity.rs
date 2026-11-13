@@ -22,6 +22,7 @@ use ostinato_price::{SessionQuery, price_session};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -57,6 +58,13 @@ print(json.dumps({
 struct ReportCosts {
     sessions: BTreeMap<String, f64>,
     models: BTreeMap<String, f64>,
+}
+
+/// Says something on the real standard error, which the test harness does not
+/// capture, so a skip shows in a normal run and in CI.
+fn note(message: &str) -> TestResult {
+    writeln!(std::io::stderr(), "{message}")?;
+    Ok(())
 }
 
 /// The report's name for a model: no `claude-` and no dated suffix.
@@ -106,11 +114,11 @@ fn prices_agree_with_the_usage_report_to_the_cent() -> TestResult {
     let report = match report_costs(&folder)? {
         Ok(report) => report,
         Err(reason) => {
-            eprintln!("SKIPPED parity with the usage report: {reason}.");
+            note(&format!("SKIPPED parity with the usage report: {reason}."))?;
             return Ok(());
         }
     };
-    eprintln!("parity: comparing against the usage report's own scan");
+    note("parity: ran against the usage report's own scan")?;
 
     let mut ours_by_model: BTreeMap<String, f64> = BTreeMap::new();
     for session in SESSIONS {
