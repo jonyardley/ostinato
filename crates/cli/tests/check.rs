@@ -1,0 +1,189 @@
+//! `osti check`, through the built osti. Owned by lane A.
+//!
+//! Runs osti with a fresh temporary `OSTINATO_HOME` and `HOME` and the
+//! loop's own variables cleared.
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// A temporary home and records folder, removed when dropped.
+struct Sandbox {
+    root: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ostinato-check-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        std::fs::create_dir_all(root.join("home"))?;
+        std::fs::create_dir_all(root.join("records"))?;
+        Ok(Self { root })
+    }
+
+    fn osti(&self, args: &[&str]) -> Result<Output, Box<dyn Error>> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_osti"))
+            .args(args)
+            .env_remove("OSTINATO_PROJECT")
+            .env_remove("OSTINATO_RUN")
+            .env_remove("OSTINATO_AT")
+            .env("HOME", self.root.join("home"))
+            .env("OSTINATO_HOME", self.root.join("records"))
+            .output()?)
+    }
+
+    /// Writes `text` to a file in the sandbox and returns its path.
+    fn file(&self, name: &str, text: &str) -> Result<String, Box<dyn Error>> {
+        let path = self.root.join(name);
+        std::fs::write(&path, text)?;
+        Ok(path
+            .to_str()
+            .ok_or("temporary path is not UTF-8")?
+            .to_owned())
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn fixture(name: &str) -> Result<String, Box<dyn Error>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records")
+        .join(name);
+    Ok(path.to_str().ok_or("fixture path is not UTF-8")?.to_owned())
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn every_fixture_passes() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    for (name, lines) in [
+        ("intrada-2806.jsonl", 9),
+        ("parked-then-picked.jsonl", 23),
+        ("standing-team.jsonl", 29),
+        ("torn-last-line.jsonl", 3),
+    ] {
+        let file = fixture(name)?;
+        let out = sandbox.osti(&["check", "--file", &file])?;
+        assert!(out.status.success(), "{name}: {}", stdout(&out));
+        assert!(
+            stdout(&out).ends_with(&format!(
+                "{file}: {lines} lines match version 1 of the format, no problems\n"
+            )),
+            "{name}: {}",
+            stdout(&out)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn torn_and_skipped_lines_are_noted_but_pass() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let torn = fixture("torn-last-line.jsonl")?;
+    let out = sandbox.osti(&["check", "--file", &torn])?;
+    assert!(out.status.success());
+    assert!(stdout(&out).starts_with(&format!("{torn}:4: torn, skipped by readers\n")));
+    let team = fixture("standing-team.jsonl")?;
+    let out = sandbox.osti(&["check", "--file", &team])?;
+    assert!(out.status.success());
+    assert!(stdout(&out).starts_with(&format!(
+        "{team}:2: skipped by readers: unknown event \"board_synced\"\n"
+    )));
+    Ok(())
+}
+
+#[test]
+fn each_line_that_breaks_the_format_is_reported_in_order() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let good = r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"run_ended"}"#;
+    let file = sandbox.file(
+        "bad.jsonl",
+        &[
+            good,
+            r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"picked","attempt":1}"#,
+            r#"{"v":3,"anything":"goes"}"#,
+            "not json",
+            good,
+            r#"{"v":1,"at":"2026-11-13T14:02:11","run":"r","event":"run_ended"}"#,
+            "",
+        ]
+        .join("\n"),
+    )?;
+    let out = sandbox.osti(&["check", "--file", &file])?;
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let expected = [
+        format!("{file}:2: problem: missing item"),
+        format!("{file}:3: skipped by readers: version 3, newer than this reader"),
+        format!("{file}:4: problem: not JSON"),
+        format!("{file}:6: problem: at must be a UTC time"),
+        format!("{file}: 2 lines match version 1 of the format, 3 problems"),
+    ];
+    let printed = stdout(&out);
+    let printed: Vec<&str> = printed.lines().collect();
+    assert_eq!(printed.len(), expected.len(), "{printed:?}");
+    for (line, start) in printed.iter().zip(&expected) {
+        assert!(
+            line.starts_with(start.as_str()),
+            "{line:?} should start {start:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_project_is_checked_in_ostinato_home() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let out = sandbox.osti(&[
+        "write",
+        "--project",
+        "o/r",
+        "--run",
+        "r-1",
+        "--no-note",
+        "run-started",
+    ])?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = sandbox.osti(&["check", "--project", "O/R"])?;
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("o__r.jsonl: 1 line matches version 1 of the format, no problems")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_record_or_no_record_named_is_an_error() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let out = sandbox.osti(&["check", "--project", "o/none"])?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("o__none.jsonl"));
+    let out = sandbox.osti(&["check"])?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("give --project owner/repo or --file PATH")
+    );
+    let out = sandbox.osti(&["check", "--project", "../x"])?;
+    assert_eq!(out.status.code(), Some(1));
+    Ok(())
+}
