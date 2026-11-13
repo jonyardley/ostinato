@@ -1,0 +1,8 @@
+#!/bin/sh
+# Git pre-commit hook: `just pre-commit`, which is `just check` made fit for
+# every commit. The secret scan looks only at what is staged, not the whole
+# history, and cargo deny skips advisories when offline. CI runs the full
+# `just check` on every pull request. Install it with `just install-hooks`.
+# Skipping it with --no-verify is for emergencies.
+set -eu
+exec just pre-commit

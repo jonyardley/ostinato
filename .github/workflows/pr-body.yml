@@ -1,0 +1,31 @@
+name: PR description
+
+# Separate from CI so editing the description reruns only this check.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+# Queue rather than cancel: a push and a description edit arrive together,
+# and a cancelled run shows as a red check on the PR.
+concurrency:
+  group: pr-body-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pr-body:
+    # Drafts are skipped, not failed: every PR opens with its review still to
+    # come. Going ready runs it, and the hook in .claude/settings.json checks
+    # the same rules before an agent's `gh pr ready`. A ready PR runs it on
+    # every event, title only edits included: a skipped run on the same
+    # commit would replace an earlier failure with a pass.
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: python3 scripts/pr_body.py

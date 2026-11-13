@@ -1,0 +1,17 @@
+//! One file per subcommand. Owned by the foundation; each file below belongs
+//! to the lane named at its top.
+//!
+//! Every `run` returns the exit code to leave with, or an error that `main`
+//! prints before exiting with 1. The guard hook is the exception: Claude
+//! Code refuses a command only on exit 2, so for bare `osti guard` main
+//! turns any error into exit 2, and a panic too. `guard` returns
+//! `ExitCode::from(2)` itself to refuse.
+
+pub mod check;
+pub mod guard;
+pub mod price;
+pub mod report;
+pub mod write;
+
+/// What every subcommand returns.
+pub type CmdResult = Result<std::process::ExitCode, Box<dyn std::error::Error>>;
