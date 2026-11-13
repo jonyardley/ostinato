@@ -72,3 +72,101 @@ appeared, and `claude agents --json` listed neither afterwards.
   each candidate has its own evidence. Candidate B's hook also refused the
   command (exit 2) as well as writing its file, to show a refusal holds in
   the background.
+
+## How the guard works
+
+`osti guard` runs as a Claude Code `PreToolUse` hook on Bash. It reads the
+event on standard input and exits 0 to let the command run, or 2 to refuse
+it with the reason on standard error. Claude Code refuses only on exit 2,
+so every error and every panic exits 2 too.
+
+In order:
+
+1. The event is checked. It must be JSON with `hook_event_name` set to
+   `PreToolUse` and a `tool_name`; a Bash event needs a text
+   `tool_input.command`. Anything else is refused, in any session. Other
+   fields are ignored, so a field Claude Code adds later refuses nothing.
+2. The session is worked out. It is an Ostinato session when
+   `OSTINATO_RUN` is set to anything but empty, or when the marker file
+   `.claude/ostinato-session` sits in the folder osti runs in, the event's
+   `cwd`, the folder `CLAUDE_PROJECT_DIR` names, or any folder above one of
+   those. The loop writes the marker (and sets the variable, which its
+   `osti write` calls use anyway). A folder that cannot be checked refuses.
+3. Outside an Ostinato session, every well formed event is allowed.
+4. In one, other tools are allowed, and a Bash command is read by a small
+   shell reader (a port of the one in `scripts/hooks/guard_ready.py`) and
+   checked against the rules below. A command the reader cannot follow,
+   such as one with an unclosed quote, is refused.
+
+## What an Ostinato session may not run
+
+- `gh pr ready`, in any spelling: with `-R` or `--repo` anywhere, a full
+  path to gh, quotes inside the words, after `;`, `&&` or `|`, inside `if`
+  or braces. `--undo` too: the draft state is the owner's.
+- `gh pr merge`, with any flags, `--auto` included.
+- `gh api` calls that merge or mark ready: a write to
+  `pulls/<n>/merge` or `repos/<o>/<r>/merges`; a write to `pulls/<n>`
+  that sets `draft` or sends a body from `--input`; and GraphQL that runs
+  `mergePullRequest`, `mergeBranch`, `markPullRequestReadyForReview`,
+  `enablePullRequestAutoMerge` or `enqueuePullRequest`. GraphQL whose query
+  comes from a file, standard input or a variable is refused, since it
+  cannot be read.
+- `git push` to a default branch. The default branches are `main`,
+  `master` and whatever each remote's `refs/remotes/<remote>/HEAD` names.
+  Refspecs are read the way git reads them (`HEAD:main`, `+main`,
+  `refs/heads/main`, `:main`, `--delete main`), and a bare `git push`, or
+  one naming only the remote or `HEAD`, is checked against the branch
+  checked out where the push runs (after `cd` or `-C`) and its `@{push}`.
+  Refused outright: `--all`, `--branches`, `--mirror`, `--prune`, the
+  `:` refspec and patterns, an option the guard does not know, any word
+  built from a variable, `--git-dir`, `--work-tree`, `--namespace` or a
+  `GIT_` assignment, a detached HEAD, and a push whose folder or repository
+  cannot be read.
+- A `just` recipe or `make` target whose name holds `ready` or `merge`,
+  such as Intrada's `just pr-ready`, which can do either out of sight.
+- A command name, a gh subcommand or a git subcommand built from a
+  variable, a substitution or a pattern.
+
+When a command mentions gh with ready or merge, or git with push (quotes
+and backslashes ignored, so `g"h"` and `pu\sh` count), anything that could
+hide what runs is refused rather than guessed at: `$(...)`, backticks,
+subshells, process substitution, a heredoc that runs a substitution,
+wrappers such as `bash -c`, `eval`, `xargs`, `env`, `sudo`, `timeout` and
+`python`, gh or git given as an argument to another command, shell
+functions, and gh or git aliases set in the command.
+
+Look alikes that run: `gh pr create --draft`, `gh pr view --json
+mergeable`, `gh pr comment` with "ready" in the text, a GET of
+`pulls/<n>/merge`, `git push origin feature/main-menu`, `git commit -m`
+with "git push origin main" in the message, `grep` for the same words, and
+heredoc bodies that only hold them as text. crates/guard/src/rules.rs has
+the full lists as tests.
+
+## Installing it
+
+    osti guard install --worktree PATH
+
+writes the hook into `PATH/.claude/settings.local.json`, keeping every
+other setting and hook in the file. The hook runs osti by its full path, as
+`'<path to osti>' guard || exit 2`, so it does not depend on the session's
+PATH, and a missing osti (which the shell reports as exit 127) still
+refuses. Running it again replaces the old guard hook rather than adding a
+second. A settings file that is not valid JSON, or not of the expected
+shape, is left alone and the install fails.
+
+## Known limits
+
+- The guard reads only the command in front of it. It cannot see inside a
+  script file, a recipe with an innocent name, a gh alias or extension or
+  a git alias set up earlier, or a program that calls the GitHub API
+  itself.
+- A command can still spell its way round the word checks with enough
+  effort, for example by decoding a string and piping it to a shell, when
+  the words gh, git, ready, merge and push never appear. The guard keeps
+  honest sessions on the line; it is not a sandbox.
+- `.claude/settings.local.json` and the marker are files in the worktree.
+  Ostinato's own .gitignore ignores the settings file; a project that does
+  not should ignore both, so a session cannot commit them.
+- An environment variable set at launch reached a freshly started
+  background service in the check above; that it reaches one already
+  running was not shown. The marker file does not depend on it.
