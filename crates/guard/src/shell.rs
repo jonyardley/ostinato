@@ -414,6 +414,11 @@ impl<'a> Reader<'a> {
         if self.i == start {
             return Err(Syntax::new(format!("{op} with no target")));
         }
+        if (op == "<<" || op == "<<-") && (target.dynamic || target.text.is_empty()) {
+            return Err(Syntax::new(
+                "a heredoc whose end word is built from a variable",
+            ));
+        }
         if op == "<<" || op == "<<-" {
             let raw = self.text(start, self.i);
             self.heredocs.push(Heredoc {

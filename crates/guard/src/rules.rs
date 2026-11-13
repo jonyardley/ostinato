@@ -124,6 +124,7 @@ pub fn check(command: &str, cwd: Option<&Path>, repo: &dyn Repo) -> Verdict {
     let mut walk = Walk {
         cwd: cwd.map(Path::to_path_buf),
         prev_sep: String::new(),
+        head_moved: false,
         mentions,
         repo,
     };
@@ -188,6 +189,9 @@ fn has_word(text: &str, name: &str) -> bool {
 struct Walk<'a> {
     cwd: Option<PathBuf>,
     prev_sep: String,
+    /// Whether an earlier command could have changed the checked out
+    /// branch, so reading it now would not say what a later push pushes.
+    head_moved: bool,
     mentions: Mentions,
     repo: &'a dyn Repo,
 }
@@ -256,17 +260,25 @@ impl Walk<'_> {
                 )
             });
         }
-        match name.as_str() {
+        let verdict = self.dispatch(&name, args, piped, git_env);
+        if moves_head(&name, args) {
+            self.head_moved = true;
+        }
+        verdict
+    }
+
+    fn dispatch(&mut self, name: &str, args: &[Word], piped: bool, git_env: bool) -> Verdict {
+        match name {
             "cd" | "pushd" | "popd" => {
                 if !piped {
-                    self.change_dir(&name, args);
+                    self.change_dir(name, args);
                 }
                 None
             }
             "gh" => self.gh(args),
             "git" => self.git(args, git_env),
             "git-push" => self.push(self.cwd.clone(), args, git_env),
-            "just" | "make" => recipe(&name, args),
+            "just" | "make" => recipe(name, args),
             _ => None,
         }
     }
@@ -295,6 +307,16 @@ impl Walk<'_> {
             } else if text == "-R" || text == "--repo" {
                 // Its value is not a subcommand.
                 words.next();
+            } else if positional.len() < 2
+                && !text.starts_with("--repo=")
+                && !text.starts_with("-R")
+                && self.mentions.strict()
+            {
+                return Some(format!(
+                    "gh has the flag {text} before its subcommand, in a command \
+                     that mentions ready or merge, so the guard cannot tell which \
+                     subcommand runs. Put flags after the subcommand."
+                ));
             }
         }
         let (group, rest) = positional.split_first()?;
@@ -339,7 +361,7 @@ impl Walk<'_> {
         }
         let merge = "an Ostinato session never merges, and gh api would merge here.";
         let segments: Vec<&str> = call.endpoint.split('/').collect();
-        if call.endpoint == "graphql" {
+        if call.endpoint == "graphql" || call.endpoint.ends_with("/graphql") {
             let joined = args
                 .iter()
                 .map(|w| w.text.to_ascii_lowercase())
@@ -422,13 +444,28 @@ impl Walk<'_> {
                     words = words.get(1..).unwrap_or_default();
                     git_env = true;
                 }
+                "--attr-source" => {
+                    words = words.get(1..).unwrap_or_default();
+                }
                 _ if text.starts_with("--git-dir=")
                     || text.starts_with("--work-tree=")
                     || text.starts_with("--namespace=") =>
                 {
                     git_env = true;
                 }
-                _ if text.starts_with('-') => {}
+                _ if text.starts_with('-') => {
+                    let known = GIT_GLOBAL_FLAGS.contains(&text)
+                        || GIT_GLOBAL_VALUE_PREFIXES
+                            .iter()
+                            .any(|p| text.starts_with(p));
+                    if !known && self.mentions.strict() {
+                        return Some(format!(
+                            "git {text} is not an option the guard knows, in a \
+                             command that mentions push, so it cannot tell which \
+                             subcommand runs."
+                        ));
+                    }
+                }
                 _ => {
                     if word.dynamic {
                         return Some(
@@ -518,7 +555,18 @@ impl Walk<'_> {
             ))),
         };
 
+        let moved = || {
+            Some(
+                "an earlier command on this line can change the checked out \
+                 branch, so the guard cannot tell which branch this git push \
+                 updates. Push the branch by name, or push in its own command."
+                    .to_owned(),
+            )
+        };
         if spec.refspecs.is_empty() {
+            if self.head_moved {
+                return moved();
+            }
             let branch = match current() {
                 Ok(branch) => branch,
                 Err(reason) => return reason,
@@ -536,6 +584,7 @@ impl Walk<'_> {
         for refspec in &spec.refspecs {
             let target = match destination(refspec) {
                 Ok(Target::Branch(name)) => name,
+                Ok(Target::Current) if self.head_moved => return moved(),
                 Ok(Target::Current) => match current() {
                     Ok(branch) => branch,
                     Err(reason) => return reason,
@@ -596,7 +645,6 @@ struct PushArgs {
 impl PushArgs {
     fn read(args: &[Word]) -> Result<Self, String> {
         let mut positional: Vec<String> = Vec::new();
-        let mut repo_flag = false;
         let mut words = args.iter();
         let mut only_positional = false;
         while let Some(word) = words.next() {
@@ -613,15 +661,11 @@ impl PushArgs {
                          feature branch by name."
                     ));
                 }
-                "--repo" => {
-                    words.next();
-                    repo_flag = true;
-                }
-                "-o" | "--push-option" | "--receive-pack" | "--exec" => {
+                "--repo" | "-o" | "--push-option" | "--receive-pack" | "--exec" => {
                     words.next();
                 }
-                _ if text.starts_with("--repo=") => repo_flag = true,
-                _ if PUSH_FLAGS.contains(&text)
+                _ if text.starts_with("--repo=")
+                    || PUSH_FLAGS.contains(&text)
                     || PUSH_VALUE_PREFIXES.iter().any(|p| text.starts_with(p)) => {}
                 _ if !text.starts_with("--") && text.len() > 2 => {
                     // Short flags run together, as in -uf.
@@ -641,14 +685,84 @@ impl PushArgs {
                 }
             }
         }
-        // With --repo every word is a refspec; otherwise the first names
-        // the remote.
-        let refspecs = if repo_flag || positional.is_empty() {
+        // The first word names the remote, and wins over --repo, as in git.
+        let refspecs = if positional.is_empty() {
             positional
         } else {
             positional.split_off(1)
         };
         Ok(Self { refspecs })
+    }
+}
+
+/// git's own options, before the subcommand, that take no value.
+const GIT_GLOBAL_FLAGS: &[&str] = &[
+    "-p",
+    "--paginate",
+    "-P",
+    "--no-pager",
+    "--bare",
+    "--no-replace-objects",
+    "--no-lazy-fetch",
+    "--no-optional-locks",
+    "--no-advice",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+    "--exec-path",
+    "--html-path",
+    "--man-path",
+    "--info-path",
+    "--version",
+    "-v",
+    "--help",
+    "-h",
+];
+
+/// git's own options whose value comes after `=`.
+const GIT_GLOBAL_VALUE_PREFIXES: &[&str] = &[
+    "--exec-path=",
+    "--attr-source=",
+    "--config-env=",
+    "--list-cmds=",
+    "--super-prefix=",
+];
+
+/// Whether a command can change the branch checked out: a git checkout,
+/// switch and the like, or `gh pr checkout`.
+fn moves_head(name: &str, args: &[Word]) -> bool {
+    let mut words = args.iter();
+    let mut first = None;
+    while let Some(word) = words.next() {
+        match word.text.as_str() {
+            "-C" | "-c" | "-R" | "--repo" | "--git-dir" | "--work-tree" | "--namespace"
+            | "--config-env" | "--attr-source" => {
+                words.next();
+            }
+            text if text.starts_with('-') => {}
+            _ => {
+                first = Some(word);
+                break;
+            }
+        }
+    }
+    let Some(first) = first else {
+        return false;
+    };
+    let sub = first.text.to_ascii_lowercase();
+    match name {
+        "git" => matches!(
+            sub.as_str(),
+            "checkout" | "switch" | "symbolic-ref" | "worktree" | "branch" | "rebase" | "bisect"
+        ),
+        "gh" => {
+            sub == "pr"
+                && words
+                    .find(|w| !w.text.starts_with('-'))
+                    .is_some_and(|w| w.text.eq_ignore_ascii_case("checkout"))
+        }
+        _ => false,
     }
 }
 
@@ -1014,8 +1128,10 @@ mod tests {
             "git push -f origin main",
             "git push -uf origin main",
             "git push origin \"main\"",
-            "git push --repo=origin main",
+            "git push --repo=origin origin main",
             "git push origin develop",
+            "git --attr-source HEAD push origin main",
+            "git --no-such-global push origin feature",
             "git -c x.y=z push origin main",
             "/usr/bin/git push origin main",
             "git-push origin main",
@@ -1156,6 +1272,14 @@ mod tests {
             "gh pr $WHAT 12",
             "gh pr r$'e'ady 12",
             "echo ${x:-$(gh pr m$'e'rge 12)}",
+            "gh pr --body x merge 12",
+            "gh --body x pr merge 12",
+            "gh api https://api.github.com/graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"PR_1\"}) { clientMutationId } }'",
+            "cat <<$X\n$X\ngh pr merge 12",
+            "cat <<''\n\ngh pr merge 12",
+            "git checkout main && git merge feature && git push",
+            "git switch main && git push origin HEAD",
+            "gh pr checkout 12 && git push",
             "git $SUB origin main",
             "git p*sh origin main",
         ] {
@@ -1229,6 +1353,10 @@ mod tests {
             "echo $(git rev-parse HEAD)",
             "cat <<'EOF'\ngh pr merge 12\nEOF",
             "github-merge-tool --help",
+            "gh pr --json number view 8",
+            "git push --repo=origin origin feature",
+            "git checkout -b feature-2 && git push -u origin feature-2",
+            "git --no-pager push origin feature",
         ] {
             assert!(
                 !refused(command),

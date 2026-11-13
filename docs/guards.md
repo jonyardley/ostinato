@@ -121,7 +121,12 @@ In order:
   `:` refspec and patterns, an option the guard does not know, any word
   built from a variable, `--git-dir`, `--work-tree`, `--namespace` or a
   `GIT_` assignment, a detached HEAD, and a push whose folder or repository
-  cannot be read.
+  cannot be read. A bare push, or a push of `HEAD`, after an earlier
+  command on the same line that can change the checked out branch (`git
+  checkout`, `switch`, `branch`, `rebase`, `worktree`, `symbolic-ref`,
+  `bisect`, `gh pr checkout`) is refused too, since the branch is read
+  before the line runs. As in git, the first word after the options names
+  the remote even when `--repo` is given.
 - A `just` recipe or `make` target whose name holds `ready` or `merge`,
   such as Intrada's `just pr-ready`, which can do either out of sight.
 - A command name, a gh subcommand or a git subcommand built from a
@@ -133,7 +138,19 @@ hide what runs is refused rather than guessed at: `$(...)`, backticks,
 subshells, process substitution, a heredoc that runs a substitution,
 wrappers such as `bash -c`, `eval`, `xargs`, `env`, `sudo`, `timeout` and
 `python`, gh or git given as an argument to another command, shell
-functions, and gh or git aliases set in the command.
+functions, gh or git aliases set in the command, a gh flag other than
+`-R` or `--repo` before gh's subcommand, and a git option the guard does
+not know before git's subcommand. A heredoc whose end word is built from a
+variable cannot be read, so it is refused in any command.
+
+Two refusals an honest session will meet, and how to get past them:
+
+- `git commit -m "$(cat <<'EOF' ... EOF)"` and `gh pr create --body
+  "$(...)"` are refused when the text mentions push, ready or merge,
+  because of the substitution. Pass the text by file: `git commit -F`,
+  `gh pr create --body-file`.
+- A `case` statement is refused as unreadable: the reader does not follow
+  its `pattern)` lines.
 
 Look alikes that run: `gh pr create --draft`, `gh pr view --json
 mergeable`, `gh pr comment` with "ready" in the text, a GET of
