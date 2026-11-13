@@ -1,0 +1,1 @@
+{"type":"assistant","timestamp":"2026-11-10T08:00:12.000Z","requestId":"req_c7","isSidechain":true,"message":{"id":"msg_c7","model":"claude-sonnet-5-5","role":"assistant","content":[{"type":"text","text":"Sub task."}],"usage":{"input_tokens":100,"output_tokens":100}}}
