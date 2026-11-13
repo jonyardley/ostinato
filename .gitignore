@@ -1,0 +1,8 @@
+/target
+# Run records and transcripts are private and live on the machine, never in
+# the repo. scripts/check-jsonl.sh refuses any .jsonl outside fixtures/.
+*.jsonl
+!fixtures/**/*.jsonl
+.DS_Store
+.claude/settings.local.json
+__pycache__/

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Git pre-commit hook: the whole check, the same one CI runs. Install it with
+# `just install-hooks`. Skipping it with --no-verify is for emergencies, and
+# CI runs the same check anyway.
+set -eu
+exec just check
