@@ -1,0 +1,4 @@
+{"type":"user","timestamp":"2026-11-05T10:00:00.000Z","sessionId":"55555555-5555-4555-8555-555555555555","cwd":"/work/fixtures/epsilon","message":{"role":"user","content":"Say nothing."}}
+{"type":"assistant","timestamp":"2026-11-05T10:00:01.000Z","requestId":"req_e1","message":{"id":"msg_e1","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"No response requested."}],"usage":{"input_tokens":0,"output_tokens":0}}}
+{"type":"assistant","timestamp":"2026-11-05T10:00:02.000Z","requestId":"req_e2","message":{"id":"msg_e2","model":"claude-sonnet-4-6","role":"assistant","content":[{"type":"text","text":"A negative count."}],"usage":{"input_tokens":-5,"output_tokens":10}}}
+{"type":"assistant","timestamp":"2026-11-05T10:00:03.000Z","requestId":"req_e3","message":{"id":"msg_e3","model":"claude-sonnet-4-6","role":"assistant","content":[{"type":"text","text":"A quoted count."}],"usage":{"input_tokens":"100","output_tokens":10}}}

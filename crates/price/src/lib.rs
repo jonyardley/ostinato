@@ -41,7 +41,8 @@ pub enum PriceError {
         /// The folders searched, joined with commas.
         searched: String,
     },
-    /// A transcript or a folder could not be read.
+    /// The session's main transcript could not be read, or a transcripts
+    /// folder could not be listed and the session was not found elsewhere.
     #[error("cannot read {}: {source}", path.display())]
     Io {
         /// The file or folder that failed.
@@ -60,8 +61,9 @@ pub enum PriceError {
 pub struct SessionQuery {
     /// The Claude Code session id.
     pub session_id: String,
-    /// The session's working directory, which narrows the search to one
-    /// project folder when given.
+    /// The session's working directory, a hint: its project folder is
+    /// searched first, and every project folder is searched when the
+    /// session is not there.
     pub cwd: Option<PathBuf>,
     /// The transcripts folder; `None` means `~/.claude/projects`. Tests point
     /// it at `fixtures/transcripts`.
@@ -80,7 +82,9 @@ impl SessionQuery {
         }
     }
 
-    /// Narrows the search to the project folder for `cwd`.
+    /// Gives the session's working directory as a hint: the project folder
+    /// for `cwd` is searched first, and the search widens to every project
+    /// folder when the session is not there.
     #[must_use]
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
@@ -130,18 +134,61 @@ pub struct SessionCost {
     /// The total in US dollars at API prices, to the millionth of a dollar:
     /// a weight, never a bill.
     pub total_usd: f64,
-    /// Transcript lines that were not valid JSON or whose usage could not be
-    /// read; they are skipped and counted here.
+    /// Transcript lines that were not valid JSON, or assistant lines whose
+    /// message or usage had the wrong shape (a negative or quoted token
+    /// count, say); they are skipped and counted here. A live session's
+    /// transcript can end in a half written line, so one malformed line
+    /// while the session runs is expected.
     pub malformed_lines: u64,
+    /// Subagent transcripts, and folders under the session's subagents
+    /// folder, that could not be read; their usage is left out of the
+    /// total. A main transcript that cannot be read is an error instead.
+    pub unreadable_files: u64,
     /// The page the price table was read from.
     pub price_table_source: String,
     /// The date the price table was read, as `YYYY-MM-DD`.
     pub price_table_read_on: String,
 }
 
-/// Rounds dollars to the millionth, so sums of fractions print cleanly.
+/// Rounds dollars to the millionth, so sums of fractions print cleanly. Adding
+/// zero turns a negative zero into zero, which `--cost-usd` would refuse.
 fn round_to_micros(dollars: f64) -> f64 {
-    (dollars * 1e6).round() / 1e6
+    (dollars * 1e6).round() / 1e6 + 0.0
+}
+
+/// The running totals while a session's transcripts are read.
+#[derive(Default)]
+struct Tally {
+    rows: BTreeMap<String, ModelCost>,
+    unknown: BTreeSet<String>,
+    malformed_lines: u64,
+}
+
+impl Tally {
+    fn add(&mut self, usage: transcript::FileUsage, table: &PriceTable) {
+        self.malformed_lines += usage.malformed_lines;
+        for request in usage.requests {
+            let row = self
+                .rows
+                .entry(request.model.clone())
+                .or_insert_with(|| ModelCost {
+                    model: request.model.clone(),
+                    ..ModelCost::default()
+                });
+            let counts = &request.counts;
+            row.input_tokens += u64::from(counts.input);
+            row.output_tokens += u64::from(counts.output);
+            row.cache_read_tokens += u64::from(counts.cache_read);
+            row.cache_write_5m_tokens += u64::from(counts.cache_write_5m);
+            row.cache_write_1h_tokens += u64::from(counts.cache_write_1h);
+            match table.cost(&request.model, counts) {
+                Some(dollars) => row.cost_usd += dollars,
+                None => {
+                    self.unknown.insert(request.model);
+                }
+            }
+        }
+    }
 }
 
 /// The folders to search: the query's own, or the defaults from the
@@ -164,27 +211,32 @@ fn roots_for(query: &SessionQuery) -> Result<Vec<PathBuf>, PriceError> {
 ///
 /// Finds `<project>/<session>.jsonl` and every transcript under
 /// `<project>/<session>/subagents/` in the project folders of
-/// `~/.claude/projects` (or the query's projects folder), narrowed to the
-/// folder for the query's working directory when the session is there. Each
-/// request is counted once however many lines it spans, and priced at the
-/// table's rates for its model; its cache writes are split between the five
-/// minute and one hour tiers.
+/// `~/.claude/projects` (or the query's projects folder), starting with the
+/// folder for the query's working directory and widening when the session is
+/// not there. Project folders that cannot be read are skipped. Each request
+/// is counted once however many lines it spans, and priced at the table's
+/// rates for its model; its cache writes are split between the five minute
+/// and one hour tiers. Each model's cost is rounded to the millionth of a
+/// dollar, and the total is the sum of those rounded rows.
 ///
 /// # Errors
 ///
 /// [`PriceError::InvalidSessionId`] when the id could name a path,
 /// [`PriceError::NoProjectsDir`] when there is nowhere to look,
 /// [`PriceError::SessionNotFound`] when no transcript exists, and
-/// [`PriceError::Io`] when one cannot be read. Malformed lines are not an
-/// error: they are skipped and counted in `malformed_lines`.
+/// [`PriceError::Io`] when the main transcript cannot be read, or a
+/// transcripts folder cannot be listed and the session is not found
+/// elsewhere. Malformed lines and unreadable subagent transcripts are not an
+/// error: they are skipped and counted in `malformed_lines` and
+/// `unreadable_files`.
 pub fn price_session(query: &SessionQuery) -> Result<SessionCost, PriceError> {
     if !transcript::is_plain_name(&query.session_id) {
         return Err(PriceError::InvalidSessionId(query.session_id.clone()));
     }
     let table = PriceTable::bundled()?;
     let roots = roots_for(query)?;
-    let files = transcript::find_transcripts(&roots, &query.session_id, query.cwd.as_deref())?;
-    if files.is_empty() {
+    let found = transcript::find_transcripts(&roots, &query.session_id, query.cwd.as_deref())?;
+    if found.main.is_empty() && found.subagents.is_empty() {
         let searched = roots
             .iter()
             .map(|root| root.display().to_string())
@@ -196,48 +248,34 @@ pub fn price_session(query: &SessionQuery) -> Result<SessionCost, PriceError> {
         });
     }
 
-    let mut rows: BTreeMap<String, ModelCost> = BTreeMap::new();
-    let mut unknown: BTreeSet<String> = BTreeSet::new();
-    let mut malformed_lines = 0;
-    for file in &files {
-        let usage = transcript::read_usage(file)?;
-        malformed_lines += usage.malformed_lines;
-        for request in usage.requests {
-            let row = rows
-                .entry(request.model.clone())
-                .or_insert_with(|| ModelCost {
-                    model: request.model.clone(),
-                    ..ModelCost::default()
-                });
-            let counts = &request.counts;
-            row.input_tokens += u64::from(counts.input);
-            row.output_tokens += u64::from(counts.output);
-            row.cache_read_tokens += u64::from(counts.cache_read);
-            row.cache_write_5m_tokens += u64::from(counts.cache_write_5m);
-            row.cache_write_1h_tokens += u64::from(counts.cache_write_1h);
-            match table.cost(&request.model, counts) {
-                Some(dollars) => row.cost_usd += dollars,
-                None => {
-                    unknown.insert(request.model);
-                }
-            }
+    let mut tally = Tally::default();
+    for file in &found.main {
+        tally.add(transcript::read_usage(file)?, &table);
+    }
+    let mut unreadable_files = found.unreadable;
+    for file in &found.subagents {
+        match transcript::read_usage(file) {
+            Ok(usage) => tally.add(usage, &table),
+            Err(_) => unreadable_files += 1,
         }
     }
 
-    let total = rows.values().map(|row| row.cost_usd).sum::<f64>();
-    let models = rows
+    let models: Vec<ModelCost> = tally
+        .rows
         .into_values()
         .map(|mut row| {
             row.cost_usd = round_to_micros(row.cost_usd);
             row
         })
         .collect();
+    let total = models.iter().fold(0.0, |sum, row| sum + row.cost_usd);
     Ok(SessionCost {
         session_id: query.session_id.clone(),
         models,
-        unknown_models: unknown.into_iter().collect(),
+        unknown_models: tally.unknown.into_iter().collect(),
         total_usd: round_to_micros(total),
-        malformed_lines,
+        malformed_lines: tally.malformed_lines,
+        unreadable_files,
         price_table_source: table.source_url().to_owned(),
         price_table_read_on: table.read_on().to_owned(),
     })
@@ -271,5 +309,12 @@ mod tests {
     fn rounding_keeps_whole_millionths() {
         assert!((round_to_micros(0.300_000_000_000_000_04) - 0.3).abs() < f64::EPSILON);
         assert!((round_to_micros(1.234_567_4) - 1.234_567).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn rounding_never_gives_negative_zero() {
+        assert!(round_to_micros(-0.0).is_sign_positive());
+        assert!(round_to_micros(-0.000_000_1).is_sign_positive());
+        assert!(round_to_micros(std::iter::empty::<f64>().sum()).is_sign_positive());
     }
 }

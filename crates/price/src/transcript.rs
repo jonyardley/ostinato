@@ -52,77 +52,140 @@ fn io_error(path: &Path, source: io::Error) -> PriceError {
     }
 }
 
-/// The entries of a folder, or none when the folder does not exist.
-fn entries(dir: &Path) -> Result<Vec<fs::DirEntry>, PriceError> {
-    match fs::read_dir(dir) {
-        Ok(read) => read
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| io_error(dir, e)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(io_error(dir, e)),
+/// A session's transcripts: the main ones fail the price when they cannot be
+/// read, the subagents' are counted and left out.
+#[derive(Debug, Default)]
+pub(crate) struct Found {
+    /// `<project>/<session>.jsonl`, once per project folder that has it.
+    pub main: Vec<PathBuf>,
+    /// `<project>/<session>/subagents/**/*.jsonl`.
+    pub subagents: Vec<PathBuf>,
+    /// Folders or entries inside the session's subagents folder that could
+    /// not be read.
+    pub unreadable: u64,
+}
+
+impl Found {
+    fn is_empty(&self) -> bool {
+        self.main.is_empty() && self.subagents.is_empty()
+    }
+
+    /// Drops a file reached twice, say through a symlinked project folder,
+    /// so it is priced once.
+    fn dedupe(&mut self) {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for list in [&mut self.main, &mut self.subagents] {
+            list.retain(|path| {
+                seen.insert(fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+            });
+        }
     }
 }
 
 /// Every `.jsonl` file under `dir`, any depth, never following a symlink.
-fn jsonl_files_under(dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), PriceError> {
-    for entry in entries(dir)? {
+/// A folder or entry that cannot be read is counted in `unreadable` and
+/// skipped; a folder that does not exist holds nothing.
+fn jsonl_files_under(dir: &Path, files: &mut Vec<PathBuf>, unreadable: &mut u64) {
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(_) => {
+            *unreadable += 1;
+            return;
+        }
+    };
+    for entry in read {
+        let Ok(entry) = entry else {
+            *unreadable += 1;
+            continue;
+        };
         let path = entry.path();
-        let kind = entry.file_type().map_err(|e| io_error(&path, e))?;
+        let Ok(kind) = entry.file_type() else {
+            *unreadable += 1;
+            continue;
+        };
         if kind.is_dir() {
-            jsonl_files_under(&path, found)?;
+            jsonl_files_under(&path, files, unreadable);
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
-            found.push(path);
+            files.push(path);
         }
     }
-    Ok(())
 }
 
-/// The session's main transcript and its subagents' transcripts inside one
-/// project folder: `<project>/<session>.jsonl` and
-/// `<project>/<session>/subagents/**/*.jsonl`.
-fn files_in_project(project: &Path, session_id: &str) -> Result<Vec<PathBuf>, PriceError> {
-    let mut found = Vec::new();
+/// Adds the session's main transcript and its subagents' transcripts inside
+/// one project folder. Symlinks to the project folder or the main transcript
+/// are followed. A project folder that cannot be read is skipped, since it
+/// may not be this session's.
+fn files_in_project(project: &Path, session_id: &str, found: &mut Found) {
     let main = project.join(format!("{session_id}.jsonl"));
-    if fs::symlink_metadata(&main).is_ok_and(|meta| meta.is_file()) {
-        found.push(main);
+    if fs::metadata(&main).is_ok_and(|meta| meta.is_file()) {
+        found.main.push(main);
     }
-    let mut subagents = Vec::new();
-    jsonl_files_under(&project.join(session_id).join("subagents"), &mut subagents)?;
-    subagents.sort();
-    found.extend(subagents);
-    Ok(found)
+    let session_dir = project.join(session_id);
+    if fs::metadata(&session_dir).is_ok_and(|meta| meta.is_dir()) {
+        let mut subagents = Vec::new();
+        jsonl_files_under(
+            &session_dir.join("subagents"),
+            &mut subagents,
+            &mut found.unreadable,
+        );
+        subagents.sort();
+        found.subagents.extend(subagents);
+    }
 }
 
 /// Every transcript for the session under `roots`. When `cwd` is given the
 /// search starts in that directory's project folder, and widens to every
-/// project folder only if the session is not there.
+/// project folder only if the session is not there. Project folders that
+/// cannot be read are skipped.
+///
+/// # Errors
+///
+/// [`PriceError::Io`] when a root folder cannot be listed and the session
+/// was not found under any other.
 pub(crate) fn find_transcripts(
     roots: &[PathBuf],
     session_id: &str,
     cwd: Option<&Path>,
-) -> Result<Vec<PathBuf>, PriceError> {
+) -> Result<Found, PriceError> {
     if let Some(cwd) = cwd {
         let name = project_folder_name(cwd);
-        let mut found = Vec::new();
+        let mut found = Found::default();
         for root in roots {
-            found.extend(files_in_project(&root.join(&name), session_id)?);
+            files_in_project(&root.join(&name), session_id, &mut found);
         }
         if !found.is_empty() {
+            found.dedupe();
             return Ok(found);
         }
     }
-    let mut found = Vec::new();
+    let mut found = Found::default();
+    let mut unlisted: Option<PriceError> = None;
     for root in roots {
-        let mut projects: Vec<PathBuf> = entries(root)?
-            .into_iter()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        let read = match fs::read_dir(root) {
+            Ok(read) => read,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                unlisted.get_or_insert_with(|| io_error(root, e));
+                continue;
+            }
+        };
+        let mut projects: Vec<PathBuf> = read
+            .filter_map(Result::ok)
             .map(|entry| entry.path())
+            .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
             .collect();
         projects.sort();
         for project in projects {
-            found.extend(files_in_project(&project, session_id)?);
+            files_in_project(&project, session_id, &mut found);
         }
     }
+    if found.is_empty()
+        && let Some(error) = unlisted
+    {
+        return Err(error);
+    }
+    found.dedupe();
     Ok(found)
 }
 
@@ -134,16 +197,9 @@ struct Line {
     kind: Option<String>,
     #[serde(rename = "requestId")]
     request_id: Option<String>,
-    message: Option<MessageField>,
-}
-
-/// A line's `message` is an object on the lines that matter and may be
-/// anything else on the lines that do not.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum MessageField {
-    Body(Message),
-    Other(serde::de::IgnoredAny),
+    /// Read loosely, since it may be anything on the lines that do not
+    /// matter; an assistant line's object is then read as a [`Message`].
+    message: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -205,13 +261,21 @@ pub(crate) struct FileUsage {
     pub malformed_lines: u64,
 }
 
-/// Reads one transcript. A line that is not valid JSON, or whose usage cannot
-/// be read, is counted and skipped. A request spread over several lines is
-/// counted once, by its request id (or its message id when it has no request
-/// id); synthetic messages and requests that used no tokens are skipped.
+/// Reads one transcript. See [`read_lines`].
 pub(crate) fn read_usage(path: &Path) -> Result<FileUsage, PriceError> {
     let file = File::open(path).map_err(|e| io_error(path, e))?;
-    let mut reader = BufReader::new(file);
+    read_lines(BufReader::new(file), path)
+}
+
+/// Reads a transcript's lines. A line that is not valid JSON, or an
+/// assistant line whose message or usage has the wrong shape (a negative or
+/// quoted token count, say), is counted and skipped; so is a half written
+/// last line, which a live session's transcript can end with. A request
+/// spread over several lines is counted once, by its request id (or its
+/// message id when it has no request id), with its first line's usage: the
+/// lines of one request repeat the same usage. Synthetic messages and
+/// requests that used no tokens are skipped.
+fn read_lines(mut reader: impl BufRead, path: &Path) -> Result<FileUsage, PriceError> {
     let mut usage = FileUsage::default();
     let mut seen: HashSet<String> = HashSet::new();
     let mut buffer = Vec::new();
@@ -233,7 +297,11 @@ pub(crate) fn read_usage(path: &Path) -> Result<FileUsage, PriceError> {
         if line.kind.as_deref() != Some("assistant") {
             continue;
         }
-        let Some(MessageField::Body(message)) = line.message else {
+        let Some(value @ serde_json::Value::Object(_)) = line.message else {
+            continue;
+        };
+        let Ok(message) = serde_json::from_value::<Message>(value) else {
+            usage.malformed_lines += 1;
             continue;
         };
         let Some(raw) = message.usage else {
@@ -337,6 +405,50 @@ mod tests {
             r#"{"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":99}}"#,
         );
         assert_eq!((counts.cache_write_5m, counts.cache_write_1h), (0, 10));
+    }
+
+    fn read(text: &str) -> FileUsage {
+        read_lines(text.as_bytes(), Path::new("test.jsonl")).unwrap()
+    }
+
+    #[test]
+    fn usage_of_the_wrong_shape_is_malformed_not_ignored() {
+        let usage = read(concat!(
+            r#"{"type":"assistant","requestId":"r1","message":{"model":"m","usage":{"input_tokens":-5}}}"#,
+            "\n",
+            r#"{"type":"assistant","requestId":"r2","message":{"model":"m","usage":{"input_tokens":"100"}}}"#,
+            "\n",
+            r#"{"type":"assistant","requestId":"r3","message":{"model":"m","usage":"none"}}"#,
+            "\n",
+            r#"{"type":"assistant","requestId":"r4","message":{"model":"m","usage":{"input_tokens":100}}}"#,
+            "\n",
+        ));
+        assert_eq!(usage.malformed_lines, 3);
+        assert_eq!(usage.requests.len(), 1);
+        assert_eq!(usage.requests[0].counts.input, 100);
+    }
+
+    #[test]
+    fn a_message_that_is_not_an_object_is_ignored() {
+        let usage = read(concat!(
+            r#"{"type":"assistant","message":"text"}"#,
+            "\n",
+            r#"{"type":"user","message":{"usage":{"input_tokens":-1}}}"#,
+            "\n",
+        ));
+        assert_eq!(usage.malformed_lines, 0);
+        assert!(usage.requests.is_empty());
+    }
+
+    #[test]
+    fn a_half_written_last_line_is_counted_as_malformed() {
+        let usage = read(concat!(
+            r#"{"type":"assistant","requestId":"r1","message":{"model":"m","usage":{"output_tokens":7}}}"#,
+            "\n",
+            r#"{"type":"assistant","requestId":"r2","message":{"model":"m","usa"#,
+        ));
+        assert_eq!(usage.malformed_lines, 1);
+        assert_eq!(usage.requests.len(), 1);
     }
 
     #[test]

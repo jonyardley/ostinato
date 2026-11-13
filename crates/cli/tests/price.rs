@@ -63,3 +63,20 @@ fn a_session_with_no_transcript_exits_1_with_the_cause() -> TestResult {
     assert!(String::from_utf8(out.stderr)?.contains("no transcript found"));
     Ok(())
 }
+
+#[test]
+fn a_session_with_nothing_priced_prints_a_total_cost_usd_accepts() -> TestResult {
+    let out = osti_price("55555555-5555-4555-8555-555555555555", "current")?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout)?;
+    assert!(stdout.contains("\"total_usd\": 0.0"), "{stdout}");
+    assert!(!stdout.contains("-0.0"), "{stdout}");
+    let json: serde_json::Value = serde_json::from_str(&stdout)?;
+    assert_eq!(json["malformed_lines"], 2);
+    assert_eq!(json["unreadable_files"], 0);
+    Ok(())
+}

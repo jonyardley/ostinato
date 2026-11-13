@@ -12,6 +12,7 @@ const ALPHA: &str = "11111111-1111-4111-8111-111111111111";
 const BETA: &str = "22222222-2222-4222-8222-222222222222";
 const GAMMA: &str = "33333333-3333-4333-8333-333333333333";
 const DELTA: &str = "44444444-4444-4444-8444-444444444444";
+const EPSILON: &str = "55555555-5555-4555-8555-555555555555";
 
 fn fixtures(which: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -94,6 +95,41 @@ fn a_malformed_line_is_counted_and_skipped() -> TestResult {
     assert_eq!(cost.malformed_lines, 1);
     let clean = price("agreed", BETA)?;
     assert_eq!(clean.malformed_lines, 0);
+    Ok(())
+}
+
+#[test]
+fn usage_with_a_negative_or_quoted_count_is_malformed() -> TestResult {
+    let cost = price("current", EPSILON)?;
+    assert_eq!(cost.malformed_lines, 2);
+    assert_eq!(cost.models, Vec::<ModelCost>::new());
+    Ok(())
+}
+
+#[test]
+fn a_session_with_nothing_priced_totals_positive_zero() -> TestResult {
+    let cost = price("current", EPSILON)?;
+    assert!(near(cost.total_usd, 0.0));
+    assert!(cost.total_usd.is_sign_positive(), "{}", cost.total_usd);
+    Ok(())
+}
+
+#[test]
+fn the_total_is_the_sum_of_the_rounded_rows() -> TestResult {
+    for (which, session) in [
+        ("agreed", ALPHA),
+        ("agreed", BETA),
+        ("current", GAMMA),
+        ("current", DELTA),
+    ] {
+        let cost = price(which, session)?;
+        let rows = cost.models.iter().map(|row| row.cost_usd).sum::<f64>();
+        assert!(
+            (cost.total_usd - rows).abs() < 1e-12,
+            "{session}: total {} rows {rows}",
+            cost.total_usd
+        );
+    }
     Ok(())
 }
 
