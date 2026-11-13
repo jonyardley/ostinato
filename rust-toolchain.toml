@@ -1,7 +1,7 @@
-# The same stable as the Cockpit. Rustup finds this file from the current
-# directory upwards, and CI installs exactly this version. Bump it on purpose,
-# in its own pull request.
+# The latest stable Rust at the time of writing. It no longer matches the
+# Cockpit; it is bumped on purpose, in its own pull request. Rustup finds this
+# file from the current directory upwards, and CI installs exactly this version.
 [toolchain]
-channel = "1.98.0"
+channel = "1.100.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
