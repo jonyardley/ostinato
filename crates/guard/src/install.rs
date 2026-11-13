@@ -6,9 +6,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value, json};
-
 use crate::GuardError;
+use crate::json::{Json, entry};
 
 /// What every guard hook command ends with, so a reinstall can find the
 /// old one, wherever osti lived then, and replace it.
@@ -51,10 +50,10 @@ pub fn install(worktree: &Path, osti: &Path) -> Result<PathBuf, GuardError> {
         _ => file.clone(),
     };
     let mut settings = match fs::read_to_string(&target) {
-        Ok(text) => serde_json::from_str::<Value>(&text).map_err(|err| {
+        Ok(text) => serde_json::from_str::<Json>(&text).map_err(|err| {
             settings_err(&file, format!("is not valid JSON ({err}); left as it is"))
         })?,
-        Err(err) if err.kind() == ErrorKind::NotFound => json!({}),
+        Err(err) if err.kind() == ErrorKind::NotFound => Json::Object(Vec::new()),
         Err(err) => return Err(settings_err(&file, err.to_string())),
     };
     add_hook(&mut settings, &hook_command(osti)).map_err(|why| settings_err(&file, why))?;
@@ -77,56 +76,56 @@ pub fn install(worktree: &Path, osti: &Path) -> Result<PathBuf, GuardError> {
 }
 
 /// Puts the guard's `PreToolUse` hook on Bash into `settings`, replacing an
-/// older guard hook and leaving every other hook alone.
-fn add_hook(settings: &mut Value, command: &str) -> Result<(), String> {
-    let root = settings
-        .as_object_mut()
-        .ok_or("does not hold a JSON object; left as it is")?;
-    let hooks = object_at(root, "hooks")?;
-    let pre = hooks
-        .entry("PreToolUse")
-        .or_insert_with(|| Value::Array(Vec::new()))
-        .as_array_mut()
-        .ok_or("has a hooks.PreToolUse that is not a list; left as it is")?;
+/// older guard hook and leaving every other hook, and the order of every
+/// key, alone.
+fn add_hook(settings: &mut Json, command: &str) -> Result<(), String> {
+    let Json::Object(root) = settings else {
+        return Err("does not hold a JSON object; left as it is".to_owned());
+    };
+    let Some(Json::Object(hooks)) = entry(root, "hooks", || Json::Object(Vec::new())) else {
+        return Err("has a hooks that is not a JSON object; left as it is".to_owned());
+    };
+    let Some(Json::Array(pre)) = entry(hooks, "PreToolUse", || Json::Array(Vec::new())) else {
+        return Err("has a hooks.PreToolUse that is not a list; left as it is".to_owned());
+    };
 
     // Drop old guard hooks, and any entry left with none.
-    for entry in pre.iter_mut() {
-        if let Some(list) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+    for item in pre.iter_mut() {
+        if let Some(Json::Array(list)) = item.get_mut("hooks") {
             list.retain(|hook| !is_guard_hook(hook));
         }
     }
-    pre.retain(|entry| {
-        entry
-            .get("hooks")
-            .and_then(Value::as_array)
-            .is_none_or(|list| !list.is_empty())
-    });
-    pre.push(json!({
-        "matcher": "Bash",
-        "hooks": [{ "type": "command", "command": command }],
-    }));
+    pre.retain(|item| !matches!(item.get("hooks"), Some(Json::Array(list)) if list.is_empty()));
+    let text = |value: &str| Json::String(value.to_owned());
+    pre.push(Json::Object(vec![
+        ("matcher".to_owned(), text("Bash")),
+        (
+            "hooks".to_owned(),
+            Json::Array(vec![Json::Object(vec![
+                ("type".to_owned(), text("command")),
+                ("command".to_owned(), text(command)),
+            ])]),
+        ),
+    ]));
     Ok(())
 }
 
-fn object_at<'a>(
-    map: &'a mut Map<String, Value>,
-    key: &str,
-) -> Result<&'a mut Map<String, Value>, String> {
-    map.entry(key)
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(|| format!("has a {key} that is not a JSON object; left as it is"))
-}
-
-fn is_guard_hook(hook: &Value) -> bool {
+fn is_guard_hook(hook: &Json) -> bool {
     hook.get("command")
-        .and_then(Value::as_str)
+        .and_then(Json::as_str)
         .is_some_and(|c| c.ends_with(SUFFIX))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// A settings value from `json!`, whose keys `serde_json` sorts, so
+    /// two built the same way compare equal.
+    fn j(value: serde_json::Value) -> Json {
+        serde_json::from_value(value).unwrap()
+    }
 
     #[test]
     fn quotes_the_path_for_sh() {
@@ -138,7 +137,7 @@ mod tests {
 
     #[test]
     fn adds_once_and_keeps_other_hooks() {
-        let mut settings = json!({
+        let mut settings = j(json!({
             "model": "opus",
             "hooks": {
                 "PreToolUse": [
@@ -147,11 +146,12 @@ mod tests {
                 ],
                 "Stop": [{ "hooks": [{ "type": "command", "command": "bye" }] }]
             }
-        });
+        }));
         add_hook(&mut settings, "'/new/osti' guard || exit 2").unwrap();
         add_hook(&mut settings, "'/new/osti' guard || exit 2").unwrap();
+        // Compared as serde_json values, which do not mind key order.
         assert_eq!(
-            settings,
+            serde_json::to_value(&settings).unwrap(),
             json!({
                 "model": "opus",
                 "hooks": {
@@ -172,12 +172,12 @@ mod tests {
             json!({ "hooks": [] }),
             json!({ "hooks": { "PreToolUse": {} } }),
         ] {
-            let mut settings = bad.clone();
+            let mut settings = j(bad.clone());
             assert!(
                 add_hook(&mut settings, "x guard || exit 2").is_err(),
                 "{bad}"
             );
-            assert_eq!(settings, bad);
+            assert_eq!(settings, j(bad));
         }
     }
 }

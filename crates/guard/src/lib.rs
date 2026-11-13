@@ -7,6 +7,7 @@
 mod api;
 mod git;
 mod install;
+mod json;
 mod protect;
 mod rules;
 mod shell;
