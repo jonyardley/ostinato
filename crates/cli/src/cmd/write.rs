@@ -3,9 +3,10 @@
 //! Builds the line for the event, appends it to the project's record, then
 //! posts the issue note for the events that have one (picked, stage, draft,
 //! parked and attempt ended), unless `--no-note`. At `attempt_ended` it
-//! prices the sessions through `ostinato_price::price_session`, leaving the
-//! cost out, with one line on standard error saying why, when any session
-//! cannot be priced in full. Otherwise it prints nothing on success.
+//! prices the sessions through `ostinato_price::price_session`, writing
+//! each session's running total in `session_costs` and their sum in
+//! `cost_usd`, and leaving the sum out, with one line on standard error
+//! saying why, when any session cannot be priced in full. Otherwise it prints nothing on success.
 //! docs/record-format.md is the format.
 //!
 //! Everything that can be refused (the flags, the note's text, which issue
@@ -13,6 +14,7 @@
 //! write leaves no line behind. The line goes first and the note second:
 //! when posting fails the line stays, and osti exits 3 saying so.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -242,15 +244,8 @@ fn plan<'a>(event: &'a WriteEvent, project: &str) -> Planned<'a> {
             no_price,
             extra,
         } => {
-            let (cost_usd, cost_left_out) =
-                match cost(*no_price, *cost_usd, &attempt.sessions, cwd.as_deref()) {
-                    Ok(cost_usd) => (cost_usd, None),
-                    Err(why) => (None, Some(why)),
-                };
-            Planned {
-                cost_left_out,
-                ..attempt_ended(item, outcome_of(*outcome), cost_usd, attempt, note, extra)
-            }
+            let costs = cost(*no_price, *cost_usd, &attempt.sessions, cwd.as_deref());
+            attempt_ended(item, outcome_of(*outcome), costs, attempt, note, extra)
         }
         WriteEvent::RunEnded { attempts, extra } => Planned::bare(
             Event::RunEnded {
@@ -286,11 +281,11 @@ fn parked<'a>(
     )
 }
 
-/// The plan for `attempt_ended`, once the cost is known.
+/// The plan for `attempt_ended`, once the costs are known.
 fn attempt_ended<'a>(
     item: &'a ItemArgs,
     outcome: Outcome,
-    cost_usd: Option<f64>,
+    costs: Pricing,
     attempt: &AttemptArgs,
     note: &'a NoteArgs,
     fields: &'a FieldArgs,
@@ -299,20 +294,24 @@ fn attempt_ended<'a>(
         .attempt
         .map_or_else(|| "attempt".to_owned(), |n| format!("attempt {n}"));
     let usual = format!("**Ostinato: {which} ended, {}**", outcome.as_str());
-    Planned::noted(
-        Event::AttemptEnded {
-            item: item.item.clone(),
-            url: item.url.clone(),
-            outcome,
-            cost_usd,
-            attempt: attempt.attempt,
-            sessions: attempt.sessions.clone(),
-        },
-        fields,
-        item,
-        note,
-        usual,
-    )
+    Planned {
+        cost_left_out: costs.left_out,
+        ..Planned::noted(
+            Event::AttemptEnded {
+                item: item.item.clone(),
+                url: item.url.clone(),
+                outcome,
+                cost_usd: costs.cost_usd,
+                attempt: attempt.attempt,
+                sessions: attempt.sessions.clone(),
+                session_costs: costs.session_costs,
+            },
+            fields,
+            item,
+            note,
+            usual,
+        )
+    }
 }
 
 fn outcome_of(outcome: OutcomeArg) -> Outcome {
@@ -347,67 +346,123 @@ fn extra_fields(fields: &FieldArgs) -> Result<Map<String, Value>, String> {
     Ok(extra)
 }
 
-/// The cost an `attempt_ended` line carries: none with `--no-price`, the
-/// one given with `--cost-usd`, otherwise the sessions' price, or why it
-/// is left out.
-fn cost(
-    no_price: bool,
-    given: Option<f64>,
-    sessions: &[String],
-    cwd: Option<&Path>,
-) -> Result<Option<f64>, String> {
+/// The costs an `attempt_ended` line carries.
+#[derive(Debug, Default, PartialEq)]
+struct Pricing {
+    /// What the attempt cost, when known.
+    cost_usd: Option<f64>,
+    /// Each session's running total, for the sessions that were priced.
+    session_costs: BTreeMap<String, f64>,
+    /// Why `cost_usd` is left out, when it was meant to be priced and
+    /// could not be.
+    left_out: Option<String>,
+}
+
+/// The costs an `attempt_ended` line carries: none with `--no-price`, the
+/// cost given with `--cost-usd` and no session costs, otherwise the
+/// sessions' prices.
+fn cost(no_price: bool, given: Option<f64>, sessions: &[String], cwd: Option<&Path>) -> Pricing {
     if no_price {
-        return Ok(None);
+        return Pricing::default();
     }
-    match given {
-        Some(given) => Ok(Some(given)),
-        None => price(sessions, cwd, ostinato_price::price_session).map(Some),
+    if let Some(given) = given {
+        return Pricing {
+            cost_usd: Some(given),
+            ..Pricing::default()
+        };
+    }
+    let priced = price(sessions, cwd, ostinato_price::price_session);
+    match priced.total {
+        Ok(total) => Pricing {
+            cost_usd: Some(total),
+            session_costs: priced.session_costs,
+            left_out: None,
+        },
+        Err(why) => Pricing {
+            cost_usd: None,
+            session_costs: priced.session_costs,
+            left_out: Some(why),
+        },
     }
 }
 
-/// The total cost of the sessions at API prices from `price_session`,
-/// rounded to four decimal places, or why it is left out: there are no
-/// sessions, or any one session cannot be priced in full (pricing failed,
-/// it used a model with no price, or some of its subagent transcripts
-/// could not be read). Never a partial sum.
+/// What pricing the sessions gave.
+#[derive(Debug, PartialEq)]
+struct Priced {
+    /// Each session priced in full, by id, at its running total rounded to
+    /// four decimal places.
+    session_costs: BTreeMap<String, f64>,
+    /// The sum of `session_costs`, rounded the same way, or why it is left
+    /// out.
+    total: Result<f64, String>,
+}
+
+/// Prices each session through `price_session`. A session is priced in
+/// full unless pricing failed, it used a model with no price, or some of
+/// its subagent transcripts could not be read; one that is not is left out
+/// of `session_costs`, and then the total is left out too, so a total is
+/// never a partial sum. With no sessions there is no total either. The
+/// total adds up the rounded session costs, so the two always agree.
 ///
-/// Malformed transcript lines do not leave the cost out: a session killed
+/// Malformed transcript lines do not count against a session: one killed
 /// mid write leaves one torn last line, and pricing counts and skips it.
 fn price(
     sessions: &[String],
     cwd: Option<&Path>,
     price_session: impl Fn(&SessionQuery) -> Result<SessionCost, PriceError>,
-) -> Result<f64, String> {
-    if sessions.is_empty() {
-        return Err("no sessions were named to price".to_owned());
-    }
-    let mut total = 0.0;
+) -> Priced {
+    let mut session_costs = BTreeMap::new();
+    let mut why = sessions
+        .is_empty()
+        .then(|| "no sessions were named to price".to_owned());
     for session in sessions {
         let mut query = SessionQuery::new(session.clone());
         if let Some(cwd) = cwd {
             query = query.with_cwd(cwd);
         }
-        let cost = price_session(&query)
-            .map_err(|err| format!("the session {session:?} could not be priced: {err}"))?;
-        if !cost.unknown_models.is_empty() {
-            return Err(format!(
-                "the session {session:?} used models with no price: {:?}",
-                cost.unknown_models
-            ));
+        match priced_in_full(session, price_session(&query)) {
+            Ok(cost) => {
+                session_costs.insert(session.clone(), cost);
+            }
+            Err(reason) => {
+                why.get_or_insert(reason);
+            }
         }
-        if cost.unreadable_files > 0 {
-            return Err(format!(
-                "{} of the session {session:?}'s subagent transcripts could not be read",
-                cost.unreadable_files
-            ));
-        }
-        total += cost.total_usd;
     }
-    let total = (total * 10_000.0).round() / 10_000.0;
+    let total = match why {
+        Some(why) => Err(why),
+        None => Ok(ostinato_record::round_usd(session_costs.values().sum())),
+    };
+    Priced {
+        session_costs,
+        total,
+    }
+}
+
+/// One session's running total, rounded to four decimal places, or why it
+/// cannot be given in full.
+fn priced_in_full(session: &str, priced: Result<SessionCost, PriceError>) -> Result<f64, String> {
+    let cost =
+        priced.map_err(|err| format!("the session {session:?} could not be priced: {err}"))?;
+    if !cost.unknown_models.is_empty() {
+        return Err(format!(
+            "the session {session:?} used models with no price: {:?}",
+            cost.unknown_models
+        ));
+    }
+    if cost.unreadable_files > 0 {
+        return Err(format!(
+            "{} of the session {session:?}'s subagent transcripts could not be read",
+            cost.unreadable_files
+        ));
+    }
+    let total = ostinato_record::round_usd(cost.total_usd);
     if total.is_finite() && !total.is_sign_negative() {
         Ok(total)
     } else {
-        Err(format!("the sessions' total, {total}, is not a cost"))
+        Err(format!(
+            "the session {session:?}'s total, {total}, is not a cost"
+        ))
     }
 }
 
@@ -498,13 +553,18 @@ mod tests {
 
     #[test]
     fn sessions_are_summed_and_rounded_to_four_places() {
-        assert_eq!(price(&sessions(&["a", "b"]), None, pricer), Ok(3.2346));
-        assert_eq!(price(&sessions(&["c"]), None, pricer), Ok(0.1));
+        assert_eq!(
+            price(&sessions(&["a", "b"]), None, pricer).total,
+            Ok(3.2346)
+        );
+        assert_eq!(price(&sessions(&["c"]), None, pricer).total, Ok(0.1));
     }
 
     #[test]
     fn one_session_that_cannot_be_priced_leaves_the_cost_out() {
-        let why = price(&sessions(&["a", "missing", "b"]), None, pricer).unwrap_err();
+        let why = price(&sessions(&["a", "missing", "b"]), None, pricer)
+            .total
+            .unwrap_err();
         assert!(
             why.starts_with(r#"the session "missing" could not be priced"#),
             "{why}"
@@ -513,13 +573,17 @@ mod tests {
 
     #[test]
     fn a_model_with_no_price_leaves_the_cost_out() {
-        let why = price(&sessions(&["a", "odd-model"]), None, pricer).unwrap_err();
+        let why = price(&sessions(&["a", "odd-model"]), None, pricer)
+            .total
+            .unwrap_err();
         assert!(why.contains("claude-unknown"), "{why}");
     }
 
     #[test]
     fn an_unreadable_subagent_transcript_leaves_the_cost_out() {
-        let why = price(&sessions(&["a", "lost-subagent"]), None, pricer).unwrap_err();
+        let why = price(&sessions(&["a", "lost-subagent"]), None, pricer)
+            .total
+            .unwrap_err();
         assert_eq!(
             why,
             r#"1 of the session "lost-subagent"'s subagent transcripts could not be read"#
@@ -529,8 +593,52 @@ mod tests {
     #[test]
     fn a_malformed_transcript_line_does_not_leave_the_cost_out() {
         assert_eq!(
-            price(&sessions(&["a", "torn-tail"]), None, pricer),
+            price(&sessions(&["a", "torn-tail"]), None, pricer).total,
             Ok(1.7346)
+        );
+    }
+
+    #[test]
+    fn each_session_priced_in_full_has_its_own_cost() {
+        let costs = |pairs: &[(&str, f64)]| -> BTreeMap<String, f64> {
+            pairs
+                .iter()
+                .map(|(session, cost)| ((*session).to_owned(), *cost))
+                .collect()
+        };
+        assert_eq!(
+            price(&sessions(&["b", "a"]), None, pricer),
+            Priced {
+                session_costs: costs(&[("a", 1.2346), ("b", 2.0)]),
+                total: Ok(3.2346),
+            }
+        );
+        // A session that is not priced in full is left out of the map,
+        // and the total is left out with it.
+        let priced = price(
+            &sessions(&["a", "missing", "odd-model", "lost-subagent", "torn-tail"]),
+            None,
+            pricer,
+        );
+        assert_eq!(
+            priced.session_costs,
+            costs(&[("a", 1.2346), ("torn-tail", 0.5)])
+        );
+        assert!(priced.total.is_err());
+    }
+
+    #[test]
+    fn the_total_adds_up_the_rounded_session_costs() {
+        let tiny = |query: &SessionQuery| {
+            let mut cost = SessionCost::default();
+            cost.session_id.clone_from(&query.session_id);
+            cost.total_usd = 0.000_04;
+            Ok(cost)
+        };
+        // Rounded first, each is 0, so the total is 0, not 0.0001.
+        assert_eq!(
+            price(&sessions(&["x", "y", "z"]), None, tiny).total,
+            Ok(0.0)
         );
     }
 
@@ -540,7 +648,7 @@ mod tests {
             panic!("nothing should be priced")
         };
         assert_eq!(
-            price(&[], None, refuse),
+            price(&[], None, refuse).total,
             Err("no sessions were named to price".to_owned())
         );
     }
@@ -557,7 +665,8 @@ mod tests {
                 &sessions(&["a", "c"]),
                 Some(Path::new("/work/tree")),
                 record
-            ),
+            )
+            .total,
             Ok(1.3346)
         );
         let seen = seen.into_inner();
@@ -572,10 +681,19 @@ mod tests {
     fn a_given_cost_or_no_price_wins_over_pricing() {
         assert_eq!(
             cost(false, Some(3.25), &sessions(&["a"]), None),
-            Ok(Some(3.25))
+            Pricing {
+                cost_usd: Some(3.25),
+                ..Pricing::default()
+            }
         );
-        assert_eq!(cost(true, Some(3.25), &sessions(&["a"]), None), Ok(None));
-        assert_eq!(cost(true, None, &sessions(&["a"]), None), Ok(None));
+        assert_eq!(
+            cost(true, Some(3.25), &sessions(&["a"]), None),
+            Pricing::default()
+        );
+        assert_eq!(
+            cost(true, None, &sessions(&["a"]), None),
+            Pricing::default()
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::path::PathBuf;
 
 pub use line::{
     Event, KNOWN_FIELDS, Line, LineError, Outcome, Parsed, VERSION, is_field_name, parse_line,
+    round_usd,
 };
 pub use store::{CheckReport, append, check, read, record_path, records_dir};
 pub use time::{format_utc, now_utc, utc_seconds};

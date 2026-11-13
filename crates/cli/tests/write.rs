@@ -7,6 +7,7 @@
 
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -319,6 +320,7 @@ fn every_event_writes_a_line_that_passes_check() -> TestResult {
             cost_usd: Some(38.2),
             attempt: Some(2),
             sessions: vec!["s-1".to_owned(), "s-2".to_owned()],
+            session_costs: BTreeMap::new(),
         }
     );
     Ok(())
@@ -895,6 +897,81 @@ fn an_attempt_is_priced_or_its_cost_left_out() -> TestResult {
         .collect();
     let expected: Vec<Option<f64>> = cases.iter().map(|case| case.1).collect();
     assert_eq!(costs, expected);
+    Ok(())
+}
+
+/// Copies the folder `from` into `to`, files and folders alike.
+fn copy_folder(from: &std::path::Path, to: &std::path::Path) -> TestResult {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_folder(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// A fixture session's running total as the price crate gives it,
+/// rounded as the record writes it.
+fn fixture_cost(transcripts: &std::path::Path, session: &str) -> Result<f64, Box<dyn Error>> {
+    let query = ostinato_price::SessionQuery::new(session).with_projects_dir(transcripts);
+    let cost = ostinato_price::price_session(&query)?;
+    Ok(ostinato_record::round_usd(cost.total_usd))
+}
+
+#[test]
+fn each_session_s_own_cost_is_recorded() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let transcripts =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/transcripts/agreed");
+    copy_folder(&transcripts, &sandbox.root.join("home/.claude/projects"))?;
+    let alpha = "11111111-1111-4111-8111-111111111111";
+    let beta = "22222222-2222-4222-8222-222222222222";
+    let base = [
+        "--no-note",
+        "attempt-ended",
+        "--item",
+        "intrada#2806",
+        "--outcome",
+        "draft",
+        "--session",
+        alpha,
+        "--session",
+        beta,
+    ];
+    assert_quiet_success(&sandbox.write(&base)?);
+    // One session that cannot be priced leaves cost_usd out, but the
+    // others keep their own costs.
+    let mut args = base.to_vec();
+    args.extend_from_slice(&["--session", "no-such-session"]);
+    let out = sandbox.write(&args)?;
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("could not be priced"));
+    let expected = BTreeMap::from([
+        (alpha.to_owned(), fixture_cost(&transcripts, alpha)?),
+        (beta.to_owned(), fixture_cost(&transcripts, beta)?),
+    ]);
+    let found: Vec<(Option<f64>, BTreeMap<String, f64>)> = sandbox
+        .lines()?
+        .into_iter()
+        .filter_map(|line| match line.event {
+            Event::AttemptEnded {
+                cost_usd,
+                session_costs,
+                ..
+            } => Some((cost_usd, session_costs)),
+            _ => None,
+        })
+        .collect();
+    let total = ostinato_record::round_usd(expected.values().sum());
+    assert!(total > 0.0);
+    assert_eq!(found, [(Some(total), expected.clone()), (None, expected)]);
+    let report = ostinato_record::check(&sandbox.record())?;
+    assert!(report.is_clean(), "{report:?}");
     Ok(())
 }
 

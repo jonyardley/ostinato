@@ -41,7 +41,8 @@ struct Measures {
     /// How many times each park reason came up.
     park_reasons: BTreeMap<String, usize>,
     /// Everything the attempts cost, in cents, over the changes merged;
-    /// `None` when nothing merged.
+    /// `None` when nothing merged. A session shared by several attempts is
+    /// counted once, split by [`Attribution`].
     cost_per_merged_change_cents: Option<i64>,
     /// Seconds the work waited on the owner: from each park to the item's
     /// next pick, and from each merged pull request's last draft line to
@@ -51,6 +52,41 @@ struct Measures {
     rework_after_draft: usize,
     /// Seconds from start to end of each run that ended.
     run_lengths: BTreeMap<String, i64>,
+}
+
+/// The record's rule for sharing a session's cost across the attempts that
+/// name it (docs/record-format.md, under `attempt_ended`): each attempt is
+/// given the increase in the session's running total since the last
+/// `attempt_ended` line that named it, the first gets its whole figure, and
+/// a figure lower than the last is given nothing and becomes the new base.
+#[derive(Default)]
+struct Attribution {
+    /// Each session's latest running total, in file order.
+    latest: BTreeMap<String, f64>,
+}
+
+impl Attribution {
+    /// What one `attempt_ended` line's attempt cost: its share of each
+    /// session in `session_costs`, or `cost_usd` on a line without them.
+    fn attempt(&mut self, cost_usd: Option<f64>, session_costs: &BTreeMap<String, f64>) -> f64 {
+        if session_costs.is_empty() {
+            return cost_usd.unwrap_or(0.0);
+        }
+        session_costs
+            .iter()
+            .map(
+                |(session, figure)| match self.latest.insert(session.clone(), *figure) {
+                    None => *figure,
+                    Some(before) => (figure - before).max(0.0),
+                },
+            )
+            .sum()
+    }
+
+    /// Total spend: each session once, at its latest figure.
+    fn total(&self) -> f64 {
+        self.latest.values().sum()
+    }
 }
 
 /// Works the measures out from `lines`, with `merged` holding each merged
@@ -64,6 +100,7 @@ fn measures(lines: &[Line], merged: &[(&str, &str)]) -> Result<Measures, String>
     let mut drafts = 0;
     let mut park_reasons = BTreeMap::new();
     let mut cost = 0.0;
+    let mut attribution = Attribution::default();
     let mut parked_at: BTreeMap<&str, i64> = BTreeMap::new();
     let mut last_draft: BTreeMap<&str, i64> = BTreeMap::new();
     let mut drafted: BTreeSet<&str> = BTreeSet::new();
@@ -100,13 +137,16 @@ fn measures(lines: &[Line], merged: &[(&str, &str)]) -> Result<Measures, String>
                 last_draft.insert(pr, at);
             }
             Event::AttemptEnded {
-                outcome, cost_usd, ..
+                outcome,
+                cost_usd,
+                session_costs,
+                ..
             } => {
                 ended += 1;
                 if *outcome == Outcome::Draft {
                     drafts += 1;
                 }
-                cost += cost_usd.unwrap_or(0.0);
+                cost += attribution.attempt(*cost_usd, session_costs);
             }
             _ => {}
         }
@@ -260,8 +300,10 @@ fn measures_for_a_standing_team() -> TestResult {
         Measures {
             draft_rate: (3, 4),
             park_reasons: reasons(&[("needs_decision", 1)]),
-            // 21.60 + 12.30 + 17.75 + 8.45 over two merges.
-            cost_per_merged_change_cents: Some(3005),
+            // 21.60 + 9.90 + 14.30 + 8.45 over two merges: the criteria
+            // writer and retro sessions are counted once, not on every
+            // attempt (the lines' cost_usd add up to 60.10).
+            cost_per_merged_change_cents: Some(2712),
             // Parked 10:50 to picked again 13:30, then two 20 minute merges.
             waiting_on_owner: 2 * 3600 + 40 * 60 + 2 * 20 * 60,
             rework_after_draft: 0,
@@ -286,4 +328,58 @@ fn measures_for_a_torn_record() -> TestResult {
         }
     );
     Ok(())
+}
+
+#[test]
+fn shared_sessions_are_counted_once_in_total_spend() -> TestResult {
+    let lines = read(&fixture("standing-team.jsonl"))?;
+    let mut attribution = Attribution::default();
+    let mut attempts = Vec::new();
+    let mut summed_cost_usd = 0.0;
+    for line in &lines {
+        if let Event::AttemptEnded {
+            cost_usd,
+            session_costs,
+            ..
+        } = &line.event
+        {
+            summed_cost_usd += cost_usd.ok_or("every attempt here has a cost")?;
+            attempts.push(attribution.attempt(*cost_usd, session_costs));
+        }
+    }
+    let cents = |usd: f64| (usd * 100.0).round();
+    // The criteria writer reaches 3.30 over three attempts and retro 1.50
+    // over two; each is counted once, at its latest figure.
+    assert_eq!(attribution.latest.len(), 11);
+    assert_eq!(
+        attribution
+            .latest
+            .get("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"),
+        Some(&3.3)
+    );
+    assert_eq!(
+        attribution
+            .latest
+            .get("6a7b8c9d-0e1f-40c1-a2d3-5e6f7a8b9c0d"),
+        Some(&1.5)
+    );
+    assert_eq!(cents(attribution.total()), 5425.0);
+    // Summing cost_usd counts the criteria writer's 2.40 and 2.55 and
+    // retro's 0.90 again.
+    assert_eq!(cents(summed_cost_usd), 6010.0);
+    assert_eq!(cents(summed_cost_usd - attribution.total()), 585.0);
+    // The attempts' shares add up to total spend.
+    let shares: Vec<f64> = attempts.iter().map(|usd| cents(*usd)).collect();
+    assert_eq!(shares, [2160.0, 990.0, 1430.0, 845.0]);
+    Ok(())
+}
+
+#[test]
+fn a_lower_figure_is_given_nothing_and_becomes_the_base() {
+    let mut attribution = Attribution::default();
+    let costs = |figure: f64| BTreeMap::from([("s".to_owned(), figure)]);
+    assert_eq!(attribution.attempt(None, &costs(5.0)), 5.0);
+    assert_eq!(attribution.attempt(None, &costs(4.0)), 0.0);
+    assert_eq!(attribution.attempt(None, &costs(4.5)), 0.5);
+    assert_eq!(attribution.total(), 4.5);
 }

@@ -134,21 +134,41 @@ An attempt at an item ended.
 | `item` | key | The item |
 | `url` | text, optional | Its link |
 | `outcome` | text, not empty | One of `draft`, `parked`, `stalled`, `capped`, `failed`, `cancelled`. `osti write` writes only these; a reader keeps an outcome it does not know as text, so a newer loop can add one |
-| `cost_usd` | number zero or more, optional | What the attempt's sessions cost at API prices: a weight, never a bill |
+| `cost_usd` | number zero or more, optional | What the attempt's sessions cost at API prices: a weight, never a bill. The sum of their running totals, so it double counts a session shared with other attempts (see below) |
 | `attempt` | whole number from 1, optional | Which attempt |
 | `sessions` | list of text, optional | Every session the attempt ran |
+| `session_costs` | object, optional | Each session's running total in US dollars at API prices when the line was written, by session id, such as `{"9f1c2a4e-0b7d-4c55-8e21-3a6d5b0c7e11":11.42}`. Names only sessions in `sessions`; a session that could not be priced is left out |
 
 `osti write attempt-ended` prices each named session through the price
-crate and writes the sum, rounded to four decimal places. It leaves
-`cost_usd` out when there are no sessions, when any one session cannot be
-priced (for any reason), when any session used a model with no price, or
-when any of a session's subagent transcripts could not be read, so a cost
-is never a partial sum. When it leaves the cost out this way it still
-writes the line and exits 0, and prints one line on standard error saying
-why. Transcript lines that are not valid JSON do not leave the cost out:
-a session killed mid write leaves one torn last line, which pricing counts
-and skips. `--cost-usd` gives the cost directly and `--no-price` leaves it
-out, both without a word.
+crate. Each session priced in full goes into `session_costs` at its
+running total, rounded to four decimal places, and `cost_usd` is the sum
+of those figures, rounded the same way, so the two always agree. A
+session is not priced in full when pricing fails for any reason, when it
+used a model with no price, or when any of its subagent transcripts could
+not be read; it is left out of `session_costs`, and `cost_usd` is left out
+too, so a cost is never a partial sum. With no sessions both are left out.
+When `cost_usd` is left out this way, `osti write` still writes the line
+and exits 0, and prints one line on standard error saying why. Transcript
+lines that are not valid JSON do not count against a session: one killed
+mid write leaves one torn last line, which pricing counts and skips.
+`--cost-usd` gives the cost directly and `--no-price` leaves it out, both
+without a word and without `session_costs`.
+
+**Shared sessions.** A session's figure is its running total: everything
+it has cost so far, not only its work on this attempt. A standing team's
+criteria writer, say, works on several attempts and is named on each of
+their `attempt_ended` lines, so adding up `cost_usd` across attempts
+counts it once per attempt. A session on one attempt only is unaffected.
+Readers that add up costs use `session_costs` instead:
+
+- **Per attempt**: a session's cost is shared out by the increase in its
+  running total since the previous `attempt_ended` line, in file order and
+  in any run, that named it in `session_costs`. The first attempt to name
+  it gets its whole figure. When a later figure is lower than the one
+  before (prices changed, say), that attempt gets nothing from it, and the
+  later figure becomes the base for the next. A line with no
+  `session_costs` counts its `cost_usd`, as before.
+- **Total spend** counts each session once, at its latest figure.
 
 ### run_ended
 
@@ -170,7 +190,8 @@ them on; they are never an error. `osti write` adds one with
 - the key is letters, digits and underscores, not starting with a digit;
 - a key the format names for any event (`v`, `at`, `run`, `event`,
   `project`, `caps`, `item`, `url`, `attempt`, `stage`, `pr`, `reason`,
-  `question`, `outcome`, `cost_usd`, `sessions`, `attempts`) is refused, on
+  `question`, `outcome`, `cost_usd`, `sessions`, `session_costs`,
+  `attempts`) is refused, on
   every event, so one name never means two things; use the event's own flag
   instead;
 - the same key twice on one line is refused.
@@ -187,6 +208,7 @@ and `osti check` reports every line either way:
 | has a newer version | skip it | lists it, exit 0 |
 | has an outcome this version does not know | keep it, with the outcome as text | passes it |
 | names a session twice in a list | keep it | a problem, exit 1 |
+| has `session_costs` naming a session not in `sessions`, or, alongside `cost_usd`, not pricing every session or not adding up to it | keep it | a problem, exit 1 |
 | breaks this page in any other way | stop with an error naming the line | a problem, exit 1 |
 
 - **Unknown events** are skipped by readers, not errors, so a newer loop can
@@ -208,6 +230,9 @@ and `osti check` reports every line either way:
   reader keeps such a line rather than lose the rest of the record. JSON
   readers keep one of two keys with the same name, so a cap given twice
   never reaches a reader.
+- **Costs that do not match**: `osti write` writes `session_costs` that
+  match the line's sessions and its `cost_usd`, and refuses a line that
+  does not; a reader keeps such a line, with its fields as they are.
 - **Anything else that does not match this page**, such as a known event
   missing a field, a field of the wrong type, a line that is not JSON or
   not UTF-8, or an empty line, stops a reader with an error naming the
@@ -268,7 +293,7 @@ One issue from ready to a draft pull request, with an illustrative cost:
 {"v":1,"at":"2026-11-13T14:22:47Z","run":"r-1422","event":"picked","item":"intrada#2806","url":"https://github.com/jonyardley/intrada/issues/2806","attempt":1}
 {"v":1,"at":"2026-11-13T14:23:31Z","run":"r-1422","event":"stage","item":"intrada#2806","stage":"brief","attempt":1,"sessions":["9f1c2a4e-0b7d-4c55-8e21-3a6d5b0c7e11"]}
 {"v":1,"at":"2026-11-13T14:39:48Z","run":"r-1422","event":"draft","item":"intrada#2806","pr":"intrada#2848","attempt":1,"sessions":["9f1c2a4e-0b7d-4c55-8e21-3a6d5b0c7e11"]}
-{"v":1,"at":"2026-11-13T14:40:05Z","run":"r-1422","event":"attempt_ended","item":"intrada#2806","outcome":"draft","cost_usd":11.42,"attempt":1,"sessions":["9f1c2a4e-0b7d-4c55-8e21-3a6d5b0c7e11"]}
+{"v":1,"at":"2026-11-13T14:40:05Z","run":"r-1422","event":"attempt_ended","item":"intrada#2806","outcome":"draft","cost_usd":11.42,"attempt":1,"sessions":["9f1c2a4e-0b7d-4c55-8e21-3a6d5b0c7e11"],"session_costs":{"9f1c2a4e-0b7d-4c55-8e21-3a6d5b0c7e11":11.42}}
 {"v":1,"at":"2026-11-13T14:40:06Z","run":"r-1422","event":"run_ended","attempts":1}
 ```
 

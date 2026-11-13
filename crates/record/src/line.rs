@@ -2,7 +2,7 @@
 //! back, and the checks both directions share. docs/record-format.md is the
 //! format this follows.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
@@ -14,10 +14,33 @@ pub const VERSION: u32 = 1;
 /// Every field name the format gives a meaning, on any event. `osti write`
 /// refuses an extra field with one of these names, so a name never means
 /// two things.
-pub const KNOWN_FIELDS: [&str; 17] = [
-    "v", "at", "run", "event", "project", "caps", "item", "url", "attempt", "stage", "pr",
-    "reason", "question", "outcome", "cost_usd", "sessions", "attempts",
+pub const KNOWN_FIELDS: [&str; 18] = [
+    "v",
+    "at",
+    "run",
+    "event",
+    "project",
+    "caps",
+    "item",
+    "url",
+    "attempt",
+    "stage",
+    "pr",
+    "reason",
+    "question",
+    "outcome",
+    "cost_usd",
+    "sessions",
+    "session_costs",
+    "attempts",
 ];
+
+/// A cost in US dollars rounded to four decimal places, as the record
+/// writes `cost_usd` and `session_costs`.
+#[must_use]
+pub fn round_usd(usd: f64) -> f64 {
+    (usd * 10_000.0).round() / 10_000.0
+}
 
 /// How an attempt at one item ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,12 +174,18 @@ pub enum Event {
         url: Option<String>,
         /// How it ended.
         outcome: Outcome,
-        /// What it cost at API prices, when known.
+        /// What it cost at API prices, when known: the sum of its
+        /// sessions' running totals, so a session shared with other
+        /// attempts is counted on each.
         cost_usd: Option<f64>,
         /// Which attempt, when the writer says.
         attempt: Option<u32>,
         /// The Claude Code sessions the attempt ran.
         sessions: Vec<String>,
+        /// Each priced session's running total in US dollars when the line
+        /// was written, by session id; a session that could not be priced
+        /// is left out.
+        session_costs: BTreeMap<String, f64>,
     },
     /// The run ended.
     RunEnded {
@@ -307,6 +336,7 @@ impl Line {
                 cost_usd,
                 attempt,
                 sessions,
+                session_costs,
             } => {
                 out.text("item", item)?;
                 out.optional_text("url", url.as_deref())?;
@@ -315,6 +345,13 @@ impl Line {
                     out.field("cost_usd", &number(*cost))?;
                 }
                 out.attempt_and_sessions(*attempt, sessions)?;
+                if !session_costs.is_empty() {
+                    let mut inner = Writer::default();
+                    for (session, cost) in session_costs {
+                        inner.field(session, &number(*cost))?;
+                    }
+                    out.field("session_costs", &inner.finish())?;
+                }
             }
             Event::RunEnded { attempts } => {
                 if let Some(attempts) = attempts {
@@ -394,7 +431,7 @@ fn from_fields(fields: &mut Map<String, Value>) -> Result<Parsed, String> {
     let event = match name.as_str() {
         "run_started" => Event::RunStarted {
             project: take_text(fields, "project")?,
-            caps: take_caps(fields)?,
+            caps: take_amounts(fields, "caps", "the cap")?,
         },
         "picked" => Event::Picked {
             item: take_text(fields, "item")?,
@@ -438,6 +475,9 @@ fn from_fields(fields: &mut Map<String, Value>) -> Result<Parsed, String> {
                 cost_usd,
                 attempt: take_attempt(fields)?,
                 sessions: take_sessions(fields)?,
+                session_costs: take_amounts(fields, "session_costs", "the session")?
+                    .into_iter()
+                    .collect(),
             }
         }
         "run_ended" => Event::RunEnded {
@@ -497,19 +537,25 @@ fn take_sessions(fields: &mut Map<String, Value>) -> Result<Vec<String>, String>
     }
 }
 
-fn take_caps(fields: &mut Map<String, Value>) -> Result<Vec<(String, f64)>, String> {
-    match fields.remove("caps") {
+/// An object of numbers by name, such as `caps`, with `what` naming one
+/// entry in a message ("the cap").
+fn take_amounts(
+    fields: &mut Map<String, Value>,
+    field: &str,
+    what: &str,
+) -> Result<Vec<(String, f64)>, String> {
+    match fields.remove(field) {
         None => Ok(Vec::new()),
-        Some(Value::Object(caps)) => caps
+        Some(Value::Object(amounts)) => amounts
             .into_iter()
             .map(|(name, value)| {
                 value
                     .as_f64()
                     .map(|amount| (name.clone(), amount))
-                    .ok_or_else(|| format!("the cap {name:?} must be a number"))
+                    .ok_or_else(|| format!("{what} {name:?} must be a number"))
             })
             .collect(),
-        Some(_) => Err("caps must be an object".to_owned()),
+        Some(_) => Err(format!("{field} must be an object")),
     }
 }
 
@@ -524,7 +570,7 @@ fn validate(line: &Line) -> Result<(), String> {
         return Err(format!("v must be {VERSION}, not {}", line.v));
     }
     validate_known(line)?;
-    named_once(line)?;
+    consistent(line)?;
     if let Event::AttemptEnded {
         outcome: Outcome::Other(outcome),
         ..
@@ -624,6 +670,7 @@ fn validate_known(line: &Line) -> Result<(), String> {
             cost_usd,
             attempt,
             sessions,
+            session_costs,
         } => {
             check_key("item", item)?;
             check_url(url.as_deref())?;
@@ -633,6 +680,9 @@ fn validate_known(line: &Line) -> Result<(), String> {
             }
             check_attempt(*attempt)?;
             check_sessions(sessions)?;
+            for (session, cost) in session_costs {
+                amount(&format!("the session {session:?}'s cost"), *cost)?;
+            }
         }
         Event::RunEnded { .. } => {}
     }
@@ -710,11 +760,50 @@ fn check_sessions(sessions: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks that a line names each session once and gives each cap once. A
-/// writer is held to this, and `osti check` reports a line that breaks it,
-/// but a reader keeps the line: a name given twice does not stop the line
-/// being read.
-pub(crate) fn named_once(line: &Line) -> Result<(), String> {
+/// Checks that a line is consistent with itself: it names each session
+/// once and gives each cap once, and an `attempt_ended` line's
+/// `session_costs` names only its sessions and, alongside `cost_usd`,
+/// prices every one of them and adds up to it. A writer is held to this,
+/// and `osti check` reports a line that breaks it, but a reader keeps the
+/// line: none of this stops the line being read.
+pub(crate) fn consistent(line: &Line) -> Result<(), String> {
+    named_once(line)?;
+    if let Event::AttemptEnded {
+        cost_usd,
+        sessions,
+        session_costs,
+        ..
+    } = &line.event
+    {
+        if let Some(stray) = session_costs
+            .keys()
+            .find(|session| !sessions.contains(session))
+        {
+            return Err(format!(
+                "session_costs names the session {stray:?}, which the line's sessions do not"
+            ));
+        }
+        if let Some(cost) = cost_usd
+            && !session_costs.is_empty()
+        {
+            if session_costs.len() != sessions.len() {
+                return Err(
+                    "session_costs must price every session when cost_usd is given".to_owned(),
+                );
+            }
+            let sum = round_usd(session_costs.values().sum());
+            if (sum - cost).abs() > 1e-9 {
+                return Err(format!(
+                    "cost_usd is {cost}, but session_costs adds up to {sum}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that a line names each session once and gives each cap once.
+fn named_once(line: &Line) -> Result<(), String> {
     match &line.event {
         Event::RunStarted { caps, .. } => {
             let mut seen = BTreeSet::new();
@@ -881,7 +970,11 @@ mod tests {
                 outcome: Outcome::Draft,
                 cost_usd: Some(38.2),
                 attempt: Some(1),
-                sessions: vec!["s-1".to_owned()],
+                sessions: vec!["s-1".to_owned(), "s-2".to_owned()],
+                session_costs: BTreeMap::from([
+                    ("s-1".to_owned(), 30.15),
+                    ("s-2".to_owned(), 8.05),
+                ]),
             },
             Event::RunEnded { attempts: Some(1) },
             Event::RunEnded { attempts: None },
@@ -927,6 +1020,7 @@ mod tests {
                 cost_usd: Some(38.2),
                 attempt: None,
                 sessions: Vec::new(),
+                session_costs: BTreeMap::new(),
             },
         );
         assert_eq!(
@@ -1096,6 +1190,7 @@ mod tests {
                 cost_usd: Some(f64::INFINITY),
                 attempt: None,
                 sessions: Vec::new(),
+                session_costs: BTreeMap::new(),
             },
         );
         assert!(infinite.to_json().is_err());
@@ -1163,6 +1258,85 @@ mod tests {
         let line = parse(text);
         assert!(named_once(&line).is_err_and(|err| err == r#"the session "s-1" is named twice"#));
         assert!(line.to_json().is_err_and(|err| err.contains("named twice")));
+    }
+
+    #[test]
+    fn session_costs_are_written_after_the_sessions() {
+        let line = Line::new(
+            "2026-11-13T15:05:02Z",
+            "r",
+            Event::AttemptEnded {
+                item: "a#1".to_owned(),
+                url: None,
+                outcome: Outcome::Draft,
+                cost_usd: Some(3.5),
+                attempt: Some(1),
+                sessions: vec!["s-2".to_owned(), "s-1".to_owned()],
+                session_costs: BTreeMap::from([("s-2".to_owned(), 3.0), ("s-1".to_owned(), 0.5)]),
+            },
+        );
+        assert_eq!(
+            line.to_json().unwrap(),
+            r#"{"v":1,"at":"2026-11-13T15:05:02Z","run":"r","event":"attempt_ended","item":"a#1","outcome":"draft","cost_usd":3.5,"attempt":1,"sessions":["s-2","s-1"],"session_costs":{"s-1":0.5,"s-2":3}}"#
+        );
+    }
+
+    #[test]
+    fn session_costs_must_match_the_line_when_written_and_are_kept_when_read() {
+        let base = r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"attempt_ended","item":"a#1","outcome":"draft","#;
+        for (rest, says) in [
+            (
+                r#""sessions":["s-1"],"session_costs":{"s-1":1,"s-9":2}}"#,
+                r#"names the session "s-9""#,
+            ),
+            (
+                r#""cost_usd":3,"sessions":["s-1","s-2"],"session_costs":{"s-1":1}}"#,
+                "must price every session",
+            ),
+            (
+                r#""cost_usd":3,"sessions":["s-1","s-2"],"session_costs":{"s-1":1,"s-2":1.5}}"#,
+                "adds up to 2.5",
+            ),
+        ] {
+            let line = parse(&format!("{base}{rest}"));
+            assert!(
+                consistent(&line).is_err_and(|err| err.contains(says)),
+                "{rest}"
+            );
+            assert!(
+                line.to_json().is_err_and(|err| err.contains(says)),
+                "{rest}"
+            );
+        }
+        // Without cost_usd, a session that could not be priced is left out.
+        let partial = parse(&format!(
+            r#"{base}"sessions":["s-1","s-2"],"session_costs":{{"s-2":1.25}}}}"#
+        ));
+        assert_eq!(consistent(&partial), Ok(()));
+        for (rest, says) in [
+            (r#""session_costs":[1]}"#, "session_costs must be an object"),
+            (
+                r#""session_costs":{"s":"1"}}"#,
+                r#"the session "s" must be a number"#,
+            ),
+            (
+                r#""sessions":["s"],"session_costs":{"s":-1}}"#,
+                "zero or more",
+            ),
+        ] {
+            match parse_line(&format!("{base}{rest}")) {
+                Err(LineError::Invalid(message)) => {
+                    assert!(message.contains(says), "{rest}: {message}");
+                }
+                other => panic!("{rest}: expected invalid, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn costs_round_to_four_places() {
+        assert_eq!(round_usd(1.234_56), 1.2346);
+        assert_eq!(round_usd(0.1 + 0.2), 0.3);
     }
 
     #[test]

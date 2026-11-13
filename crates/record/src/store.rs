@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::line::{LineError, Parsed, check_project, named_once, parse_line};
+use crate::line::{LineError, Parsed, check_project, consistent, parse_line};
 use crate::{Line, RecordError};
 
 /// The folder that holds every project's record: `$OSTINATO_HOME` when it
@@ -156,7 +156,7 @@ pub fn check(path: &Path) -> Result<CheckReport, RecordError> {
     let mut report = CheckReport::default();
     for (number, outcome) in scan(path)? {
         match outcome {
-            Scanned::Line(line) => match named_once(&line) {
+            Scanned::Line(line) => match consistent(&line) {
                 Ok(()) => report.lines += 1,
                 Err(message) => report.problems.push((number, message)),
             },
