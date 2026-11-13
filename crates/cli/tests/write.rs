@@ -164,6 +164,14 @@ fn assert_refused(out: &Output, says: &str) {
     assert!(stderr.contains(says), "expected {says:?} in {stderr:?}");
 }
 
+/// Asserts osti wrote the line but could not post the note: exit 3, and
+/// `says` on standard error.
+fn assert_note_not_posted(out: &Output, says: &str) {
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains(says), "expected {says:?} in {stderr:?}");
+}
+
 #[test]
 fn a_stage_writes_its_line_and_posts_its_note_in_one_call() -> TestResult {
     let sandbox = Sandbox::new()?;
@@ -501,6 +509,33 @@ fn the_time_is_now_unless_given_and_must_be_utc() -> TestResult {
 }
 
 #[test]
+fn a_fraction_of_a_second_is_dropped() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let out = sandbox.osti(
+        &[
+            "write",
+            "--project",
+            "jonyardley/intrada",
+            "--run",
+            "r",
+            "--no-note",
+            "--at",
+            "2026-11-13T14:23:31.987Z",
+            "run-ended",
+        ],
+        "",
+        &[],
+    )?;
+    assert_quiet_success(&out);
+    assert!(
+        sandbox
+            .record_text()?
+            .starts_with(r#"{"v":1,"at":"2026-11-13T14:23:31Z","#)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_bad_value_is_refused_before_anything_happens() -> TestResult {
     let sandbox = Sandbox::new()?;
     let refused: [(&[&str], &str); 5] = [
@@ -670,9 +705,10 @@ fn a_failed_note_keeps_the_line_and_says_so() -> TestResult {
         "",
         &[("FAKE_GH_FAIL", "1")],
     )?;
-    assert_refused(&out, "the line is written to");
-    assert_refused(&out, "HTTP 502: the fake gh was told to fail");
-    assert_refused(&out, "Do not write the line again");
+    assert_note_not_posted(&out, "the line is written to");
+    assert_note_not_posted(&out, "HTTP 502: the fake gh was told to fail");
+    assert_note_not_posted(&out, "Do not write the line again");
+    assert_eq!(text(&out.stderr).lines().count(), 1);
     assert_eq!(sandbox.lines()?.len(), 1);
     Ok(())
 }
@@ -682,7 +718,7 @@ fn a_missing_gh_keeps_the_line_and_says_so() -> TestResult {
     let sandbox = Sandbox::new()?;
     std::fs::remove_file(sandbox.root.join("bin/gh"))?;
     let out = sandbox.write(&["stage", "built", "--item", "intrada#2806"])?;
-    assert_refused(&out, "could not run gh");
+    assert_note_not_posted(&out, "could not run gh");
     assert_eq!(sandbox.lines()?.len(), 1);
     Ok(())
 }
@@ -725,6 +761,66 @@ fn the_link_decides_which_issue_gets_the_note() -> TestResult {
 }
 
 #[test]
+fn a_github_link_to_no_issue_is_refused_before_the_line() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    for url in [
+        "https://github.com/someone/elsewhere/discussions/9",
+        "https://github.com/someone/elsewhere",
+        "https://www.github.com/someone/elsewhere/pull/9/files",
+    ] {
+        let out = sandbox.write(&["stage", "built", "--item", "intrada#2806", "--url", url])?;
+        assert_refused(&out, "not to an issue or pull request");
+    }
+    assert!(!sandbox.record().exists());
+    assert_eq!(sandbox.gh_log()?, "");
+    // With no note, the link is only recorded.
+    assert_quiet_success(&sandbox.write(&[
+        "stage",
+        "built",
+        "--item",
+        "intrada#2806",
+        "--url",
+        "https://github.com/someone/elsewhere/discussions/9",
+        "--no-note",
+    ])?);
+    // A www.github.com link to a pull request is followed.
+    assert_quiet_success(&sandbox.write(&[
+        "stage",
+        "qa",
+        "--item",
+        "intrada#2806",
+        "--url",
+        "https://www.github.com/someone/elsewhere/pull/9",
+    ])?);
+    assert!(
+        sandbox
+            .gh_log()?
+            .starts_with("args: [issue] [comment] [9] [--repo] [someone/elsewhere] ")
+    );
+    assert_eq!(sandbox.lines()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_key_gh_would_refuse_is_refused_before_the_line() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    // The record takes a key starting with a dash, but gh would read the
+    // repo as a flag, so the note is refused first.
+    let out = sandbox.write(&["stage", "built", "--item=-intrada#2806"])?;
+    assert_refused(&out, "the note cannot be posted");
+    assert!(!sandbox.record().exists());
+    assert_eq!(sandbox.gh_log()?, "");
+    assert_quiet_success(&sandbox.write(&[
+        "stage",
+        "built",
+        "--item=-intrada#2806",
+        "--no-note",
+    ])?);
+    assert_eq!(sandbox.lines()?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn an_item_with_no_issue_number_needs_a_link_or_no_note() -> TestResult {
     let sandbox = Sandbox::new()?;
     let out = sandbox.write(&["stage", "built", "--item", "tools#abc"])?;
@@ -753,8 +849,8 @@ fn an_attempt_is_priced_or_its_cost_left_out() -> TestResult {
         "draft",
     ];
     let cases: [(&[&str], Option<f64>); 4] = [
-        // No transcripts under the sandbox's HOME, and pricing may not be
-        // built yet: either way the cost is left out, not guessed.
+        // No transcripts under the sandbox's HOME, so the session cannot
+        // be priced: the cost is left out, not guessed.
         (&["--session", "no-such-session", "--cwd", "/nowhere"], None),
         (&[], None),
         (
@@ -763,10 +859,31 @@ fn an_attempt_is_priced_or_its_cost_left_out() -> TestResult {
         ),
         (&["--session", "no-such-session", "--no-price"], None),
     ];
-    for (flags, _) in cases {
+    let left_out_because = [
+        Some(
+            r#"osti: the attempt_ended line is written without cost_usd: the session "no-such-session" could not be priced: "#,
+        ),
+        Some(
+            "osti: the attempt_ended line is written without cost_usd: no sessions were named to price\n",
+        ),
+        None,
+        None,
+    ];
+    for ((flags, _), why) in cases.iter().zip(left_out_because) {
         let mut args = base.to_vec();
         args.extend_from_slice(flags);
-        assert_quiet_success(&sandbox.write(&args)?);
+        let out = sandbox.write(&args)?;
+        match why {
+            // The line is written, and one line says why it has no cost.
+            Some(why) => {
+                assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+                assert_eq!(text(&out.stdout), "");
+                let stderr = text(&out.stderr);
+                assert!(stderr.starts_with(why), "{stderr:?}");
+                assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+            }
+            None => assert_quiet_success(&out),
+        }
     }
     let costs: Vec<Option<f64>> = sandbox
         .lines()?

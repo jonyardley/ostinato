@@ -27,7 +27,7 @@ Lines are only ever appended. Every line has these four fields:
 | Field | Type | Holds |
 | --- | --- | --- |
 | `v` | whole number | The format version, 1 here |
-| `at` | text | When it happened, in UTC: `2026-11-13T14:02:11Z`. Fractions of a second are allowed when reading; `osti write` writes whole seconds |
+| `at` | text | When it happened, in UTC: `2026-11-13T14:02:11Z`. Fractions of a second are allowed when reading; `osti write` writes whole seconds, dropping any fraction given to `--at` |
 | `run` | text, not empty | The run the line belongs to, named by the loop, such as `r-1402` |
 | `event` | text | What happened: one of the events below |
 
@@ -64,7 +64,8 @@ item's link.
 Fields marked optional may be left out. An empty list is left out rather
 than written as `[]`, and an empty `caps` is left out rather than written
 as `{}`; a reader takes a missing list as empty. A list of sessions
-names each session once, with no spaces in an id.
+names each session once, with no spaces in an id, and `caps` gives each
+cap once.
 
 ### run_started
 
@@ -132,7 +133,7 @@ An attempt at an item ended.
 | --- | --- | --- |
 | `item` | key | The item |
 | `url` | text, optional | Its link |
-| `outcome` | text | One of `draft`, `parked`, `stalled`, `capped`, `failed`, `cancelled` |
+| `outcome` | text, not empty | One of `draft`, `parked`, `stalled`, `capped`, `failed`, `cancelled`. `osti write` writes only these; a reader keeps an outcome it does not know as text, so a newer loop can add one |
 | `cost_usd` | number zero or more, optional | What the attempt's sessions cost at API prices: a weight, never a bill |
 | `attempt` | whole number from 1, optional | Which attempt |
 | `sessions` | list of text, optional | Every session the attempt ran |
@@ -140,9 +141,14 @@ An attempt at an item ended.
 `osti write attempt-ended` prices each named session through the price
 crate and writes the sum, rounded to four decimal places. It leaves
 `cost_usd` out when there are no sessions, when any one session cannot be
-priced (for any reason), or when any session used a model with no price, so
-a cost is never a partial sum. `--cost-usd` gives the cost directly and
-`--no-price` leaves it out.
+priced (for any reason), when any session used a model with no price, or
+when any of a session's subagent transcripts could not be read, so a cost
+is never a partial sum. When it leaves the cost out this way it still
+writes the line and exits 0, and prints one line on standard error saying
+why. Transcript lines that are not valid JSON do not leave the cost out:
+a session killed mid write leaves one torn last line, which pricing counts
+and skips. `--cost-usd` gives the cost directly and `--no-price` leaves it
+out, both without a word.
 
 ### run_ended
 
@@ -171,21 +177,42 @@ them on; they are never an error. `osti write` adds one with
 
 ## Reading rules
 
+A reader reads on past a line it cannot use wherever this page says so,
+and `osti check` reports every line either way:
+
+| A line that | Readers | `osti check` |
+| --- | --- | --- |
+| is torn | skip it | lists it, exit 0 |
+| is an unknown event | skip it | lists it, exit 0 |
+| has a newer version | skip it | lists it, exit 0 |
+| has an outcome this version does not know | keep it, with the outcome as text | passes it |
+| names a session twice in a list | keep it | a problem, exit 1 |
+| breaks this page in any other way | stop with an error naming the line | a problem, exit 1 |
+
 - **Unknown events** are skipped by readers, not errors, so a newer loop can
-  write an event an older reader does not know. `osti check` lists them, but
-  does not fail on them.
+  write an event an older reader does not know.
 - **A newer version**: a line whose `v` is above 1 is skipped the same way.
-  Additions such as new fields or new events do not change `v`; only a
-  change that would make a version 1 reader misread a line does.
-- **A torn line** is one a writer did not finish: the last line, when it
-  has no newline and is not a whole JSON object, or any line that stops in
-  the middle of a JSON value or of a character. Readers skip it, wherever
-  it is, and `osti check` lists it without failing. Before appending, `osti
-  write` finishes a file that does not end in a newline by adding one, so a
-  torn line stays torn rather than running into the next line.
+  Additions such as new fields, new events or new outcomes do not change
+  `v`; only a change that would make a version 1 reader misread a line
+  does.
+- **A torn line** is one a writer did not finish: it is not a whole JSON
+  object, because it stops in the middle of a JSON value, or in the middle
+  of a character with what comes before stopping in the middle of a JSON
+  value. It is usually the last line, with no newline. Before appending,
+  `osti write` finishes a file that does not end in a newline by adding
+  one, so a torn line stays on its own and stays torn; readers skip it
+  wherever it is. A whole JSON object is never torn, newline or not: when
+  it breaks this page it is reported like any other line.
+- **Names given twice**: a writer names each session once in a list and
+  gives each cap once (`osti write` refuses a line that does not), but a
+  reader keeps such a line rather than lose the rest of the record. JSON
+  readers keep one of two keys with the same name, so a cap given twice
+  never reaches a reader.
 - **Anything else that does not match this page**, such as a known event
-  missing a field, a field of the wrong type or a line that is not JSON, is
-  an error for readers, and `osti check` reports it with its line number.
+  missing a field, a field of the wrong type, a line that is not JSON or
+  not UTF-8, or an empty line, stops a reader with an error naming the
+  line, since a reader that went on could misreport the run. `osti check`
+  reports each one with its line number.
 
 ## Writing rules
 
@@ -194,19 +221,28 @@ them on; they are never an error. `osti write` adds one with
 - `osti write` checks the line against this page before writing it, so a
   line it writes always passes `osti check`.
 - The line is written before the issue note is posted. If posting fails,
-  the line stays, and `osti write` exits 1 saying so: do not run the same
-  write again, or the record gets the line twice.
+  the line stays, and `osti write` exits 3 saying so: do not run the same
+  write again, or the record gets the line twice. Exit 1 means nothing was
+  written: the write was refused, or the record could not be written.
 
 ## The issue note
 
 `picked`, `stage`, `draft`, `parked` and `attempt-ended` also post a note
 on the item's issue through gh, in the same call, unless `--no-note` is
 given; the run's own events post none. The note goes to the issue `--url`
-links to when it is a github.com issue or pull request link, otherwise to
-the project's owner, the key's repo and the key's number, so
-`intrada#2806` in `jonyardley/intrada` is issue 2806 of
-`jonyardley/intrada`. A key with no number and no GitHub link needs
-`--no-note`.
+links to when it is a github.com (or www.github.com) issue or pull request
+link, otherwise to the project's owner, the key's repo and the key's
+number, so `intrada#2806` in `jonyardley/intrada` is issue 2806 of
+`jonyardley/intrada`. A note on a pull request goes through
+`gh issue comment` with the pull request's number, which gh takes as
+well. These need `--no-note`, and without it are refused before the line
+is written:
+
+- a key with no number and no GitHub link;
+- a github.com link that is not `/owner/repo/issues/N` or
+  `/owner/repo/pull/N`, such as a discussion or a pull request's files,
+  rather than the note going to the key's issue instead;
+- an issue gh would refuse, such as a repo name starting with a dash.
 
 Without `--body` or `--body-file`, the note is one heading and a line:
 

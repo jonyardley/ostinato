@@ -2,6 +2,8 @@
 //! back, and the checks both directions share. docs/record-format.md is the
 //! format this follows.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value};
 
 use crate::time::utc_seconds;
@@ -18,7 +20,7 @@ pub const KNOWN_FIELDS: [&str; 17] = [
 ];
 
 /// How an attempt at one item ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Outcome {
     /// A draft pull request was opened.
@@ -33,6 +35,10 @@ pub enum Outcome {
     Failed,
     /// Someone stopped the attempt.
     Cancelled,
+    /// An outcome this version does not know, kept as the record wrote it,
+    /// so a newer loop can add one. Readers keep it; `osti write` never
+    /// writes one.
+    Other(String),
 }
 
 impl Outcome {
@@ -48,7 +54,7 @@ impl Outcome {
 
     /// The outcome as the record writes it.
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Draft => "draft",
             Self::Parked => "parked",
@@ -56,15 +62,23 @@ impl Outcome {
             Self::Capped => "capped",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Other(text) => text,
         }
     }
 
-    /// The outcome the record names `text`, if any.
+    /// The outcome this version knows by the name `text`, if any.
     #[must_use]
     pub fn from_name(text: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|outcome| outcome.as_str() == text)
+    }
+
+    /// The outcome a record names `text`: one this version knows, or
+    /// [`Outcome::Other`] holding the text as it is.
+    #[must_use]
+    pub fn from_text(text: &str) -> Self {
+        Self::from_name(text).unwrap_or_else(|| Self::Other(text.to_owned()))
     }
 }
 
@@ -412,9 +426,7 @@ fn from_fields(fields: &mut Map<String, Value>) -> Result<Parsed, String> {
         "attempt_ended" => {
             let item = take_text(fields, "item")?;
             let url = take_optional_text(fields, "url")?;
-            let outcome_name = take_text(fields, "outcome")?;
-            let outcome = Outcome::from_name(&outcome_name)
-                .ok_or_else(|| format!("unknown outcome {outcome_name:?}"))?;
+            let outcome = Outcome::from_text(&take_text(fields, "outcome")?);
             let cost_usd = match fields.remove("cost_usd") {
                 None => None,
                 Some(value) => Some(value.as_f64().ok_or("cost_usd must be a number")?),
@@ -494,7 +506,7 @@ fn take_caps(fields: &mut Map<String, Value>) -> Result<Vec<(String, f64)>, Stri
                 value
                     .as_f64()
                     .map(|amount| (name.clone(), amount))
-                    .ok_or_else(|| format!("the cap {name} must be a number"))
+                    .ok_or_else(|| format!("the cap {name:?} must be a number"))
             })
             .collect(),
         Some(_) => Err("caps must be an object".to_owned()),
@@ -512,6 +524,16 @@ fn validate(line: &Line) -> Result<(), String> {
         return Err(format!("v must be {VERSION}, not {}", line.v));
     }
     validate_known(line)?;
+    named_once(line)?;
+    if let Event::AttemptEnded {
+        outcome: Outcome::Other(outcome),
+        ..
+    } = &line.event
+    {
+        return Err(format!(
+            "outcome must be one of draft, parked, stalled, capped, failed or cancelled, not {outcome:?}"
+        ));
+    }
     for name in line.extra.keys() {
         if !is_field_name(name) {
             return Err(format!(
@@ -540,16 +562,13 @@ fn validate_known(line: &Line) -> Result<(), String> {
     match &line.event {
         Event::RunStarted { project, caps } => {
             check_project(project)?;
-            for (index, (name, value)) in caps.iter().enumerate() {
-                if caps.iter().take(index).any(|(earlier, _)| earlier == name) {
-                    return Err(format!("the cap {name} is given twice"));
-                }
+            for (name, value) in caps {
                 if !is_field_name(name) {
                     return Err(format!(
                         "the cap name {name:?} must be letters, digits and underscores"
                     ));
                 }
-                amount(&format!("the cap {name}"), *value)?;
+                amount(&format!("the cap {name:?}"), *value)?;
             }
         }
         Event::Picked { item, url, attempt } => {
@@ -601,13 +620,14 @@ fn validate_known(line: &Line) -> Result<(), String> {
         Event::AttemptEnded {
             item,
             url,
+            outcome,
             cost_usd,
             attempt,
             sessions,
-            ..
         } => {
             check_key("item", item)?;
             check_url(url.as_deref())?;
+            not_blank("outcome", outcome.as_str())?;
             if let Some(cost) = cost_usd {
                 amount("cost_usd", *cost)?;
             }
@@ -680,19 +700,42 @@ fn check_attempt(attempt: Option<u32>) -> Result<(), String> {
 }
 
 fn check_sessions(sessions: &[String]) -> Result<(), String> {
-    for (index, session) in sessions.iter().enumerate() {
+    for session in sessions {
         if session.trim().is_empty() || session.chars().any(char::is_whitespace) {
             return Err(format!(
                 "a session id must be text with no spaces, not {session:?}"
             ));
         }
-        if sessions
-            .iter()
-            .take(index)
-            .any(|earlier| earlier == session)
-        {
-            return Err(format!("the session {session} is named twice"));
+    }
+    Ok(())
+}
+
+/// Checks that a line names each session once and gives each cap once. A
+/// writer is held to this, and `osti check` reports a line that breaks it,
+/// but a reader keeps the line: a name given twice does not stop the line
+/// being read.
+pub(crate) fn named_once(line: &Line) -> Result<(), String> {
+    match &line.event {
+        Event::RunStarted { caps, .. } => {
+            let mut seen = BTreeSet::new();
+            for (name, _) in caps {
+                if !seen.insert(name.as_str()) {
+                    return Err(format!("the cap {name:?} is given twice"));
+                }
+            }
         }
+        Event::Stage { sessions, .. }
+        | Event::Draft { sessions, .. }
+        | Event::Parked { sessions, .. }
+        | Event::AttemptEnded { sessions, .. } => {
+            let mut seen = BTreeSet::new();
+            for session in sessions {
+                if !seen.insert(session.as_str()) {
+                    return Err(format!("the session {session:?} is named twice"));
+                }
+            }
+        }
+        Event::Picked { .. } | Event::RunEnded { .. } => {}
     }
     Ok(())
 }
@@ -926,10 +969,18 @@ mod tests {
 
     #[test]
     fn a_line_cut_short_is_torn() {
-        let whole = r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"run_ended"}"#;
-        for cut in 1..whole.len() {
-            let torn = whole.get(..cut).unwrap();
-            assert_eq!(parse_line(torn), Err(LineError::Torn), "{torn}");
+        let rich = r#"{"v":1,"at":"2026-11-13T14:02:11.250Z","run":"r","event":"parked","item":"a#1","reason":"x","question":"Is \"this\" café\nor café?","cost":38.25,"big":1200,"ok":true,"no":false,"none":null,"usage":{"pct":61,"list":[1,2.5,"x"]},"sessions":["s-1","s-2"]}"#;
+        for whole in [
+            r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"run_ended"}"#,
+            rich,
+        ] {
+            assert!(parse_line(whole).is_ok(), "{whole}");
+            for cut in 1..whole.len() {
+                let Some(torn) = whole.get(..cut) else {
+                    continue;
+                };
+                assert_eq!(parse_line(torn), Err(LineError::Torn), "{torn}");
+            }
         }
     }
 
@@ -987,8 +1038,12 @@ mod tests {
                 "reason must be a code",
             ),
             (
-                r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"attempt_ended","item":"a#1","outcome":"merged"}"#,
-                "unknown outcome",
+                r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"attempt_ended","item":"a#1","outcome":" "}"#,
+                "outcome must not be empty",
+            ),
+            (
+                r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"run_started","project":"a/b","caps":{"bad name":3}}"#,
+                "the cap name \"bad name\"",
             ),
             (
                 r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"attempt_ended","item":"a#1","outcome":"draft","cost_usd":-1}"#,
@@ -1088,11 +1143,70 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_outcome_is_kept_as_text_but_never_written() {
+        let text = r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"attempt_ended","item":"a#1","outcome":"merged"}"#;
+        let line = parse(text);
+        let Event::AttemptEnded { outcome, .. } = &line.event else {
+            panic!("expected attempt_ended, got {line:?}");
+        };
+        assert_eq!(outcome, &Outcome::Other("merged".to_owned()));
+        assert_eq!(outcome.as_str(), "merged");
+        assert!(
+            line.to_json()
+                .is_err_and(|err| err.contains("outcome must be one of"))
+        );
+    }
+
+    #[test]
+    fn a_name_given_twice_is_read_but_never_written() {
+        let text = r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"stage","item":"a#1","stage":"qa","sessions":["s-1","s-1"]}"#;
+        let line = parse(text);
+        assert!(named_once(&line).is_err_and(|err| err == r#"the session "s-1" is named twice"#));
+        assert!(line.to_json().is_err_and(|err| err.contains("named twice")));
+    }
+
+    #[test]
+    fn names_in_messages_are_quoted_and_escaped() {
+        let odd = "x\u{1b}[31m\ny".to_owned();
+        let caps = Line::new(
+            "2026-11-13T14:02:11Z",
+            "r",
+            Event::RunStarted {
+                project: "o/r".to_owned(),
+                caps: vec![(odd.clone(), 1.0), (odd.clone(), 2.0)],
+            },
+        );
+        // The name is checked before the repeat, and shown escaped.
+        let err = caps.to_json().unwrap_err();
+        assert!(err.starts_with(r#"the cap name "x\u{1b}[31m\ny""#), "{err}");
+        let sessions = Line::new(
+            "2026-11-13T14:02:11Z",
+            "r",
+            Event::Draft {
+                item: "a#1".to_owned(),
+                url: None,
+                pr: "a#2".to_owned(),
+                attempt: None,
+                sessions: vec!["s\u{1b}".to_owned(), "s\u{1b}".to_owned()],
+            },
+        );
+        assert_eq!(
+            sessions.to_json(),
+            Err(r#"the session "s\u{1b}" is named twice"#.to_owned())
+        );
+    }
+
+    #[test]
     fn outcomes_have_one_name_each() {
         for outcome in Outcome::ALL {
             assert_eq!(Outcome::from_name(outcome.as_str()), Some(outcome));
         }
         assert_eq!(Outcome::from_name("Draft"), None);
+        assert_eq!(Outcome::from_text("draft"), Outcome::Draft);
+        assert_eq!(
+            Outcome::from_text("Draft"),
+            Outcome::Other("Draft".to_owned())
+        );
     }
 
     #[test]

@@ -187,3 +187,34 @@ fn a_missing_record_or_no_record_named_is_an_error() -> TestResult {
     assert_eq!(out.status.code(), Some(1));
     Ok(())
 }
+
+/// Runs `osti check --file FILE` with its standard output a pipe nobody
+/// reads, as `osti check ... | head -1` leaves it once head has gone.
+fn check_into_a_closed_pipe(sandbox: &Sandbox, file: &str) -> Result<Output, Box<dyn Error>> {
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let child = Command::new(env!("CARGO_BIN_EXE_osti"))
+        .args(["check", "--file", file])
+        .env("HOME", sandbox.root.join("home"))
+        .env("OSTINATO_HOME", sandbox.root.join("records"))
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    Ok(child.wait_with_output()?)
+}
+
+#[test]
+fn a_closed_pipe_stops_check_quietly() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let clean = fixture("standing-team.jsonl")?;
+    let out = check_into_a_closed_pipe(&sandbox, &clean)?;
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "");
+    let bad = sandbox.file("bad.jsonl", "not json\nnot json either\n")?;
+    let out = check_into_a_closed_pipe(&sandbox, &bad)?;
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(stderr, "");
+    Ok(())
+}

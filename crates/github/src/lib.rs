@@ -53,26 +53,78 @@ impl IssueRef {
 
     /// The issue or pull request a github.com link points at, such as
     /// `https://github.com/jonyardley/intrada/issues/2806`, or `None` when
-    /// the link is not one.
+    /// the link is not one. [`IssueRef::from_link`] tells a link elsewhere
+    /// apart from a GitHub link that names no issue.
     #[must_use]
     pub fn from_url(url: &str) -> Option<Self> {
-        let path = url
-            .strip_prefix("https://github.com/")
-            .or_else(|| url.strip_prefix("http://github.com/"))?;
-        let path = path.split(['#', '?']).next()?;
+        Self::from_link(url).ok().flatten()
+    }
+
+    /// The issue or pull request a link points at: `Ok(None)` when it is
+    /// not a GitHub link at all, and an error when it is a link to
+    /// github.com (or www.github.com) that does not name an issue or pull
+    /// request, such as a discussion, a repo's front page or a pull
+    /// request's files, so a note never goes to some other issue by
+    /// mistake.
+    ///
+    /// # Errors
+    ///
+    /// [`GithubError::Invalid`] for a GitHub link that is not
+    /// `/owner/repo/issues/N` or `/owner/repo/pull/N`, with an optional
+    /// trailing slash, query or fragment.
+    pub fn from_link(url: &str) -> Result<Option<Self>, GithubError> {
+        let lower = url.to_ascii_lowercase();
+        let Some(after_scheme) = ["https://", "http://"]
+            .into_iter()
+            .find(|scheme| lower.starts_with(scheme))
+            .and_then(|scheme| url.get(scheme.len()..))
+        else {
+            return Ok(None);
+        };
+        let (host, path) = after_scheme
+            .find(['/', '?', '#'])
+            .map_or((after_scheme, ""), |at| after_scheme.split_at(at));
+        // Any user name and port are not part of the host.
+        let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+        let host = host.split_once(':').map_or(host, |(host, _)| host);
+        let host = host.to_ascii_lowercase();
+        if host != "github.com" && host != "www.github.com" {
+            return Ok(None);
+        }
+        Self::from_path(path).map(Some).ok_or_else(|| {
+            GithubError::Invalid(format!(
+                "{url:?} is a GitHub link but not to an issue or pull request, so the note has nowhere to go: give the issue's link, or no note"
+            ))
+        })
+    }
+
+    /// The issue a github.com link's path names, from its leading slash.
+    fn from_path(path: &str) -> Option<Self> {
+        let path = path.strip_prefix('/')?.split(['#', '?']).next()?;
         let mut parts = path.split('/');
         let owner = parts.next()?;
         let repo = parts.next()?;
         let kind = parts.next()?;
-        let number = parts.next()?.parse().ok()?;
-        let rest_is_empty = parts.all(str::is_empty);
-        let issue = Self::new(format!("{owner}/{repo}"), number);
+        let number = parts.next()?;
+        let rest_is_empty = parts.next().is_none_or(str::is_empty) && parts.next().is_none();
+        if !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let issue = Self::new(format!("{owner}/{repo}"), number.parse().ok()?);
         (matches!(kind, "issues" | "pull") && rest_is_empty && issue.check().is_ok())
             .then_some(issue)
     }
 
-    /// Checks the issue before gh is asked about it.
-    fn check(&self) -> Result<(), GithubError> {
+    /// Checks the issue is one gh can be asked about: the repo is
+    /// `owner/repo`, each letters, digits, dots, dashes and underscores and
+    /// not starting with a dash, and the number is from 1. Every call to gh
+    /// checks this first; a caller that writes something before calling
+    /// can check it sooner.
+    ///
+    /// # Errors
+    ///
+    /// [`GithubError::Invalid`] saying what is wrong.
+    pub fn check(&self) -> Result<(), GithubError> {
         let part = |text: &str| {
             !text.is_empty()
                 && text != "."
@@ -474,6 +526,49 @@ mod tests {
             "https://github.com/../r/issues/1",
         ] {
             assert_eq!(IssueRef::from_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_github_link_to_no_issue_is_refused_not_ignored() {
+        for (url, repo, number) in [
+            ("https://www.github.com/o/r/pull/12", "o/r", 12),
+            ("HTTPS://GitHub.com/o/r/issues/5", "o/r", 5),
+            ("https://github.com/o/r/issues/5/", "o/r", 5),
+            ("https://github.com:443/o/r/pull/6", "o/r", 6),
+        ] {
+            assert_eq!(
+                IssueRef::from_link(url).unwrap(),
+                Some(IssueRef::new(repo, number)),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://gitlab.com/o/r/issues/1",
+            "https://example.com/t/2806",
+            "https://github.com.example.com/o/r/issues/1",
+            "ftp://github.com/o/r/issues/1",
+        ] {
+            assert_eq!(IssueRef::from_link(url).unwrap(), None, "{url}");
+        }
+        for url in [
+            "https://github.com",
+            "https://github.com/",
+            "https://github.com/o/r",
+            "https://www.github.com/o/r/discussions/1",
+            "https://github.com/o/r/pull/7/files",
+            "https://github.com/o/r/issues/+7",
+            "https://github.com/o/r/issues/0",
+            "https://github.com/-o/r/issues/1",
+            "https://github.com/o/r/issues/1//",
+            "https://github.com?x=/o/r/issues/1",
+            "https://someone@github.com/o/r/discussions/1",
+            "https://GITHUB.COM:443/o/r",
+        ] {
+            assert!(
+                matches!(IssueRef::from_link(url), Err(GithubError::Invalid(_))),
+                "{url}"
+            );
         }
     }
 }

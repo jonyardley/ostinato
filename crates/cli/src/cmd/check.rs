@@ -4,8 +4,11 @@
 //! Prints one line per problem, then a summary. Lines readers skip (an
 //! unknown event, a newer version, a torn line) are listed as notes but do
 //! not fail the check. Exits 0 when no line breaks the format, 1 when one
-//! does, and 1 with an error when the file cannot be read.
+//! does, and 1 with an error when the file cannot be read. When whatever
+//! reads the output stops early (`osti check ... | head -1`), the rest is
+//! dropped quietly and the exit code is still the check's.
 
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -24,7 +27,10 @@ pub fn run(args: &CheckArgs) -> CmdResult {
         (None, None) => return Err("give --project owner/repo or --file PATH".into()),
     };
     let report = ostinato_record::check(&path)?;
-    print!("{}", describe(&path, &report));
+    match print(&describe(&path, &report)) {
+        Err(err) if err.kind() != ErrorKind::BrokenPipe => return Err(err.into()),
+        _ => {}
+    }
     Ok(if report.is_clean() {
         ExitCode::SUCCESS
     } else {
@@ -32,9 +38,19 @@ pub fn run(args: &CheckArgs) -> CmdResult {
     })
 }
 
+/// Writes `lines` to standard output, one per line, stopping at the first
+/// error, such as a closed pipe.
+fn print(lines: &[String]) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    out.flush()
+}
+
 /// What `osti check` prints for a report: each line worth a mention in
 /// line order, then a summary.
-fn describe(path: &Path, report: &CheckReport) -> String {
+fn describe(path: &Path, report: &CheckReport) -> Vec<String> {
     let mut notes: Vec<(usize, String)> = report
         .problems
         .iter()
@@ -56,7 +72,7 @@ fn describe(path: &Path, report: &CheckReport) -> String {
     let shown = path.display();
     let mut out: Vec<String> = notes
         .into_iter()
-        .map(|(line, note)| format!("{shown}:{line}: {note}\n"))
+        .map(|(line, note)| format!("{shown}:{line}: {note}"))
         .collect();
     let problems = match report.problems.len() {
         0 => "no problems".to_owned(),
@@ -68,8 +84,8 @@ fn describe(path: &Path, report: &CheckReport) -> String {
         n => format!("{n} lines match"),
     };
     out.push(format!(
-        "{shown}: {lines} version {} of the format, {problems}\n",
+        "{shown}: {lines} version {} of the format, {problems}",
         ostinato_record::VERSION
     ));
-    out.concat()
+    out
 }

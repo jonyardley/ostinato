@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::line::{LineError, Parsed, check_project, parse_line};
+use crate::line::{LineError, Parsed, check_project, named_once, parse_line};
 use crate::{Line, RecordError};
 
 /// The folder that holds every project's record: `$OSTINATO_HOME` when it
@@ -93,13 +93,16 @@ fn ends_in_newline(file: &mut File) -> std::io::Result<bool> {
 }
 
 /// Reads every line of the record at `path`. Torn lines and lines readers
-/// skip (an unknown event, a newer version) are left out.
+/// skip (an unknown event, a newer version) are left out. A line that names
+/// a session or a cap twice is kept, and an outcome this version does not
+/// know is kept as text; `osti check` reports the first as a problem.
 ///
 /// # Errors
 ///
 /// [`RecordError::Io`] when the file cannot be read, and
 /// [`RecordError::Malformed`] for the first line that does not match the
-/// format; `osti check` lists them all.
+/// format in any other way, such as a known event missing a field; `osti
+/// check` lists them all.
 pub fn read(path: &Path) -> Result<Vec<Line>, RecordError> {
     let mut lines = Vec::new();
     for (number, outcome) in scan(path)? {
@@ -122,7 +125,8 @@ pub fn read(path: &Path) -> Result<Vec<Line>, RecordError> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CheckReport {
-    /// Lines of known events that match the format.
+    /// Lines of known events that match the format. A line in `problems`
+    /// is not counted here, even when readers keep it.
     pub lines: usize,
     /// Lines that do not match the format, with their line numbers.
     pub problems: Vec<(usize, String)>,
@@ -152,7 +156,10 @@ pub fn check(path: &Path) -> Result<CheckReport, RecordError> {
     let mut report = CheckReport::default();
     for (number, outcome) in scan(path)? {
         match outcome {
-            Scanned::Line(_) => report.lines += 1,
+            Scanned::Line(line) => match named_once(&line) {
+                Ok(()) => report.lines += 1,
+                Err(message) => report.problems.push((number, message)),
+            },
             Scanned::Skipped(why) => report.skipped.push((number, why)),
             Scanned::Torn => report.torn.push(number),
             Scanned::Invalid(message) => report.problems.push((number, message)),
@@ -169,9 +176,12 @@ enum Scanned {
     Invalid(String),
 }
 
-/// Reads the file at `path` and sorts each line, numbered from 1. The last
-/// line, when it has no newline and does not parse, is torn whatever the
-/// parser says, since a write cut short can stop anywhere.
+/// Reads the file at `path` and sorts each line, numbered from 1. A line is
+/// torn only when it can be a write cut short: it stops in the middle of a
+/// JSON value, or its last character is cut in two and what comes before
+/// stops in the middle of a JSON value. A whole JSON object that breaks the
+/// format is invalid, last line or not, so a line's verdict never changes
+/// when the next append ends it with a newline.
 fn scan(path: &Path) -> Result<Vec<(usize, Scanned)>, RecordError> {
     let bytes = std::fs::read(path).map_err(|source| RecordError::Io {
         path: path.to_path_buf(),
@@ -182,27 +192,39 @@ fn scan(path: &Path) -> Result<Vec<(usize, Scanned)>, RecordError> {
     if ends_in_newline {
         pieces.pop();
     }
-    let count = pieces.len();
-    let mut scanned = Vec::with_capacity(count);
+    let mut scanned = Vec::with_capacity(pieces.len());
     for (index, piece) in pieces.into_iter().enumerate() {
-        let unfinished = !ends_in_newline && index + 1 == count;
         let outcome = match std::str::from_utf8(piece) {
-            // A write cut short inside a character leaves it unfinished at
-            // the end of the line.
-            Err(err) if unfinished || err.error_len().is_none() => Scanned::Torn,
+            Err(err)
+                if err.error_len().is_none() && cut_in_a_character(piece, err.valid_up_to()) =>
+            {
+                Scanned::Torn
+            }
             Err(_) => Scanned::Invalid("not UTF-8 text".to_owned()),
             Ok(text) if text.trim().is_empty() => Scanned::Invalid("an empty line".to_owned()),
             Ok(text) => match parse_line(text) {
                 Ok(Parsed::Line(line)) => Scanned::Line(line),
                 Ok(Parsed::Skipped(why)) => Scanned::Skipped(why),
                 Err(LineError::Torn) => Scanned::Torn,
-                Err(LineError::Invalid(_)) if unfinished => Scanned::Torn,
                 Err(LineError::Invalid(message)) => Scanned::Invalid(message),
             },
         };
         scanned.push((index + 1, outcome));
     }
     Ok(scanned)
+}
+
+/// True when `piece`, whose bytes are UTF-8 up to `valid` and then end
+/// part way through a character, is a write cut short: what comes before
+/// the cut character stops in the middle of a JSON value. A whole JSON
+/// object followed by part of a character is not.
+fn cut_in_a_character(piece: &[u8], valid: usize) -> bool {
+    piece
+        .get(..valid)
+        .and_then(|before| std::str::from_utf8(before).ok())
+        .is_some_and(|before| {
+            !before.trim().is_empty() && parse_line(before) == Err(LineError::Torn)
+        })
 }
 
 #[cfg(test)]
@@ -361,6 +383,74 @@ mod tests {
         assert_eq!(read(&path).unwrap(), vec![stage(0)]);
         append(&path, &stage(1)).unwrap();
         assert_eq!(read(&path).unwrap(), vec![stage(0), stage(1)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_whole_bad_line_without_a_newline_is_invalid_before_and_after_an_append() {
+        let dir = scratch();
+        let path = dir.join("o__r.jsonl");
+        let missing_item =
+            r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"picked","attempt":1}"#;
+        std::fs::write(&path, missing_item).unwrap();
+        assert!(matches!(
+            read(&path),
+            Err(RecordError::Malformed { line: 1, .. })
+        ));
+        let before = check(&path).unwrap();
+        assert_eq!(before.torn, Vec::<usize>::new());
+        assert_eq!(before.problems.len(), 1);
+        append(&path, &stage(0)).unwrap();
+        let after = check(&path).unwrap();
+        assert_eq!(after.problems, before.problems);
+        assert_eq!(after.lines, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_line_that_can_have_been_cut_short_is_torn() {
+        let dir = scratch();
+        let path = dir.join("o__r.jsonl");
+        let good = stage(0).to_json().unwrap();
+        let mut bytes = Vec::new();
+        // Line 1: a bad byte in the middle of the line, which no cut leaves.
+        bytes.extend(br#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r"#);
+        bytes.push(0xff);
+        bytes.extend(br#"","event":"run_ended"}"#);
+        bytes.push(b'\n');
+        // Line 2: a whole object, then half a character.
+        bytes.extend(good.as_bytes());
+        bytes.extend(b"\xc3\n");
+        // Line 3: cut inside a character in the middle of a value: torn.
+        bytes.extend(br#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"Caf"#);
+        bytes.extend(b"\xc3\n");
+        // Line 4, the last, with no newline: a bad byte, then cut short.
+        bytes.extend(br#"{"v":1,"at":""#);
+        bytes.push(0xff);
+        bytes.extend(b"2026-11-13T14:0");
+        std::fs::write(&path, &bytes).unwrap();
+        let report = check(&path).unwrap();
+        let numbers: Vec<usize> = report.problems.iter().map(|p| p.0).collect();
+        assert_eq!(numbers, [1, 2, 4]);
+        assert_eq!(report.torn, [3]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_named_twice_is_read_and_reported_by_check() {
+        let dir = scratch();
+        let path = dir.join("o__r.jsonl");
+        let twice = r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"stage","item":"a#1","stage":"qa","sessions":["s-1","s-1"]}"#;
+        let good = stage(0).to_json().unwrap();
+        std::fs::write(&path, format!("{twice}\n{good}\n")).unwrap();
+        assert_eq!(read(&path).unwrap().len(), 2);
+        let report = check(&path).unwrap();
+        assert_eq!(report.lines, 1);
+        assert_eq!(
+            report.problems,
+            [(1, r#"the session "s-1" is named twice"#.to_owned())]
+        );
+        assert!(!report.is_clean());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
