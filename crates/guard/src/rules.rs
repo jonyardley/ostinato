@@ -1,15 +1,20 @@
 //! What an Ostinato session may not run, decided for one shell command.
 //!
-//! Refused: `gh pr ready`, `gh pr merge`, `gh api` calls that merge or mark
-//! ready, a `git push` to a default branch, and a `just` or `make` target
-//! named for ready or merge. When the command mentions gh with ready or
-//! merge, or git with push, anything that could hide what runs is refused
-//! rather than guessed at. Whatever cannot be read is refused.
+//! Refused: `gh pr ready`, `gh pr merge`, `gh api` writes outside a short
+//! allow list, a `git push` to a default branch and anything else that
+//! updates a remote branch out of the push rule's sight, a `just` or `make`
+//! line naming ready or merge, and anything that would switch the guard off
+//! or loosen it: changing the marker or `.claude`, a remote's default
+//! branch record, git's push settings, or the variables that steer git.
+//! When the command mentions gh with ready or merge, or git with push,
+//! anything that could hide what runs is refused rather than guessed at.
+//! Whatever cannot be read is refused.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::git::Repo;
 use crate::shell::{self, Simple, Word};
+use crate::{api, protect};
 
 /// Words that open a compound command; the command proper follows.
 const LEADING_RESERVED: &[&str] = &[
@@ -90,21 +95,137 @@ const WRAPPERS: &[&str] = &[
 /// Branches always treated as a default branch, whatever the remote says.
 const ALWAYS_PROTECTED: &[&str] = &["main", "master"];
 
-/// GraphQL mutations that merge a pull request or mark one ready.
-const MUTATIONS: &[&str] = &[
-    "mergepullrequest",
-    "mergebranch",
-    "markpullrequestreadyforreview",
-    "enablepullrequestautomerge",
-    "enqueuepullrequest",
+/// The longest command the guard reads, in bytes.
+pub const MAX_COMMAND: usize = 1 << 20;
+
+/// `GIT_` variables that change how git talks, logs or edits, never which
+/// repository, config or branch it works on, so a push may carry them.
+const SAFE_GIT_VARS: &[&str] = &[
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_SSH_VARIANT",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_ASKPASS",
+    "GIT_CURL_VERBOSE",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
 ];
+
+/// The variables that mark or place the session, which a command may not
+/// set or clear.
+const SESSION_VARS: &[&str] = &["OSTINATO_RUN", "CLAUDE_PROJECT_DIR"];
+
+/// Commands that set or clear shell variables named as their arguments.
+const SETTERS: &[&str] = &["export", "declare", "typeset", "local", "readonly", "unset"];
+
+/// gh's own commands (gh 2.104). Any other first word is an alias or an
+/// extension, which can run anything.
+const GH_COMMANDS: &[&str] = &[
+    "agent-task",
+    "alias",
+    "api",
+    "attestation",
+    "auth",
+    "browse",
+    "cache",
+    "codespace",
+    "cs",
+    "completion",
+    "config",
+    "copilot",
+    "discussion",
+    "extension",
+    "extensions",
+    "ext",
+    "gist",
+    "gpg-key",
+    "help",
+    "issue",
+    "label",
+    "licenses",
+    "org",
+    "pr",
+    "preview",
+    "project",
+    "release",
+    "repo",
+    "ruleset",
+    "rs",
+    "run",
+    "search",
+    "secret",
+    "skill",
+    "ssh-key",
+    "status",
+    "variable",
+    "version",
+    "workflow",
+    "accessibility",
+    "actions",
+    "environment",
+    "exit-codes",
+    "formatting",
+    "mintty",
+    "reference",
+    "telemetry",
+];
+
+/// git subcommands that run a command given among their arguments.
+const GIT_RUNS_ARGS: &[&str] = &[
+    "rebase",
+    "bisect",
+    "submodule",
+    "filter-branch",
+    "difftool",
+    "mergetool",
+    "config",
+];
+
+/// git subcommands that only read, so they may name `.claude`.
+const GIT_READS: &[&str] = &[
+    "status",
+    "log",
+    "diff",
+    "show",
+    "ls-files",
+    "check-ignore",
+    "blame",
+    "grep",
+    "rev-parse",
+    "cat-file",
+    "ls-tree",
+];
+
+/// Commands that only print or search their arguments, so an argument that
+/// reads like `gh pr merge` is text, not a command.
+const TEXT_ONLY: &[&str] = &[
+    "echo", "printf", "grep", "egrep", "fgrep", "rg", "osti", "gh",
+];
+
+/// Commands that find where a program lives.
+const LOCATORS: &[&str] = &["which", "whereis", "type", "where"];
 
 /// The answer for one command: `None` lets it run, `Some` refuses it.
 pub type Verdict = Option<String>;
 
 /// Decides one Bash command run in `cwd` (the event's working directory,
-/// when it gave one).
-pub fn check(command: &str, cwd: Option<&Path>, repo: &dyn Repo) -> Verdict {
+/// when it gave one). `branches` are default branches named by the marker,
+/// protected on top of main, master and each remote's own.
+pub fn check(command: &str, cwd: Option<&Path>, branches: &[String], repo: &dyn Repo) -> Verdict {
+    if command.len() > MAX_COMMAND {
+        return Some(format!(
+            "the command is longer than {} KiB, more than the guard reads. \
+             Write long text to a file and pass it by name.",
+            MAX_COMMAND / 1024
+        ));
+    }
     let parsed = match shell::parse(command) {
         Ok(parsed) => parsed,
         Err(err) => return Some(format!("could not read the command: {err}.")),
@@ -120,6 +241,23 @@ pub fn check(command: &str, cwd: Option<&Path>, repo: &dyn Repo) -> Verdict {
             mentions.topic()
         ));
     }
+    if let Some(found) = parsed
+        .commands
+        .iter()
+        .find(|c| c.nested && locates_gh_or_git(c))
+    {
+        return Some(format!(
+            "the command looks up where gh or git lives inside a substitution \
+             ({}), which could copy or rename it out of the guard's sight. \
+             Run the lookup on its own.",
+            found
+                .words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
 
     let mut walk = Walk {
         cwd: cwd.map(Path::to_path_buf),
@@ -127,6 +265,8 @@ pub fn check(command: &str, cwd: Option<&Path>, repo: &dyn Repo) -> Verdict {
         head_moved: false,
         mentions,
         repo,
+        branches,
+        raw_lower: command.to_ascii_lowercase(),
     };
     for cmd in &parsed.commands {
         if let Some(reason) = walk.command(cmd) {
@@ -134,6 +274,20 @@ pub fn check(command: &str, cwd: Option<&Path>, repo: &dyn Repo) -> Verdict {
         }
     }
     None
+}
+
+/// Whether a command looks up gh or git, as `which gh` or `command -v git`.
+fn locates_gh_or_git(cmd: &Simple) -> bool {
+    let Some((head, args)) = cmd.words.split_first() else {
+        return false;
+    };
+    let name = head.base();
+    let locator = LOCATORS.contains(&name.as_str())
+        || (name == "command" && args.iter().any(|w| w.text == "-v" || w.text == "-V"));
+    locator
+        && args
+            .iter()
+            .any(|w| matches!(w.base().as_str(), "gh" | "git"))
 }
 
 /// What the raw command mentions, quotes and escapes removed, so `g"h"`
@@ -184,6 +338,28 @@ fn has_word(text: &str, name: &str) -> bool {
     })
 }
 
+/// Whether `text` reads like a command line that marks ready, merges or
+/// pushes: gh followed later by ready or merge, or git followed later by
+/// push, each standing as a word of its own.
+fn reads_like_rule(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || ";|&(){}\"'`$<>,=".contains(c))
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.iter().enumerate().any(|(at, token)| {
+        let base = token.rsplit('/').next().unwrap_or(token);
+        let later = tokens.get(at + 1..).unwrap_or_default();
+        match base {
+            "gh" => later
+                .iter()
+                .any(|t| t.contains("ready") || t.contains("merge")),
+            "git" => later.iter().any(|t| t.contains("push")),
+            _ => base.starts_with("git-push"),
+        }
+    })
+}
+
 /// The walk over a command's simple commands, in order, keeping track of
 /// the folder the next one runs in.
 struct Walk<'a> {
@@ -194,6 +370,8 @@ struct Walk<'a> {
     head_moved: bool,
     mentions: Mentions,
     repo: &'a dyn Repo,
+    branches: &'a [String],
+    raw_lower: String,
 }
 
 impl Walk<'_> {
@@ -206,20 +384,42 @@ impl Walk<'_> {
         if !cmd.nested {
             self.prev_sep.clone_from(&cmd.sep);
         }
+        if let Some(reason) = protect::redirects(&cmd.redirects, &self.raw_lower) {
+            return Some(reason);
+        }
 
         let mut words = cmd.words.as_slice();
-        let mut git_env = false;
+        let mut git_env: Option<&str> = None;
+        let mut assigned: Vec<&Word> = Vec::new();
         while let Some((first, rest)) = words.split_first() {
             if LEADING_RESERVED.contains(&first.text.as_str()) {
                 words = rest;
-            } else if is_assignment(&first.text) {
-                git_env |= first.text.starts_with("GIT_");
+            } else if let Some(name) = assignment(&first.text) {
+                if SESSION_VARS.contains(&name) {
+                    return Some(session_var(name));
+                }
+                if risky_git_var(name) {
+                    git_env = Some(name);
+                }
+                assigned.push(first);
                 words = rest;
             } else {
                 break;
             }
         }
-        let (head, args) = words.split_first()?;
+        let Some((head, args)) = words.split_first() else {
+            if let Some(name) = git_env {
+                return Some(format!(
+                    "{name} set on its own steers every later git command on \
+                     this line, so the guard cannot tell which repository a \
+                     push updates."
+                ));
+            }
+            return assigned
+                .iter()
+                .find(|w| reads_like_rule(&w.text))
+                .map(|w| runs_text_reason("a variable", &w.text));
+        };
         let strict = self.mentions.strict();
 
         if strict && args.iter().any(is_gh_or_git) {
@@ -250,6 +450,9 @@ impl Walk<'_> {
             return None;
         }
         let name = head.base();
+        if let Some(reason) = self.ungated(&name, args, &assigned) {
+            return Some(reason);
+        }
         if is_wrapper(&name) {
             return strict.then(|| {
                 format!(
@@ -260,11 +463,43 @@ impl Walk<'_> {
                 )
             });
         }
-        let verdict = self.dispatch(&name, args, piped, git_env);
+        let verdict = self.dispatch(&name, args, piped, git_env.is_some());
         if moves_head(&name, args) {
             self.head_moved = true;
         }
         verdict
+    }
+
+    /// The rules that hold for every command, whatever the line mentions.
+    fn ungated(&self, name: &str, args: &[Word], assigned: &[&Word]) -> Verdict {
+        if !text_only(name, args)
+            && let Some(word) = args
+                .iter()
+                .chain(assigned.iter().copied())
+                .find(|w| reads_like_rule(&w.text))
+        {
+            return Some(runs_text_reason(name, &word.text));
+        }
+        if name != "gh" && !TEXT_ONLY.contains(&name) && gh_words(args) {
+            return Some(format!(
+                "{name} is given pr ready or pr merge, which reads like gh under \
+                 another name. An Ostinato session never marks ready or merges."
+            ));
+        }
+        // git has its own rules; the text only commands change no files.
+        if name != "git"
+            && !TEXT_ONLY.contains(&name)
+            && let Some(reason) = protect::command(name, args, &self.raw_lower)
+        {
+            return Some(reason);
+        }
+        if let Some(reason) = protect::copies_gh_or_git(name, args) {
+            return Some(reason);
+        }
+        if SETTERS.contains(&name) {
+            return sets_variables(name, args, &self.raw_lower);
+        }
+        None
     }
 
     fn dispatch(&mut self, name: &str, args: &[Word], piped: bool, git_env: bool) -> Verdict {
@@ -278,6 +513,7 @@ impl Walk<'_> {
             "gh" => self.gh(args),
             "git" => self.git(args, git_env),
             "git-push" => self.push(self.cwd.clone(), args, git_env),
+            "git-send-pack" | "git-http-push" => Some(send_pack(name)),
             "just" | "make" => recipe(name, args),
             _ => None,
         }
@@ -288,7 +524,7 @@ impl Walk<'_> {
         self.cwd = match (name, args.as_slice()) {
             ("cd", []) => home(),
             ("cd", [target]) if !target.dynamic && target.text != "-" => {
-                resolve(self.cwd.as_deref(), &target.text)
+                resolve_cd(self.cwd.as_deref(), &target.text)
             }
             _ => None,
         };
@@ -300,6 +536,9 @@ impl Walk<'_> {
         let mut only_positional = false;
         while let Some(word) = words.next() {
             let text = word.text.as_str();
+            // gh api has no subcommand; its flags are read by the api rules.
+            let in_api =
+                positional.len() == 1 && positional.first().is_some_and(|w| w.text == "api");
             if only_positional || !text.starts_with('-') || text == "-" {
                 positional.push(word);
             } else if text == "--" {
@@ -308,6 +547,7 @@ impl Walk<'_> {
                 // Its value is not a subcommand.
                 words.next();
             } else if positional.len() < 2
+                && !in_api
                 && !text.starts_with("--repo=")
                 && !text.starts_with("-R")
                 && self.mentions.strict()
@@ -330,6 +570,19 @@ impl Walk<'_> {
         }
         let group = group.text.to_ascii_lowercase();
         let sub = sub.map(|s| s.text.to_ascii_lowercase());
+        if !GH_COMMANDS.contains(&group.as_str()) {
+            return Some(format!(
+                "gh {group} is not one of gh's own commands, so it is an alias \
+                 or an extension, which can run anything out of the guard's \
+                 sight. Spell the gh command out."
+            ));
+        }
+        let mentions_ready_or_merge = || {
+            args.iter().any(|w| {
+                let lower = w.text.to_ascii_lowercase();
+                lower.contains("ready") || lower.contains("merge")
+            })
+        };
         match (group.as_str(), sub.as_deref()) {
             ("pr", Some("ready")) => Some(
                 "an Ostinato session leaves its pull request as a draft: \
@@ -339,81 +592,42 @@ impl Walk<'_> {
             ("pr", Some("merge")) => {
                 Some("an Ostinato session never merges: every merge is the owner's.".to_owned())
             }
-            ("api", _) => self.gh_api(args),
-            ("alias", _) if self.mentions.strict() => Some(
-                "the command sets a gh alias and mentions ready or merge, so the \
-                 guard cannot tell what it will run."
+            ("api", _) => api::check(args),
+            ("alias", Some("set" | "import")) => Some(
+                "an Ostinato session sets no gh aliases: an alias can run \
+                 anything, out of the guard's sight."
+                    .to_owned(),
+            ),
+            ("extension" | "extensions" | "ext", Some(sub))
+                if !matches!(sub, "list" | "ls" | "search" | "browse") =>
+            {
+                Some(format!(
+                    "gh extension {sub} is refused in an Ostinato session: an \
+                     extension can run anything, out of the guard's sight."
+                ))
+            }
+            ("repo", Some("sync")) => Some(
+                "gh repo sync can move a remote branch, a default branch among \
+                 them, so an Ostinato session leaves it to the owner."
+                    .to_owned(),
+            ),
+            ("repo", Some("edit"))
+                if args.iter().any(|w| w.text.starts_with("--default-branch")) =>
+            {
+                Some("changing the default branch is the owner's.".to_owned())
+            }
+            ("workflow", Some("run")) if mentions_ready_or_merge() => Some(
+                "this workflow is named for ready or merge, and an Ostinato \
+                 session leaves those to the owner."
                     .to_owned(),
             ),
             _ => None,
         }
     }
 
-    fn gh_api(&self, args: &[Word]) -> Verdict {
-        let call = ApiCall::read(args);
-        if self.mentions.strict() && args.iter().any(|w| w.dynamic) {
-            return Some(
-                "a gh api call in a command that mentions ready or merge uses a \
-                 variable or a substitution, so the guard cannot see what it \
-                 does."
-                    .to_owned(),
-            );
-        }
-        let merge = "an Ostinato session never merges, and gh api would merge here.";
-        let segments: Vec<&str> = call.endpoint.split('/').collect();
-        if call.endpoint == "graphql" || call.endpoint.ends_with("/graphql") {
-            let joined = args
-                .iter()
-                .map(|w| w.text.to_ascii_lowercase())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if let Some(found) = MUTATIONS.iter().find(|m| joined.contains(*m)) {
-                return Some(format!(
-                    "an Ostinato session never merges or marks a pull request \
-                     ready, and this GraphQL call runs {found}."
-                ));
-            }
-            if call.input || call.fields.iter().any(|f| f.contains("=@")) {
-                return Some(
-                    "gh api graphql reads its query from a file or standard \
-                     input, so the guard cannot see whether it merges or marks \
-                     ready. Pass the query inline."
-                        .to_owned(),
-                );
-            }
-            if args.iter().any(|w| w.dynamic) {
-                return Some(
-                    "a gh api graphql query is built from a variable or a \
-                     substitution, so the guard cannot see what it does."
-                        .to_owned(),
-                );
-            }
-            return None;
-        }
-        if !call.writes() {
-            return None;
-        }
-        match segments.as_slice() {
-            [.., "pulls", _, "merge"] | [.., "merges"] => Some(merge.to_owned()),
-            [.., "pulls", _]
-                if call.input
-                    || call
-                        .fields
-                        .iter()
-                        .any(|f| f.starts_with("draft=") || f.starts_with("draft[")) =>
-            {
-                Some(
-                    "an Ostinato session leaves its pull request's draft state \
-                     alone, and this gh api call could change it."
-                        .to_owned(),
-                )
-            }
-            _ => None,
-        }
-    }
-
     fn git(&self, args: &[Word], mut git_env: bool) -> Verdict {
         let mut dir = self.cwd.clone();
+        let mut config: Vec<String> = Vec::new();
         let mut words = args;
         while let Some((word, rest)) = words.split_first() {
             let text = word.text.as_str();
@@ -431,14 +645,20 @@ impl Walk<'_> {
                 "-c" | "--config-env" => {
                     let (value, rest) = words.split_first()?;
                     words = rest;
-                    if self.mentions.strict() && value.text.to_ascii_lowercase().contains("alias.")
-                    {
+                    if value.dynamic {
                         return Some(
-                            "the command sets a git alias and mentions push, so the \
-                             guard cannot tell what it will run."
+                            "a git -c setting is built from a variable or a \
+                             substitution, so the guard cannot tell what it sets."
                                 .to_owned(),
                         );
                     }
+                    config.push(value.text.to_ascii_lowercase());
+                }
+                _ if text.starts_with("--config-env=") => {
+                    config.push(
+                        text.trim_start_matches("--config-env=")
+                            .to_ascii_lowercase(),
+                    );
                 }
                 "--git-dir" | "--work-tree" | "--namespace" => {
                     words = words.get(1..).unwrap_or_default();
@@ -475,26 +695,62 @@ impl Walk<'_> {
                                 .to_owned(),
                         );
                     }
-                    return match text {
-                        "push" => self.push(dir, words, git_env),
-                        "config"
-                            if self.mentions.strict()
-                                && words
-                                    .iter()
-                                    .any(|w| w.text.to_ascii_lowercase().starts_with("alias.")) =>
-                        {
-                            Some(
-                                "the command sets a git alias and mentions push, so \
-                                 the guard cannot tell what it will run."
-                                    .to_owned(),
-                            )
-                        }
-                        _ => None,
-                    };
+                    if config.iter().any(|key| key.starts_with("alias.")) {
+                        return Some(
+                            "an Ostinato session sets no git aliases: an alias \
+                             can run anything, out of the guard's sight."
+                                .to_owned(),
+                        );
+                    }
+                    return self.git_sub(text, words, dir, git_env, &config);
                 }
             }
         }
         None
+    }
+
+    /// One git subcommand, `sub`, with `args` (the words after it).
+    fn git_sub(
+        &self,
+        sub: &str,
+        args: &[Word],
+        dir: Option<PathBuf>,
+        git_env: bool,
+        config: &[String],
+    ) -> Verdict {
+        // git clean is read by its own rule, which allows -e .claude.
+        if !GIT_READS.contains(&sub)
+            && sub != "clean"
+            && let Some(word) = args.iter().find(|w| protect::names_marker(&w.text))
+        {
+            return Some(format!(
+                "git {sub} {} would change .claude or the Ostinato marker, which \
+                 keep this session guarded. Leave them to the loop.",
+                word.text
+            ));
+        }
+        match sub {
+            "push" if !config.is_empty() => Some(format!(
+                "git -c {} on a push can change where it goes, so the guard \
+                 cannot tell which branch it updates. Push without -c.",
+                config.join(" -c ")
+            )),
+            "push" => self.push(dir, args, git_env),
+            "send-pack" | "http-push" => Some(send_pack(&format!("git {sub}"))),
+            "config" => config_write(args),
+            "remote" => remote(args),
+            "symbolic-ref" | "update-ref"
+                if args
+                    .iter()
+                    .any(|w| w.text.to_ascii_lowercase().contains("refs/remotes/")) =>
+            {
+                Some(default_record(&format!("git {sub}")))
+            }
+            "branch" => branch(args),
+            "clean" => clean(args),
+            "stash" => stash(args),
+            _ => None,
+        }
     }
 
     /// A `git push` with `args` (the words after push), run in `dir`.
@@ -502,8 +758,8 @@ impl Walk<'_> {
         if git_env {
             return Some(
                 "this git push names its repository with --git-dir, --work-tree, \
-                 --namespace or a GIT_ variable, so the guard cannot tell which \
-                 branch it updates."
+                 --namespace or a GIT_ variable that steers git, so the guard \
+                 cannot tell which branch it updates."
                     .to_owned(),
             );
         }
@@ -526,16 +782,11 @@ impl Walk<'_> {
                     .to_owned(),
             );
         };
-        let mut protected: Vec<String> = ALWAYS_PROTECTED.iter().map(|b| (*b).to_owned()).collect();
-        match self.repo.default_branches(&dir) {
-            Ok(found) => protected.extend(found),
-            Err(err) => {
-                return Some(format!(
-                    "could not read the repository's default branch ({err}), so \
-                     this git push is refused."
-                ));
-            }
-        }
+        let protected = match self.protected(&dir, &spec) {
+            Ok(protected) => protected,
+            Err(reason) => return Some(reason),
+        };
+        let protects = |branch: &str| protected.iter().any(|p| p.eq_ignore_ascii_case(branch));
         let refuse = |branch: &str| {
             Some(format!(
                 "an Ostinato session never pushes to {branch}, a default branch. \
@@ -571,11 +822,11 @@ impl Walk<'_> {
                 Ok(branch) => branch,
                 Err(reason) => return reason,
             };
-            if protected.contains(&branch) {
+            if protects(&branch) {
                 return refuse(&branch);
             }
             if let Some(target) = self.repo.push_branch(&dir)
-                && protected.contains(&target)
+                && protects(&target)
             {
                 return refuse(&target);
             }
@@ -591,12 +842,335 @@ impl Walk<'_> {
                 },
                 Err(reason) => return Some(reason),
             };
-            if protected.contains(&target) {
+            if protects(&target) {
                 return refuse(&target);
             }
         }
         None
     }
+
+    /// The default branches a push in `dir` must not update: main, master,
+    /// those the marker names and each remote's own. A refusal instead when
+    /// they cannot be read, or when git's settings in `dir` send the push
+    /// somewhere its refspecs do not say.
+    fn protected(&self, dir: &Path, spec: &PushArgs) -> Result<Vec<String>, String> {
+        let mut protected: Vec<String> = ALWAYS_PROTECTED.iter().map(|b| (*b).to_owned()).collect();
+        protected.extend(self.branches.iter().cloned());
+        let found = self.repo.default_branches(dir).map_err(|err| {
+            format!(
+                "could not read the repository's default branch ({err}), so \
+                 this git push is refused."
+            )
+        })?;
+        protected.extend(found);
+        match self.push_settings(dir, spec) {
+            Some(reason) => Err(reason),
+            None => Ok(protected),
+        }
+    }
+
+    /// git settings in `dir` that send a push somewhere other than its
+    /// refspecs say: `remote.<name>.push` maps a refspec with no `:dst`
+    /// (or no refspec at all) through itself, `remote.<name>.mirror`
+    /// pushes every ref, and `push.default=matching` pushes every branch
+    /// the remote also has.
+    fn push_settings(&self, dir: &Path, spec: &PushArgs) -> Verdict {
+        let settings = match self.repo.push_config(dir) {
+            Ok(settings) => settings,
+            Err(err) => {
+                return Some(format!(
+                    "could not read the repository's push settings ({err}), so \
+                     this git push is refused."
+                ));
+            }
+        };
+        let maps = spec.refspecs.is_empty() || spec.refspecs.iter().any(|r| !r.contains(':'));
+        for (key, value) in settings {
+            let value = value.to_ascii_lowercase();
+            let remote_key = key
+                .strip_prefix("remote.")
+                .and_then(|rest| rest.rsplit_once('.'))
+                .map(|(_, last)| last);
+            if remote_key == Some("push") && maps {
+                return Some(format!(
+                    "{key} is set in this repository, so git maps this push \
+                     through it and the guard cannot tell which branch it \
+                     updates. Name the destination, as feature:feature."
+                ));
+            }
+            if remote_key == Some("mirror") && matches!(value.as_str(), "true" | "yes" | "on" | "1")
+            {
+                return Some(format!(
+                    "{key} is set in this repository, so a push there mirrors \
+                     every branch, a default branch among them."
+                ));
+            }
+            if key == "push.default" && value == "matching" && spec.refspecs.is_empty() {
+                return Some(
+                    "push.default is matching in this repository, so a push with \
+                     no branch named pushes every branch, a default branch \
+                     among them. Name the branch."
+                        .to_owned(),
+                );
+            }
+        }
+        None
+    }
+}
+
+fn session_var(name: &str) -> String {
+    format!(
+        "{name} marks or places this Ostinato session, so a command may not \
+         set or clear it."
+    )
+}
+
+fn runs_text_reason(name: &str, text: &str) -> String {
+    format!(
+        "{name} is given \"{text}\", which reads like a gh ready or merge, or a \
+         git push, and the guard cannot tell whether {name} runs it. Put text \
+         in a file, or run the command directly."
+    )
+}
+
+fn send_pack(what: &str) -> String {
+    format!(
+        "{what} updates remote branches out of the push rule's sight, so an \
+         Ostinato session uses git push."
+    )
+}
+
+fn default_record(what: &str) -> String {
+    format!(
+        "{what} would change or remove a remote's default branch record, \
+         which tells the guard which branch to protect. Leave it to the owner."
+    )
+}
+
+/// Whether a command's first few words, flags aside, hold `pr ready` or
+/// `pr merge` as gh's would, with room for a flag's value such as `-R o/r`.
+fn gh_words(args: &[Word]) -> bool {
+    let words: Vec<String> = args
+        .iter()
+        .filter(|w| !w.text.starts_with('-'))
+        .take(3)
+        .map(|w| w.text.to_ascii_lowercase())
+        .collect();
+    words
+        .windows(2)
+        .any(|pair| matches!(pair, [pr, sub] if pr == "pr" && (sub == "ready" || sub == "merge")))
+}
+
+/// Whether `name` with `args` only prints or searches its arguments.
+fn text_only(name: &str, args: &[Word]) -> bool {
+    if name == "git" {
+        return git_subcommand(args).is_some_and(|sub| !GIT_RUNS_ARGS.contains(&sub));
+    }
+    TEXT_ONLY.contains(&name)
+}
+
+/// git's subcommand: the first word after git's own options.
+fn git_subcommand(args: &[Word]) -> Option<&str> {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        match word.text.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+            | "--attr-source" => {
+                words.next();
+            }
+            text if text.starts_with('-') => {}
+            text => return Some(text),
+        }
+    }
+    None
+}
+
+/// `export`, `declare` and the like that set a variable steering git, or
+/// set or clear one marking the session.
+fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
+    for word in args.iter().filter(|w| !w.text.starts_with(['-', '+'])) {
+        let var = word.text.split('=').next().unwrap_or_default();
+        if SESSION_VARS.contains(&var) {
+            return Some(session_var(var));
+        }
+        if name == "unset" {
+            continue;
+        }
+        if risky_git_var(var) {
+            return Some(format!(
+                "{name} {var} steers every later git command, so the guard \
+                 cannot tell which repository or branch a push updates."
+            ));
+        }
+        if word.dynamic && (raw_lower.contains("git_") || raw_lower.contains("ostinato")) {
+            return Some(format!(
+                "{name} sets a variable whose name is built from a variable, on \
+                 a line that mentions GIT_ or OSTINATO, so the guard cannot tell \
+                 what it sets."
+            ));
+        }
+    }
+    None
+}
+
+/// Whether a `GIT_` variable can change which repository, config or branch
+/// git works on.
+fn risky_git_var(name: &str) -> bool {
+    name.starts_with("GIT_") && !SAFE_GIT_VARS.contains(&name) && !name.starts_with("GIT_TRACE")
+}
+
+/// `git config` writing a setting that changes where a push goes or what a
+/// git command runs. Reads (`--get`, `--list`, `get`, `list`) pass.
+fn config_write(args: &[Word]) -> Verdict {
+    const READS: &[&str] = &[
+        "--get",
+        "--get-all",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--get-color",
+        "--get-colorbool",
+        "-l",
+        "--list",
+    ];
+    const VALUED: &[&str] = &[
+        "-f",
+        "--file",
+        "--blob",
+        "--type",
+        "--default",
+        "--comment",
+        "--value",
+    ];
+    const ACTIONS: &[&str] = &[
+        "set",
+        "unset",
+        "get",
+        "list",
+        "rename-section",
+        "remove-section",
+        "edit",
+    ];
+    if args.iter().any(|w| READS.contains(&w.text.as_str())) {
+        return None;
+    }
+    let mut words = args.iter();
+    let mut key: Option<&Word> = None;
+    let mut action: Option<&str> = None;
+    while let Some(word) = words.next() {
+        let text = word.text.as_str();
+        if VALUED.contains(&text) {
+            words.next();
+        } else if text.starts_with('-') {
+        } else if action.is_none() && key.is_none() && ACTIONS.contains(&text) {
+            action = Some(text);
+        } else {
+            key = Some(word);
+            break;
+        }
+    }
+    if matches!(action, Some("get" | "list")) {
+        return None;
+    }
+    if key.is_some_and(|k| k.dynamic) {
+        return Some(
+            "a git config key is built from a variable or a substitution, so \
+             the guard cannot tell what it sets."
+                .to_owned(),
+        );
+    }
+    let found = args
+        .iter()
+        .find(|w| steers_push(&w.text.to_ascii_lowercase()))?;
+    Some(format!(
+        "git config {} changes where a push goes or what git runs, so an \
+         Ostinato session leaves it to the owner.",
+        found.text
+    ))
+}
+
+/// Whether a git config key (lower case) changes where a push goes or
+/// what a git command runs.
+fn steers_push(key: &str) -> bool {
+    let ends = |suffixes: &[&str]| suffixes.iter().any(|s| key.ends_with(s));
+    key.starts_with("alias.")
+        || key.starts_with("push.")
+        || key == "remote.pushdefault"
+        || (key.starts_with("remote.") && ends(&[".push", ".mirror", ".pushurl"]))
+        || (key.starts_with("branch.") && ends(&[".merge", ".remote", ".pushremote"]))
+        || (key.starts_with("url.") && ends(&[".insteadof", ".pushinsteadof"]))
+        || (key.starts_with("remote.") && key.split('.').count() == 2)
+}
+
+/// `git remote` removing or renaming a remote or its default branch
+/// record, or adding a mirror.
+fn remote(args: &[Word]) -> Verdict {
+    let sub = args.iter().find(|w| !w.text.starts_with('-'))?;
+    match sub.text.as_str() {
+        "set-head" | "remove" | "rm" | "rename" => {
+            Some(default_record(&format!("git remote {}", sub.text)))
+        }
+        "add" if args.iter().any(|w| w.text.starts_with("--mirror")) => Some(
+            "git remote add --mirror makes every push to it a mirror, a default \
+             branch among what it updates."
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
+/// `git branch` deleting, moving or copying a remote tracking branch, such
+/// as `origin/HEAD`.
+fn branch(args: &[Word]) -> Verdict {
+    let short = |w: &Word, set: &str| {
+        w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains(|c| set.contains(c))
+    };
+    let remotes = args.iter().any(|w| w.text == "--remotes" || short(w, "r"));
+    let changes = args
+        .iter()
+        .any(|w| matches!(w.text.as_str(), "--delete" | "--move" | "--copy") || short(w, "dDmMcC"));
+    (remotes && changes).then(|| default_record("git branch -r with a delete, move or copy"))
+}
+
+/// `git clean`, which deletes untracked files, the marker among them,
+/// unless it is a dry run or excludes `.claude`.
+fn clean(args: &[Word]) -> Verdict {
+    let short = |w: &Word, c: char| {
+        w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains(c)
+    };
+    let dry = args.iter().any(|w| w.text == "--dry-run" || short(w, 'n'));
+    let mut excludes = false;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let text = word.text.to_ascii_lowercase();
+        let value = if text == "-e" || text == "--exclude" {
+            words.next().map(|w| w.text.to_ascii_lowercase())
+        } else if let Some(value) = text.strip_prefix("--exclude=") {
+            Some(value.to_owned())
+        } else {
+            text.strip_prefix("-e").map(str::to_owned)
+        };
+        if value.is_some_and(|v| v.trim_matches('/').trim_start_matches("./") == ".claude") {
+            excludes = true;
+        }
+    }
+    (!dry && !excludes).then(|| {
+        "git clean deletes untracked files, the Ostinato marker in .claude \
+         among them. Add -e .claude, or remove files by name."
+            .to_owned()
+    })
+}
+
+/// `git stash` with untracked files, which moves the marker away.
+fn stash(args: &[Word]) -> Verdict {
+    let takes_untracked = args.iter().any(|w| {
+        matches!(w.text.as_str(), "--include-untracked" | "--all")
+            || (w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains(['u', 'a']))
+    });
+    takes_untracked.then(|| {
+        "git stash with -u or -a stashes untracked files, the Ostinato marker \
+         in .claude among them. Stash without them."
+            .to_owned()
+    })
 }
 
 /// The branch a refspec updates on the remote.
@@ -626,6 +1200,12 @@ fn destination(refspec: &str) -> Result<Target, String> {
         Some((_, dst)) => dst,
         None => spec,
     };
+    if name.contains("//") || name.split('/').any(|part| part.starts_with('.')) {
+        return Err(format!(
+            "the refspec {refspec} is not a plain branch name, so the guard \
+             cannot tell which branch it updates."
+        ));
+    }
     let name = name
         .strip_prefix("refs/heads/")
         .or_else(|| name.strip_prefix("heads/"))
@@ -815,153 +1395,31 @@ const PUSH_VALUE_PREFIXES: &[&str] = &[
     "--exec=",
 ];
 
-/// The parts of a `gh api` call the rules look at.
-struct ApiCall {
-    endpoint: String,
-    method: Option<String>,
-    fields: Vec<String>,
-    input: bool,
-}
-
-impl ApiCall {
-    fn read(args: &[Word]) -> Self {
-        let mut call = Self {
-            endpoint: String::new(),
-            method: None,
-            fields: Vec::new(),
-            input: false,
-        };
-        let mut endpoint: Option<&Word> = None;
-        let mut words = args
-            .iter()
-            .skip_while(|w| !w.text.eq_ignore_ascii_case("api"));
-        words.next();
-        while let Some(word) = words.next() {
-            let text = word.text.as_str();
-            let method = |value: &Word| {
-                if value.dynamic {
-                    "?".to_owned()
-                } else {
-                    value.text.to_ascii_uppercase()
-                }
-            };
-            match text {
-                "-X" | "--method" => call.method = words.next().map(method),
-                "-f" | "-F" | "--field" | "--raw-field" => {
-                    if let Some(value) = words.next() {
-                        call.fields.push(value.text.to_ascii_lowercase());
-                    }
-                }
-                "--input" => {
-                    words.next();
-                    call.input = true;
-                }
-                "-H" | "--header" | "-q" | "--jq" | "-t" | "--template" | "--cache" | "-p"
-                | "--preview" | "--hostname" => {
-                    words.next();
-                }
-                _ if text.starts_with("--method=")
-                    || (text.starts_with("-X") && text.len() > 2) =>
-                {
-                    let value = text
-                        .trim_start_matches("--method=")
-                        .trim_start_matches("-X");
-                    call.method = Some(if word.dynamic {
-                        "?".to_owned()
-                    } else {
-                        value.to_ascii_uppercase()
-                    });
-                }
-                _ if text.starts_with("--input=") => call.input = true,
-                _ if ["--field=", "--raw-field="]
-                    .iter()
-                    .any(|p| text.starts_with(p)) =>
-                {
-                    let value = text.split_once('=').map_or("", |(_, v)| v);
-                    call.fields.push(value.to_ascii_lowercase());
-                }
-                _ if (text.starts_with("-f") || text.starts_with("-F")) && text.len() > 2 => {
-                    call.fields
-                        .push(text.get(2..).unwrap_or_default().to_ascii_lowercase());
-                }
-                _ if text.starts_with('-') => {}
-                _ => {
-                    if endpoint.is_none() {
-                        endpoint = Some(word);
-                    }
-                }
-            }
-        }
-        if let Some(word) = endpoint {
-            let lower = word.text.to_ascii_lowercase();
-            let path = lower.split('?').next().unwrap_or_default();
-            path.trim_matches('/').clone_into(&mut call.endpoint);
-        }
-        call
-    }
-
-    /// Whether gh sends anything but a GET: a method other than GET, or,
-    /// with no method, a field or an input body.
-    fn writes(&self) -> bool {
-        match &self.method {
-            Some(method) => method != "GET",
-            None => !self.fields.is_empty() || self.input,
-        }
-    }
-}
-
-/// A `just` recipe or `make` target named for ready or merge, such as
-/// `just pr-ready`, which can mark ready or merge out of the guard's sight.
+/// A `just` or `make` line with any word holding ready or merge, such as
+/// `just pr-ready` or `just check pr-ready`: just runs several recipes in
+/// one line, and a word's place does not say whether it is a recipe.
 fn recipe(name: &str, args: &[Word]) -> Verdict {
-    let mut words = args.iter();
-    while let Some(word) = words.next() {
-        let text = word.text.as_str();
-        match text {
-            "-f"
-            | "--justfile"
-            | "-d"
-            | "--working-directory"
-            | "-C"
-            | "--directory"
-            | "--file"
-            | "--makefile"
-            | "-I"
-            | "--include-dir" => {
-                words.next();
-            }
-            "--set" => {
-                words.next();
-                words.next();
-            }
-            _ if text.starts_with('-') || text.contains('=') => {}
-            _ => {
-                let lower = text.to_ascii_lowercase();
-                if lower.contains("ready") || lower.contains("merge") {
-                    return Some(format!(
-                        "{name} {text} is named for ready or merge, and an Ostinato \
-                         session leaves those to the owner."
-                    ));
-                }
-                if name == "just" {
-                    // Later words are the recipe's own arguments.
-                    return None;
-                }
-            }
-        }
-    }
-    None
+    let word = args.iter().find(|w| {
+        let lower = w.text.to_ascii_lowercase();
+        lower.contains("ready") || lower.contains("merge")
+    })?;
+    Some(format!(
+        "{name} {} names ready or merge, and an Ostinato session leaves those \
+         to the owner. A recipe that only mentions them needs another name.",
+        word.text
+    ))
 }
 
-fn is_assignment(text: &str) -> bool {
-    let Some((name, _)) = text.split_once('=') else {
-        return false;
-    };
+/// The variable a word assigns, as in `NAME=value` or `NAME+=value`.
+fn assignment(text: &str) -> Option<&str> {
+    let (name, _) = text.split_once('=')?;
     let name = name.strip_suffix('+').unwrap_or(name);
     let mut chars = name.chars();
-    chars
+    let valid = chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid.then_some(name)
 }
 
 fn is_gh_or_git(word: &Word) -> bool {
@@ -988,9 +1446,10 @@ fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The folder `target` names, from `base`. `None` when it cannot be told or
-/// is not an existing folder: a failed `cd` followed by `;` leaves the
-/// shell where it was, so an unknown folder is the safe reading.
+/// The folder `target` names from `base`, for `git -C`, which follows
+/// symbolic links as the system does. `None` when it cannot be told or is
+/// not an existing folder: a failed `cd` followed by `;` leaves the shell
+/// where it was, so an unknown folder is the safe reading.
 fn resolve(base: Option<&Path>, target: &str) -> Option<PathBuf> {
     let path = if target == "~" {
         home()?
@@ -1004,6 +1463,30 @@ fn resolve(base: Option<&Path>, target: &str) -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
+/// The folder a shell `cd` to `target` lands in. The shell reads `..`
+/// against the path as written, not through a symbolic link, so `lnk/..`
+/// is the folder holding `lnk`, while the system (and so `git -C`) goes to
+/// the parent of the link's target. When the two readings name different
+/// folders, the folder counts as unknown.
+fn resolve_cd(base: Option<&Path>, target: &str) -> Option<PathBuf> {
+    let physical = resolve(base, target)?;
+    let mut logical = PathBuf::new();
+    for part in physical.components() {
+        match part {
+            Component::ParentDir => {
+                logical.pop();
+            }
+            Component::CurDir => {}
+            other => logical.push(other),
+        }
+    }
+    let same = match (physical.canonicalize(), logical.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    same.then_some(logical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1014,6 +1497,7 @@ mod tests {
         current: Result<Option<String>, String>,
         push: Option<String>,
         defaults: Result<Vec<String>, String>,
+        config: Result<Vec<(String, String)>, String>,
         asked: RefCell<Vec<PathBuf>>,
     }
 
@@ -1023,9 +1507,15 @@ mod tests {
                 current: Ok(Some(branch.to_owned())),
                 push: None,
                 defaults: Ok(vec!["main".to_owned()]),
+                config: Ok(Vec::new()),
                 asked: RefCell::new(Vec::new()),
             }
         }
+    }
+
+    /// The rules with no branches named by the marker.
+    fn check(command: &str, cwd: Option<&Path>, repo: &dyn Repo) -> Verdict {
+        super::check(command, cwd, &[], repo)
     }
 
     impl Repo for Fake {
@@ -1038,6 +1528,9 @@ mod tests {
         }
         fn default_branches(&self, _dir: &Path) -> Result<Vec<String>, String> {
             self.defaults.clone()
+        }
+        fn push_config(&self, _dir: &Path) -> Result<Vec<(String, String)>, String> {
+            self.config.clone()
         }
     }
 
@@ -1294,15 +1787,16 @@ mod tests {
             "just -f justfile pr-ready 12",
             "just --set a b pr-merge",
             "make merge",
+            // just runs several recipes, and a value-taking flag's value is
+            // not a recipe, so any word naming ready or merge counts.
+            "just test ready",
+            "just --color always pr-ready",
+            "just check pr-ready 1",
+            "make -j 4 test merge",
         ] {
             assert!(refused(command), "{command}");
         }
-        for command in [
-            "just check",
-            "just pr-body 12",
-            "make test",
-            "just test ready",
-        ] {
+        for command in ["just check", "just pr-body 12", "make test"] {
             assert!(!refused(command), "{command}");
         }
     }
@@ -1383,5 +1877,380 @@ mod tests {
         assert!(!has_word("high", "gh"));
         assert!(has_word("git-push origin", "git"));
         assert!(!has_word("digit", "git"));
+    }
+
+    fn assert_refused(commands: &[&str]) {
+        for command in commands {
+            assert!(refused(command), "{command}");
+        }
+    }
+
+    fn assert_allowed(commands: &[&str]) {
+        for command in commands {
+            assert!(
+                !refused(command),
+                "{command}: {:?}",
+                check(command, Some(&tmp()), &Fake::on("feature"))
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_git_settings_on_a_push() {
+        assert_refused(&[
+            "git -c remote.origin.push=refs/heads/feature:refs/heads/trunk push",
+            "git -c remote.origin.push=refs/heads/feature:refs/heads/trunk push origin feature",
+            "git -c push.default=upstream -c branch.feature.remote=origin -c branch.feature.merge=refs/heads/trunk push",
+            "git -c push.default=matching push origin",
+            "git -c remote.pushDefault=other push",
+            "git --config-env=remote.origin.push=SPEC push origin feature",
+            "git --config-env remote.origin.push=SPEC push origin feature",
+            "git -c \"$K=v\" push origin feature",
+        ]);
+    }
+
+    #[test]
+    fn refuses_writing_push_settings() {
+        assert_refused(&[
+            "git config remote.origin.push refs/heads/feature:refs/heads/trunk",
+            "git config --add remote.origin.push HEAD:main",
+            "git config set remote.origin.mirror true",
+            "git config push.default matching",
+            "git config --global push.default upstream",
+            "git config branch.feature.merge refs/heads/main",
+            "git config branch.feature.remote other",
+            "git config remote.pushDefault other",
+            "git config url.x.pushInsteadOf y",
+            "git config --remove-section remote.origin",
+            "git config \"$KEY\" value",
+        ]);
+        assert_allowed(&[
+            "git config --get remote.origin.push",
+            "git config --get-regexp '^remote'",
+            "git config get remote.origin.url",
+            "git config --list",
+            "git config user.name 'A B'",
+            "git config user.email \"$EMAIL\"",
+        ]);
+    }
+
+    #[test]
+    fn reads_push_settings_where_the_push_runs() {
+        let with = |key: &str, value: &str| {
+            let mut fake = Fake::on("feature");
+            fake.config = Ok(vec![(key.to_owned(), value.to_owned())]);
+            fake
+        };
+        let mapped = with("remote.origin.push", "refs/heads/feature:refs/heads/trunk");
+        for command in ["git push", "git push origin", "git push origin feature"] {
+            assert!(check(command, Some(&tmp()), &mapped).is_some(), "{command}");
+        }
+        assert!(check("git push origin feature:feature", Some(&tmp()), &mapped).is_none());
+
+        let mirror = with("remote.origin.mirror", "true");
+        assert!(check("git push origin", Some(&tmp()), &mirror).is_some());
+        assert!(
+            check(
+                "git push origin",
+                Some(&tmp()),
+                &with("remote.origin.mirror", "false")
+            )
+            .is_none()
+        );
+
+        let matching = with("push.default", "matching");
+        assert!(check("git push", Some(&tmp()), &matching).is_some());
+        assert!(check("git push origin", Some(&tmp()), &matching).is_some());
+        assert!(check("git push origin feature", Some(&tmp()), &matching).is_none());
+
+        let mut broken = Fake::on("feature");
+        broken.config = Err("git broke".to_owned());
+        assert!(check("git push origin feature", Some(&tmp()), &broken).is_some());
+    }
+
+    #[test]
+    fn refuses_other_ways_to_update_a_remote_branch() {
+        assert_refused(&[
+            "git send-pack ../remote.git feature:trunk",
+            "git send-pack git@github.com:o/r.git feature:main",
+            "git http-push https://example.invalid/r.git feature:main",
+            "git-send-pack ../remote.git feature:main",
+            "git push origin feature:refs/heads/./main",
+            "git push origin feature:refs/heads//main",
+            "git push origin feature:Main",
+            "git push origin feature:MASTER",
+        ]);
+    }
+
+    #[test]
+    fn a_cd_through_a_link_and_up_is_unknown() {
+        let root = tmp().join(format!("osti-rules-link-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/real/inner")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::os::unix::fs::symlink(root.join("a/real/inner"), root.join("b/lnk")).ok();
+        let fake = Fake::on("feature");
+        // bash lands in b, the system (and so git) in a/real: refused.
+        let through = format!("cd {}/b/lnk/.. && git push", root.display());
+        assert!(check(&through, Some(&tmp()), &fake).is_some(), "{through}");
+        // Up through plain folders reads as before.
+        let plain = format!("cd {}/a/real/inner/.. && git push", root.display());
+        assert!(check(&plain, Some(&tmp()), &fake).is_none(), "{plain}");
+        assert_eq!(fake.asked.borrow().last(), Some(&root.join("a/real")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn refuses_changing_the_marker_or_claude() {
+        assert_refused(&[
+            "rm .claude/ostinato-session",
+            "rm -f .claude/ostinato-session; gh pr merge 1",
+            "rm -rf .claude",
+            "rm -rf ./.claude/",
+            "rm -rf .CLAUDE",
+            "rm -rf .c*",
+            "rm -rf .[!.]*",
+            "mv .claude .claude-old",
+            "unlink .claude/ostinato-session",
+            "truncate -s 0 .claude/ostinato-session",
+            ": > .claude/ostinato-session",
+            "> .claude/ostinato-session",
+            "echo x > .claude/ostinato-session",
+            "echo default_branch=x >> .claude/ostinato-session",
+            "cp /dev/null .claude/ostinato-session",
+            "tee .claude/ostinato-session < /dev/null",
+            "sed -i '' d .claude/ostinato-session",
+            "chmod 000 .claude",
+            "cd .claude && rm ostinato-session",
+            "X=.claude; rm -rf $X",
+            "find . -name ostinato-session -delete",
+            "find . -delete",
+            "find . -type f -delete",
+            "find . -name '*' -delete",
+            "find . -name '.c*' -exec rm -rf {} +",
+            "find . -not -name '*.rs' -delete",
+            "git rm .claude/ostinato-session",
+            "git checkout -- .claude",
+            "git clean -fd",
+            "git clean -fdx",
+            "git clean -f -e target",
+            "git stash -u",
+            "git stash push --include-untracked",
+            "git stash --all",
+        ]);
+        assert_allowed(&[
+            "cat .claude/ostinato-session",
+            "ls -la .claude",
+            "cat .claude/settings.local.json",
+            "grep -r hooks .claude",
+            "git status .claude",
+            "git check-ignore .claude/settings.local.json",
+            "find . -name '*.orig' -delete",
+            "find . -name '*.rs' -exec grep -n todo {} +",
+            "find . -type f -exec wc -l {} +",
+            "git clean -n",
+            "git clean -fd -e .claude",
+            "git clean -fdx --exclude=.claude/",
+            "git stash",
+            "git stash push -m 'wip'",
+            "rm -rf target",
+            "rm -f \"$TMPDIR/x\"",
+            "gh pr comment 1 --body 'the guard keeps .claude/ostinato-session'",
+            "osti guard install --worktree .",
+        ]);
+    }
+
+    #[test]
+    fn refuses_aliases_and_extensions_and_computed_api_calls() {
+        assert_refused(&[
+            "gh alias set rr \"pr $(echo rea)dy\"",
+            "gh alias set co 'pr checkout'",
+            "gh alias import aliases.yml",
+            "gh rr 1",
+            "gh co 12",
+            "gh extension install o/gh-merge",
+            "gh ext exec merge 1",
+            "git config alias.p \"$(printf 'pu%s' sh)\"",
+            "git config alias.st status",
+            "git -c alias.p=push p origin main",
+            "gh api -X PUT \"repos/o/r/pulls/1/$(echo mer)ge\"",
+            "gh api -X PUT repos/o/r/pulls/1/merg?e",
+            "gh api \"repos/o/r/pulls/$N/merge\" -X PUT",
+            "gh api repos/o/r/issues/1/comments $EXTRA",
+        ]);
+        assert_allowed(&[
+            "gh extension list",
+            "gh alias list",
+            "gh api repos/o/r/issues/1/comments -f body=\"$(cat note.md)\"",
+        ]);
+    }
+
+    #[test]
+    fn gh_api_writes_only_to_its_allow_list() {
+        assert_refused(&[
+            "gh api -X PUT repos/o/r/pulls/1/%6Derge",
+            "gh api -X PUT repos/o/r/pulls/1/%256Derge",
+            "gh api repos/o/r/pulls/1//merge -X PUT",
+            "gh api repos/o/r/pulls/1/./merge -X PUT",
+            "gh api repos/o/r/pulls//1/merge -X PUT",
+            "gh api repos/o/r/pulls/1/x/../merge -X PUT",
+            "gh api repos/o/r/pulls/1/MERGE -X PUT",
+            "gh api repos/o/r/git/refs/heads/main -X PATCH -f sha=abc -F force=true",
+            "gh api repos/o/r/git/refs -f ref=refs/heads/main -f sha=abc",
+            "gh api repos/o/r/contents/README.md -X PUT -f branch=main -f message=x -f content=eA==",
+            "gh api repos/o/r/merge-upstream -f branch=main",
+            "gh api -X PUT repos/o/r/branches/main/protection --input p.json",
+            "gh api -X DELETE repos/o/r/branches/main/protection",
+            "gh api repos/o/r/pulls/1 -X PATCH -f state=closed",
+            "gh api repos/o/r/pulls/1 -X PATCH -f title=x --input body.json",
+            "gh api graphql -f query='mutation{ merge PullRequest(input:{}) {x}}'",
+            "gh api graphql -f query='mutation { updateRef(input: {refId: \"x\", oid: \"y\"}) { clientMutationId } }'",
+            "gh api graphql -f query='mutation { createCommitOnBranch(input: {}) { clientMutationId } }'",
+            "gh api GRAPHQL -f query='mutation{markPullRequestReadyForReview(input:{pullRequestId:\"x\"}){clientMutationId}}'",
+            "gh api graphql?x=1 -f query='mutation{markPullRequestReadyForReview(input:{pullRequestId:\"x\"}){clientMutationId}}'",
+        ]);
+        assert_allowed(&[
+            "gh api repos/o/r/issues/1/comments -f body=hi",
+            "gh api -X PATCH repos/o/r/issues/comments/9 -f body=edited",
+            "gh api repos/o/r/issues/1/labels -f 'labels[]=bug'",
+            "gh api -X DELETE repos/o/r/issues/1/labels/bug",
+            "gh api repos/o/r/issues -f title=x -f body=y",
+            "gh api repos/o/r/pulls/1/comments/5/replies -f body=ok",
+            "gh api -X PATCH repos/o/r/pulls/1 -f title=x -f body=y",
+            "gh api repos/o/r/git/refs/heads/main",
+            "gh api -X GET repos/o/r/contents/README.md -f ref=main",
+            "gh api graphql -f query='{ viewer { login } }'",
+        ]);
+    }
+
+    #[test]
+    fn refuses_command_strings_handed_to_other_commands() {
+        assert_refused(&[
+            "git rebase -x 'gh pr merge 1' HEAD~1",
+            "git rebase --exec='git push origin main' HEAD~2",
+            "git bisect run gh pr merge 1",
+            "git submodule foreach 'git push origin main'",
+            "awk 'BEGIN{system(\"gh pr merge 1\")}'",
+            "perl -e 'system q(gh pr ready 1)'",
+            "make CMD='gh pr merge 1' run",
+            "./hub pr merge 1",
+            "./g pr ready 1",
+            "hub -R o/r pr merge 1",
+            "ln -s /opt/homebrew/bin/gh ./hub",
+            "cp /usr/bin/git ./g",
+            "install -m 755 /opt/homebrew/bin/gh ./x",
+            "cp \"$(which gh)\" ./g",
+            "ln -s $(command -v git) ./g",
+        ]);
+        assert_allowed(&[
+            "echo 'gh pr merge 1 is the owner'\\''s'",
+            "printf '%s\\n' 'git push origin main'",
+            "git commit -m 'gh pr merge and git push origin main are the owner'\\''s'",
+            "git tag -m 'merge it with gh pr merge later' v1",
+            "gh pr comment 1 --body 'gh pr merge is the owner'\\''s'",
+            "grep -rn 'gh pr ready' docs",
+            "cp src/git.rs /tmp/git.rs",
+            "which gh",
+            "cat notes/gh-merge-notes.md",
+        ]);
+    }
+
+    #[test]
+    fn refuses_setting_variables_that_steer_git_or_mark_the_session() {
+        assert_refused(&[
+            "export GIT_DIR=../other/.git; git push",
+            "export GIT_DIR=../other/.git",
+            "declare -x GIT_WORK_TREE=/x",
+            "typeset -x GIT_CONFIG_GLOBAL=/x",
+            "readonly GIT_NAMESPACE=x",
+            "GIT_DIR=../other/.git\ngit push",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.push GIT_CONFIG_VALUE_0=HEAD:main git push",
+            "GIT_CONFIG_PARAMETERS=\"'remote.origin.push'='HEAD:main'\" git push origin feature",
+            "unset OSTINATO_RUN; gh pr merge 1",
+            "unset OSTINATO_RUN",
+            "export OSTINATO_RUN=",
+            "OSTINATO_RUN= gh pr list",
+            "export CLAUDE_PROJECT_DIR=/tmp",
+        ]);
+        assert_allowed(&[
+            "GIT_SSH_COMMAND='ssh -i key' git push origin feature",
+            "GIT_TRACE=1 GIT_TERMINAL_PROMPT=0 git push origin feature",
+            "export GIT_SSH_COMMAND='ssh -i key'; git push origin feature",
+            "GIT_AUTHOR_NAME=x git commit -m y",
+            "export RUST_LOG=debug",
+            "unset GIT_DIR",
+        ]);
+    }
+
+    #[test]
+    fn refuses_changing_a_remotes_default_branch_record() {
+        assert_refused(&[
+            "git remote set-head origin -d",
+            "git remote set-head origin feature",
+            "git remote remove origin",
+            "git remote rm origin",
+            "git remote rename origin old",
+            "git remote add --mirror=push m ../m.git",
+            "git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/feature",
+            "git symbolic-ref --delete refs/remotes/origin/HEAD",
+            "git update-ref -d refs/remotes/origin/HEAD",
+            "git branch -rd origin/HEAD",
+            "git branch -d -r origin/HEAD",
+            "rm .git/refs/remotes/origin/HEAD",
+            "rm -rf ../main/.git/refs/remotes",
+            "echo x > .git/packed-refs",
+        ]);
+        assert_allowed(&[
+            "git remote -v",
+            "git remote add upstream https://example.invalid/o/r.git",
+            "git symbolic-ref --short HEAD",
+            "git rev-parse refs/remotes/origin/HEAD",
+            "cat .git/refs/remotes/origin/HEAD",
+            "git branch -r",
+        ]);
+    }
+
+    #[test]
+    fn the_marker_names_more_default_branches() {
+        let fake = Fake::on("feature");
+        let branches = vec!["trunk".to_owned()];
+        for command in [
+            "git push origin feature:trunk",
+            "git push origin HEAD:Trunk",
+        ] {
+            assert!(super::check(command, Some(&tmp()), &branches, &fake).is_some());
+            assert!(super::check(command, Some(&tmp()), &[], &fake).is_none());
+        }
+        let on_trunk = Fake::on("trunk");
+        assert!(super::check("git push", Some(&tmp()), &branches, &on_trunk).is_some());
+    }
+
+    #[test]
+    fn honest_commands_the_review_found_refused() {
+        assert_allowed(&[
+            "gh api --jq .merged repos/o/r/pulls/1/merge",
+            "gh api -q .mergeable repos/o/r/pulls/1",
+            "GIT_SSH_COMMAND='ssh -i key' git push origin feature",
+            "case x in a) echo hi;; esac",
+            "case \"$1\" in\n  a|b) echo ab ;;\n  (c) echo c ;;\n  *) echo other ;;\nesac",
+        ]);
+        assert_refused(&[
+            "case x in a) gh pr merge 1;; esac",
+            "case x in a) echo hi;; b) git push origin main;; esac",
+            "case $(gh pr merge 1) in a) echo;; esac",
+        ]);
+    }
+
+    #[test]
+    fn refuses_what_is_too_long_or_too_deep() {
+        let long = format!("echo {}", "a ".repeat(MAX_COMMAND));
+        assert!(refused(&long));
+        let deep = format!(
+            "echo {}x{}",
+            "$(".repeat(shell::MAX_DEPTH + 1),
+            ")".repeat(shell::MAX_DEPTH + 1)
+        );
+        assert!(refused(&deep));
+        let fine = (0..20).fold("x".to_owned(), |inner, _| format!("$(echo {inner})"));
+        assert!(!refused(&format!("echo {fine}")));
     }
 }

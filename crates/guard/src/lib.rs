@@ -4,8 +4,10 @@
 //! guard fails closed: whatever cannot be read or understood is refused, so
 //! callers treat an error as a refusal.
 
+mod api;
 mod git;
 mod install;
+mod protect;
 mod rules;
 mod shell;
 
@@ -21,8 +23,13 @@ pub const RUN_VAR: &str = "OSTINATO_RUN";
 
 /// The marker file, relative to a worktree, that marks an Ostinato session.
 /// The loop writes it; the guard looks for it in the session's folder and
-/// every folder above.
+/// every folder above, stopping below `$HOME`. It may be empty, or hold
+/// lines of `default_branch=<name>`, each naming one more branch the guard
+/// treats as a default branch.
 pub const MARKER: &str = ".claude/ostinato-session";
+
+/// The marker line that names one more default branch.
+const DEFAULT_BRANCH_KEY: &str = "default_branch";
 
 /// What can go wrong deciding or installing a guard.
 #[derive(Debug, thiserror::Error)]
@@ -65,37 +72,117 @@ pub enum Decision {
 
 /// Works out whether the session in `cwd` is an Ostinato session: `RUN_VAR`
 /// is set, or `MARKER` sits in `cwd`, a folder above it, or the folder
-/// Claude Code names in `CLAUDE_PROJECT_DIR` or one above that.
+/// Claude Code names in `CLAUDE_PROJECT_DIR` or one above that. The search
+/// stops below `$HOME`, so a marker in the home folder marks nothing.
 ///
 /// # Errors
 ///
-/// [`GuardError::Marker`] when a folder cannot be checked for the marker.
+/// [`GuardError::Marker`] when a folder inside the worktree cannot be
+/// checked for the marker, or the marker cannot be read.
 pub fn detect_session(cwd: &Path) -> Result<Session, GuardError> {
-    let project = std::env::var_os("CLAUDE_PROJECT_DIR")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from);
+    let project = project_dir();
     let mut dirs = vec![cwd];
     if let Some(project) = &project {
         dirs.push(project);
     }
-    detect(std::env::var_os(RUN_VAR), &dirs)
+    detect(std::env::var_os(RUN_VAR), &dirs, home().as_deref()).map(|found| found.session)
 }
 
-fn detect(run: Option<OsString>, dirs: &[&Path]) -> Result<Session, GuardError> {
-    if run.is_some_and(|value| !value.is_empty()) {
-        return Ok(Session::Ostinato);
-    }
+fn project_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_PROJECT_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// What the session search found: the session, and the default branches
+/// the markers name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    session: Session,
+    branches: Vec<String>,
+}
+
+/// Looks for the marker from each of `dirs` upwards, and reads the branches
+/// each marker found names. `run` (the variable) marks a session on its
+/// own, but the markers are still read for their branches.
+fn detect(run: Option<OsString>, dirs: &[&Path], home: Option<&Path>) -> Result<Found, GuardError> {
+    let mut found = Found {
+        session: if run.is_some_and(|value| !value.is_empty()) {
+            Session::Ostinato
+        } else {
+            Session::Other
+        },
+        branches: Vec::new(),
+    };
     for dir in dirs {
-        for folder in dir.ancestors() {
-            let path = folder.join(MARKER);
-            match path.try_exists() {
-                Ok(true) => return Ok(Session::Ostinato),
-                Ok(false) => {}
-                Err(source) => return Err(GuardError::Marker { path, source }),
+        if let Some(marker) = find_marker(dir, home)? {
+            found.session = Session::Ostinato;
+            for branch in read_marker(&marker)? {
+                if !found.branches.contains(&branch) {
+                    found.branches.push(branch);
+                }
             }
         }
     }
-    Ok(Session::Other)
+    Ok(found)
+}
+
+/// The marker in `dir` or the nearest folder above it, never at or above
+/// `home`. A folder that cannot be checked refuses when it sits in the
+/// worktree (at or below the first folder holding `.git`); above the
+/// worktree, or with no worktree at all, it is passed over, so a locked
+/// folder elsewhere on the machine does not refuse every command. The
+/// search goes on above the worktree, so a marker above a nested
+/// repository or submodule is still found.
+fn find_marker(dir: &Path, home: Option<&Path>) -> Result<Option<PathBuf>, GuardError> {
+    let mut pending: Option<GuardError> = None;
+    let mut inside = true;
+    for folder in dir.ancestors() {
+        if home.is_some_and(|home| home.starts_with(folder)) {
+            break;
+        }
+        let path = folder.join(MARKER);
+        match path.try_exists() {
+            Ok(true) => return Ok(Some(path)),
+            Ok(false) => {}
+            Err(source) => {
+                if inside && pending.is_none() {
+                    pending = Some(GuardError::Marker { path, source });
+                }
+            }
+        }
+        if inside && folder.join(".git").try_exists().unwrap_or(false) {
+            if let Some(err) = pending.take() {
+                return Err(err);
+            }
+            inside = false;
+        }
+    }
+    Ok(None)
+}
+
+/// The default branches a marker names. An empty marker, or one with
+/// lines the guard does not know, still marks a session; one it cannot
+/// read refuses, since it may name a branch to protect.
+fn read_marker(path: &Path) -> Result<Vec<String>, GuardError> {
+    let bytes = std::fs::read(path).map_err(|source| GuardError::Marker {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == DEFAULT_BRANCH_KEY)
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .collect())
 }
 
 /// One `PreToolUse` event, checked for the fields the guard needs.
@@ -163,17 +250,17 @@ impl Event {
 /// [`GuardError::BadEvent`] when the input is not a `PreToolUse` event.
 pub fn evaluate(hook_input: &str, session: Session) -> Result<Decision, GuardError> {
     let event = Event::parse(hook_input)?;
-    Ok(decide(&event, session, &git::Git))
+    Ok(decide(&event, session, &[], &git::Git))
 }
 
-fn decide(event: &Event, session: Session, repo: &dyn git::Repo) -> Decision {
+fn decide(event: &Event, session: Session, branches: &[String], repo: &dyn git::Repo) -> Decision {
     if session != Session::Ostinato {
         return Decision::Allow;
     }
     let Some(command) = &event.command else {
         return Decision::Allow;
     };
-    match rules::check(command, event.cwd.as_deref(), repo) {
+    match rules::check(command, event.cwd.as_deref(), branches, repo) {
         None => Decision::Allow,
         Some(reason) => Decision::Refuse(reason),
     }
@@ -190,13 +277,16 @@ fn decide(event: &Event, session: Session, repo: &dyn git::Repo) -> Decision {
 /// refuses on either.
 pub fn run_hook(hook_input: &str, process_cwd: &Path) -> Result<Decision, GuardError> {
     let event = Event::parse(hook_input)?;
-    let mut session = detect_session(process_cwd)?;
-    if session != Session::Ostinato
-        && let Some(cwd) = &event.cwd
-    {
-        session = detect(None, &[cwd])?;
+    let project = project_dir();
+    let mut dirs = vec![process_cwd];
+    if let Some(project) = &project {
+        dirs.push(project);
     }
-    Ok(decide(&event, session, &git::Git))
+    if let Some(cwd) = &event.cwd {
+        dirs.push(cwd);
+    }
+    let found = detect(std::env::var_os(RUN_VAR), &dirs, home().as_deref())?;
+    Ok(decide(&event, found.session, &found.branches, &git::Git))
 }
 
 /// Writes the guard hook into `worktree`'s local Claude settings
@@ -273,22 +363,88 @@ mod tests {
         let deep = root.join("a/b");
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::remove_file(root.join(MARKER)).ok();
-        assert_eq!(detect(None, &[&deep]).unwrap(), Session::Other);
-        assert_eq!(
-            detect(Some(OsString::new()), &[&deep]).unwrap(),
-            Session::Other
-        );
-        assert_eq!(
-            detect(Some(OsString::from("r-1")), &[&deep]).unwrap(),
-            Session::Ostinato
-        );
+        let session = |run: Option<&str>, dirs: &[&Path]| {
+            detect(run.map(OsString::from), dirs, None).unwrap().session
+        };
+        assert_eq!(session(None, &[&deep]), Session::Other);
+        assert_eq!(session(Some(""), &[&deep]), Session::Other);
+        assert_eq!(session(Some("r-1"), &[&deep]), Session::Ostinato);
         std::fs::create_dir_all(root.join(".claude")).unwrap();
         std::fs::write(root.join(MARKER), "").unwrap();
-        assert_eq!(detect(None, &[&deep]).unwrap(), Session::Ostinato);
+        assert_eq!(session(None, &[&deep]), Session::Ostinato);
         assert_eq!(
-            detect(None, &[Path::new("/no/such"), &deep]).unwrap(),
+            session(None, &[Path::new("/no/such"), &deep]),
             Session::Ostinato
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_search_stops_below_home() {
+        let root = std::env::temp_dir().join(format!("osti-guard-home-{}", std::process::id()));
+        let deep = root.join("a/b");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(root.join(MARKER), "").unwrap();
+        // The marker sits in "home" itself: not found.
+        let found = detect(None, &[&deep], Some(&root)).unwrap();
+        assert_eq!(found.session, Session::Other);
+        // Nor from above it.
+        let found = detect(None, &[&deep], Some(&root.join("a"))).unwrap();
+        assert_eq!(found.session, Session::Other);
+        // Below a home elsewhere, it is.
+        let found = detect(None, &[&deep], Some(Path::new("/no/such/home"))).unwrap();
+        assert_eq!(found.session, Session::Ostinato);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_locked_folder_refuses_only_inside_the_worktree() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("osti-guard-locked-{}", std::process::id()));
+        let repo = root.join("repo");
+        let deep = repo.join("src/deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let lock = |dir: &Path, mode: u32| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // A locked .claude above the worktree is passed over.
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        lock(&root.join(".claude"), 0);
+        let found = detect(None, &[&deep], None);
+        lock(&root.join(".claude"), 0o755);
+        assert_eq!(found.unwrap().session, Session::Other);
+        // One in the worktree refuses.
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        lock(&repo.join(".claude"), 0);
+        let found = detect(None, &[&deep], None);
+        lock(&repo.join(".claude"), 0o755);
+        assert!(found.is_err());
+        // With no worktree at all, it is passed over.
+        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        lock(&repo.join(".claude"), 0);
+        let found = detect(None, &[&deep], None);
+        lock(&repo.join(".claude"), 0o755);
+        assert_eq!(found.unwrap().session, Session::Other);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_marker_can_name_default_branches() {
+        let root = std::env::temp_dir().join(format!("osti-guard-branches-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(
+            root.join(MARKER),
+            "# written by the loop\ndefault_branch=trunk\n default_branch = release \nother=x\ngarbage\n",
+        )
+        .unwrap();
+        let found = detect(None, &[&root], None).unwrap();
+        assert_eq!(found.session, Session::Ostinato);
+        assert_eq!(found.branches, ["trunk", "release"]);
+        // The variable marks the session; the marker still adds branches.
+        let found = detect(Some(OsString::from("r-1")), &[&root], None).unwrap();
+        assert_eq!(found.branches, ["trunk", "release"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

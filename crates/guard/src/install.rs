@@ -39,7 +39,18 @@ pub fn install(worktree: &Path, osti: &Path) -> Result<PathBuf, GuardError> {
     }
     let dir = worktree.join(".claude");
     let file = dir.join("settings.local.json");
-    let mut settings = match fs::read_to_string(&file) {
+    // A settings file that is a symbolic link is written through to its
+    // target, so the link stays a link.
+    let target = match fs::symlink_metadata(&file) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(&file).map_err(|err| {
+            settings_err(
+                &file,
+                format!("is a symbolic link whose target cannot be read ({err}); left as it is"),
+            )
+        })?,
+        _ => file.clone(),
+    };
+    let mut settings = match fs::read_to_string(&target) {
         Ok(text) => serde_json::from_str::<Value>(&text).map_err(|err| {
             settings_err(&file, format!("is not valid JSON ({err}); left as it is"))
         })?,
@@ -48,15 +59,20 @@ pub fn install(worktree: &Path, osti: &Path) -> Result<PathBuf, GuardError> {
     };
     add_hook(&mut settings, &hook_command(osti)).map_err(|why| settings_err(&file, why))?;
 
-    fs::create_dir_all(&dir).map_err(|err| settings_err(&dir, err.to_string()))?;
+    let folder = target.parent().unwrap_or(&dir);
+    fs::create_dir_all(folder).map_err(|err| settings_err(folder, err.to_string()))?;
     let mut text = serde_json::to_string_pretty(&settings)
         .map_err(|err| settings_err(&file, err.to_string()))?;
     text.push('\n');
     // Written beside the file, then renamed over it, so a session never
-    // reads half a file.
-    let partial = dir.join(".settings.local.json.osti-partial");
+    // reads half a file. The new file keeps the old one's permissions.
+    let partial = folder.join(".settings.local.json.osti-partial");
     fs::write(&partial, text).map_err(|err| settings_err(&partial, err.to_string()))?;
-    fs::rename(&partial, &file).map_err(|err| settings_err(&file, err.to_string()))?;
+    if let Ok(meta) = fs::metadata(&target) {
+        fs::set_permissions(&partial, meta.permissions())
+            .map_err(|err| settings_err(&partial, err.to_string()))?;
+    }
+    fs::rename(&partial, &target).map_err(|err| settings_err(&target, err.to_string()))?;
     Ok(file)
 }
 

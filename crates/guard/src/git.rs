@@ -28,7 +28,21 @@ pub trait Repo {
     ///
     /// A message when git cannot list the remotes or read one's HEAD.
     fn default_branches(&self, dir: &Path) -> Result<Vec<String>, String>;
+
+    /// The settings in `dir` that change where a push goes, as git reads
+    /// them from every config file: each `remote.<name>.push`,
+    /// `remote.<name>.mirror` and `push.default`, as (key, value) pairs
+    /// with the key in git's lower case form.
+    ///
+    /// # Errors
+    ///
+    /// A message when git cannot read its config.
+    fn push_config(&self, dir: &Path) -> Result<Vec<(String, String)>, String>;
 }
+
+/// The keys `push_config` asks for, as a regular expression over git's
+/// lower case key names.
+const PUSH_KEYS: &str = r"^(remote\..*\.(push|mirror)|push\.default)$";
 
 /// Asks the git on the PATH.
 #[derive(Debug, Clone, Copy, Default)]
@@ -114,5 +128,22 @@ impl Repo for Git {
             }
         }
         Ok(branches)
+    }
+
+    fn push_config(&self, dir: &Path) -> Result<Vec<(String, String)>, String> {
+        let args = ["config", "--get-regexp", PUSH_KEYS];
+        let output = Self::run(dir, &args)?;
+        match output.status.code() {
+            Some(0) => Ok(Self::stdout(&output)
+                .lines()
+                .map(|line| {
+                    let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+                    (key.to_ascii_lowercase(), value.trim().to_owned())
+                })
+                .collect()),
+            // None set.
+            Some(1) => Ok(Vec::new()),
+            _ => Err(Self::failure(&args, &output)),
+        }
     }
 }

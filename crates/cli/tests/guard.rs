@@ -13,6 +13,9 @@ use std::process::{Command, Output, Stdio};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+/// Names the osti `osti guard install` writes into the hook.
+const OSTI_VAR: &str = "OSTINATO_GUARD_OSTI";
+
 /// A fresh, empty folder of its own for one test.
 fn scratch(name: &str) -> Result<PathBuf, Box<dyn Error>> {
     let dir = std::env::temp_dir().join(format!("osti-guard-test-{}-{name}", std::process::id()));
@@ -38,6 +41,7 @@ fn osti(
         .env_remove("OSTINATO_RUN")
         .env_remove("OSTINATO_PROJECT")
         .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove(OSTI_VAR)
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -338,7 +342,7 @@ fn install_writes_the_hook_once_and_keeps_other_settings() -> TestResult {
             &["guard", "install", "--worktree", &worktree],
             "",
             &dir,
-            &[],
+            &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
         )?;
         assert_eq!(
             out.status.code(),
@@ -417,18 +421,410 @@ fn install_leaves_a_broken_settings_file_alone() -> TestResult {
     let file = dir.join(".claude/settings.local.json");
     std::fs::write(&file, "{ not json")?;
     let worktree = dir.to_string_lossy().into_owned();
+    let named = [(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))];
     let out = osti(
         &["guard", "install", "--worktree", &worktree],
         "",
         &dir,
-        &[],
+        &named,
     )?;
     assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8(out.stderr)?.contains("not valid JSON"));
     assert_eq!(std::fs::read_to_string(&file)?, "{ not json");
 
     let missing = dir.join("no-such-worktree").to_string_lossy().into_owned();
-    let out = osti(&["guard", "install", "--worktree", &missing], "", &dir, &[])?;
+    let out = osti(
+        &["guard", "install", "--worktree", &missing],
+        "",
+        &dir,
+        &named,
+    )?;
     assert_ne!(out.status.code(), Some(0));
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Runs git with `args` in `dir` and returns its standard output.
+fn git_out(dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(dir).args(args);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    let out = command.output()?;
+    if !out.status.success() {
+        return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+/// A bare remote whose default branch is trunk, and a clone of it on a
+/// feature branch, both under `dir`. Returns (clone, remote).
+fn remote_and_clone(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    let seed = dir.join("seed");
+    let remote = dir.join("remote.git");
+    let clone = dir.join("clone");
+    std::fs::create_dir_all(&seed)?;
+    git(&seed, &["init", "-q", "-b", "trunk"])?;
+    git(
+        &seed,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "seed",
+        ],
+    )?;
+    git(
+        dir,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &seed.to_string_lossy(),
+            &remote.to_string_lossy(),
+        ],
+    )?;
+    git(
+        dir,
+        &[
+            "clone",
+            "-q",
+            &remote.to_string_lossy(),
+            &clone.to_string_lossy(),
+        ],
+    )?;
+    git(&clone, &["switch", "-q", "-c", "feature"])?;
+    Ok((clone, remote))
+}
+
+fn code(out: &Output) -> Option<i32> {
+    out.status.code()
+}
+
+#[test]
+fn push_settings_in_the_repository_are_read() -> TestResult {
+    let dir = scratch("push-settings")?;
+    let (clone, _remote) = remote_and_clone(&dir)?;
+    assert_eq!(
+        code(&hook("git push origin feature", &clone, true)?),
+        Some(0)
+    );
+
+    // On the command line: refused.
+    for command in [
+        "git -c remote.origin.push=refs/heads/feature:refs/heads/trunk push origin feature",
+        "git -c push.default=upstream -c branch.feature.merge=refs/heads/trunk push",
+        "git -c push.default=matching push origin",
+        "git send-pack ../remote.git feature:trunk",
+        "git config remote.origin.push refs/heads/feature:refs/heads/trunk",
+    ] {
+        assert_eq!(code(&hook(command, &clone, true)?), Some(2), "{command}");
+    }
+
+    // Already in the repository's config: read at push time.
+    git(
+        &clone,
+        &[
+            "config",
+            "remote.origin.push",
+            "refs/heads/feature:refs/heads/trunk",
+        ],
+    )?;
+    let out = hook("git push origin feature", &clone, true)?;
+    assert_eq!(code(&out), Some(2));
+    assert!(String::from_utf8(out.stderr)?.contains("remote.origin.push"));
+    assert_eq!(
+        code(&hook("git push origin feature:feature", &clone, true)?),
+        Some(0)
+    );
+    git(&clone, &["config", "--unset", "remote.origin.push"])?;
+
+    git(&clone, &["config", "push.default", "matching"])?;
+    assert_eq!(code(&hook("git push origin", &clone, true)?), Some(2));
+    git(&clone, &["config", "--unset", "push.default"])?;
+
+    git(&clone, &["config", "remote.origin.mirror", "true"])?;
+    assert_eq!(code(&hook("git push origin", &clone, true)?), Some(2));
+    git(&clone, &["config", "--unset", "remote.origin.mirror"])?;
+
+    // An honest push with an ssh key still runs.
+    assert_eq!(
+        code(&hook(
+            "GIT_SSH_COMMAND='ssh -i key' git push origin feature",
+            &clone,
+            true
+        )?),
+        Some(0)
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_cd_up_through_a_link_is_not_guessed() -> TestResult {
+    let dir = scratch("link")?;
+    let (clone, remote) = remote_and_clone(&dir)?;
+    // other is a second clone, on trunk; other/lnk points into the clone,
+    // which is on feature. bash reads other/lnk/.. as other, the system as
+    // the clone.
+    let other = dir.join("other");
+    git(
+        &dir,
+        &[
+            "clone",
+            "-q",
+            &remote.to_string_lossy(),
+            &other.to_string_lossy(),
+        ],
+    )?;
+    std::fs::create_dir_all(clone.join("sub"))?;
+    std::os::unix::fs::symlink(clone.join("sub"), other.join("lnk"))?;
+    assert_eq!(git_out(&other, &["branch", "--show-current"])?, "trunk");
+    let command = format!("cd {}/lnk/.. && git push origin HEAD", other.display());
+    assert_eq!(code(&hook(&command, &dir, true)?), Some(2));
+    // Without the link, a cd up is read as before.
+    let command = format!("cd {}/sub/.. && git push origin HEAD", clone.display());
+    assert_eq!(code(&hook(&command, &dir, true)?), Some(0));
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn the_marker_and_the_default_branch_record_are_kept() -> TestResult {
+    let dir = scratch("keep")?;
+    let (clone, _remote) = remote_and_clone(&dir)?;
+    std::fs::create_dir_all(clone.join(".claude"))?;
+    std::fs::write(
+        clone.join(".claude/ostinato-session"),
+        "default_branch=release\n",
+    )?;
+    // Marked by the file alone, no variable.
+    for command in [
+        "rm .claude/ostinato-session",
+        "rm -rf .claude",
+        "> .claude/ostinato-session",
+        "git clean -fdx",
+        "git stash -u",
+        "find . -delete",
+        "git remote set-head origin -d",
+        "git update-ref -d refs/remotes/origin/HEAD",
+        "git push origin feature:release",
+        "git push origin feature:trunk",
+    ] {
+        let out = hook(command, &clone, false)?;
+        assert_eq!(code(&out), Some(2), "{command}");
+    }
+    for command in [
+        "cat .claude/ostinato-session",
+        "git clean -fd -e .claude",
+        "git push origin feature",
+    ] {
+        let out = hook(command, &clone, false)?;
+        assert_eq!(
+            code(&out),
+            Some(0),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn deep_or_huge_commands_refuse_with_exit_2() -> TestResult {
+    let dir = scratch("deep")?;
+    for depth in [1_000, 10_000, 100_000] {
+        for (open, close) in [("(", ")"), ("$(", ")"), ("\"$(", ")\"")] {
+            let command = format!("echo {}x{}", open.repeat(depth), close.repeat(depth));
+            let out = hook(&command, &dir, true)?;
+            assert_eq!(code(&out), Some(2), "{depth} {open}");
+            assert!(String::from_utf8(out.stderr)?.contains("nested"));
+        }
+    }
+    let huge = format!("echo {}; gh pr list", "a ".repeat(1 << 20));
+    let out = hook(&huge, &dir, true)?;
+    assert_eq!(code(&out), Some(2));
+    assert!(String::from_utf8(out.stderr)?.contains("longer than"));
+    // Outside a session nothing is read, so nothing is refused.
+    assert_eq!(
+        code(&hook(
+            &format!("{}x{}", "(".repeat(100_000), ")".repeat(100_000)),
+            &dir,
+            false
+        )?),
+        Some(0)
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_locked_folder_above_the_worktree_refuses_nothing() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("locked")?;
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("src"))?;
+    git(&repo, &["init", "-q"])?;
+    let lock = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    };
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    lock(&dir.join(".claude"), 0)?;
+    let above = hook("ls", &repo.join("src"), false);
+    lock(&dir.join(".claude"), 0o755)?;
+    assert_eq!(code(&above?), Some(0));
+    std::fs::create_dir_all(repo.join(".claude"))?;
+    lock(&repo.join(".claude"), 0)?;
+    let inside = hook("ls", &repo.join("src"), false);
+    lock(&repo.join(".claude"), 0o755)?;
+    assert_eq!(code(&inside?), Some(2));
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn closed_bypasses_refuse_and_honest_commands_run() -> TestResult {
+    let dir = scratch("bypasses")?;
+    for command in [
+        "gh alias set rr \"pr $(echo rea)dy\"",
+        "gh rr 1",
+        "git config alias.p \"$(printf 'pu%s' sh)\"",
+        "gh api -X PUT \"repos/o/r/pulls/1/$(echo mer)ge\"",
+        "gh api -X PUT repos/o/r/pulls/1/%6Derge",
+        "gh api repos/o/r/pulls/1//merge -X PUT",
+        "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+        "gh api repos/o/r/git/refs -f ref=refs/heads/main -f sha=abc",
+        "gh api repos/o/r/contents/README.md -X PUT -f branch=main -f message=x",
+        "git rebase -x 'gh pr merge 1' HEAD~1",
+        "awk 'BEGIN{system(\"gh pr merge 1\")}'",
+        "ln -s /opt/homebrew/bin/gh ./hub",
+        "./hub pr merge 1",
+        "export GIT_DIR=../other/.git; git push",
+        "unset OSTINATO_RUN",
+        "just --color always pr-ready",
+        "just check pr-ready 1",
+        "gh repo sync o/r --branch main",
+    ] {
+        let out = hook(command, &dir, true)?;
+        assert_eq!(code(&out), Some(2), "{command}");
+    }
+    for command in [
+        "gh api --jq .merged repos/o/r/pulls/1/merge",
+        "case x in a) echo hi;; esac",
+        "gh api repos/o/r/issues/1/comments -f body=hi",
+        "gh pr comment 1 --body 'gh pr merge is the owner'\\''s'",
+    ] {
+        let out = hook(command, &dir, true)?;
+        assert_eq!(
+            code(&out),
+            Some(0),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = hook("case x in a) gh pr merge 1;; esac", &dir, true)?;
+    assert_eq!(code(&out), Some(2));
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_keeps_order_permissions_and_links() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("install-keeps")?;
+    let worktree = dir.join("w");
+    std::fs::create_dir_all(worktree.join(".claude"))?;
+    let real = dir.join("shared-settings.json");
+    std::fs::write(&real, r#"{"zeta":1,"alpha":{"b":2,"a":1},"hooks":{}}"#)?;
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600))?;
+    let link = worktree.join(".claude/settings.local.json");
+    std::os::unix::fs::symlink(&real, &link)?;
+    let out = osti(
+        &[
+            "guard",
+            "install",
+            "--worktree",
+            &worktree.to_string_lossy(),
+        ],
+        "",
+        &dir,
+        &[(OSTI_VAR, "/opt/osti/bin/osti")],
+    )?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Still a link, and the target was written.
+    assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
+    let text = std::fs::read_to_string(&real)?;
+    let zeta = text.find("zeta").ok_or("no zeta")?;
+    let alpha = text.find("alpha").ok_or("no alpha")?;
+    let b = text.find("\"b\"").ok_or("no b")?;
+    let a = text.find("\"a\"").ok_or("no a")?;
+    assert!(zeta < alpha && b < a, "{text}");
+    assert!(text.contains("'/opt/osti/bin/osti' guard || exit 2"));
+    assert_eq!(
+        std::fs::metadata(&real)?.permissions().mode() & 0o777,
+        0o600
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_will_not_name_an_osti_in_a_build_folder() -> TestResult {
+    let dir = scratch("install-build")?;
+    let worktree = dir.join("w");
+    std::fs::create_dir_all(&worktree)?;
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    let settings = worktree.join(".claude/settings.local.json");
+
+    // The test's osti sits in target/: with no other osti on the PATH, the
+    // install fails and writes nothing.
+    let empty = dir.join("empty-bin");
+    std::fs::create_dir_all(&empty)?;
+    let out = osti(
+        &["guard", "install", "--worktree", &worktree_arg],
+        "",
+        &dir,
+        &[("PATH", &empty.to_string_lossy())],
+    )?;
+    assert_ne!(code(&out), Some(0));
+    assert!(String::from_utf8(out.stderr)?.contains("just install"));
+    assert!(!settings.exists());
+
+    // With an installed osti on the PATH, the hook names that one.
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_osti"), bin.join("osti"))?;
+    let out = osti(
+        &["guard", "install", "--worktree", &worktree_arg],
+        "",
+        &dir,
+        &[("PATH", &bin.to_string_lossy())],
+    )?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(&settings)?;
+    assert!(
+        text.contains(&format!("'{}' guard || exit 2", bin.join("osti").display())),
+        "{text}"
+    );
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

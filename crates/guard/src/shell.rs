@@ -34,11 +34,30 @@ impl Word {
     }
 }
 
-/// One simple command: its words, the separator that ended it, and whether
-/// it sits inside a substitution or subshell.
+/// One redirection of a simple command: the operator, such as `>` or `>>`,
+/// and the word it names.
+#[derive(Debug, Clone, Default)]
+pub struct Redirect {
+    pub op: String,
+    pub target: Word,
+}
+
+impl Redirect {
+    /// Whether the redirection writes to the file it names.
+    pub fn writes(&self) -> bool {
+        matches!(
+            self.op.as_str(),
+            ">" | ">>" | ">|" | "&>" | "&>>" | "<>" | ">&"
+        )
+    }
+}
+
+/// One simple command: its words, its redirections, the separator that
+/// ended it, and whether it sits inside a substitution or subshell.
 #[derive(Debug, Clone, Default)]
 pub struct Simple {
     pub words: Vec<Word>,
+    pub redirects: Vec<Redirect>,
     pub nested: bool,
     pub sep: String,
 }
@@ -62,17 +81,28 @@ impl Syntax {
     }
 }
 
+/// How deep substitutions, subshells and backticks may nest before the
+/// reader gives up. Far beyond anything written by hand, and far short of
+/// the depth that would run the reader out of stack.
+pub const MAX_DEPTH: usize = 200;
+
 /// Every simple command in `command`, at every depth.
 ///
 /// # Errors
 ///
-/// [`Syntax`] on shell the reader cannot follow, such as an unclosed quote.
+/// [`Syntax`] on shell the reader cannot follow, such as an unclosed quote,
+/// or nesting deeper than [`MAX_DEPTH`].
 pub fn parse(command: &str) -> Result<Parsed, Syntax> {
     let src: Vec<char> = command.chars().collect();
     let mut parsed = Parsed::default();
-    Reader::new(&src, false).run(&mut parsed, None)?;
+    Reader::new(&src, false, 0).run(&mut parsed, None)?;
     Ok(parsed)
 }
+
+/// Reserved words that may come before `case` in the same command.
+const BEFORE_CASE: &[&str] = &[
+    "!", "{", "then", "else", "elif", "do", "if", "while", "until", "time",
+];
 
 /// A heredoc waiting for its body: the delimiter, whether tabs are
 /// stripped, and whether the delimiter was quoted (so the body is literal).
@@ -86,7 +116,13 @@ struct Reader<'a> {
     src: &'a [char],
     i: usize,
     nested: bool,
+    /// How many substitutions, subshells or backticks this reader sits in.
+    depth: usize,
     heredocs: Vec<Heredoc>,
+    /// How many `case ... in` this reader is inside.
+    cases: usize,
+    /// Whether a `case` pattern, ended by `)`, comes next.
+    want_pattern: bool,
 }
 
 /// Where a word stops when it is the target of a redirection.
@@ -98,13 +134,27 @@ const REDIRECTS: &[&str] = &[
 ];
 
 impl<'a> Reader<'a> {
-    fn new(src: &'a [char], nested: bool) -> Self {
+    fn new(src: &'a [char], nested: bool, depth: usize) -> Self {
         Self {
             src,
             i: 0,
             nested,
+            depth,
             heredocs: Vec::new(),
+            cases: 0,
+            want_pattern: false,
         }
+    }
+
+    /// A reader for a nested command list, one level deeper.
+    fn deeper(&self, src: &'a [char]) -> Result<Self, Syntax> {
+        let depth = self.depth + 1;
+        if depth > MAX_DEPTH {
+            return Err(Syntax::new(format!(
+                "substitutions or subshells nested more than {MAX_DEPTH} deep"
+            )));
+        }
+        Ok(Self::new(src, true, depth))
     }
 
     fn peek(&self, ahead: usize) -> Option<char> {
@@ -133,13 +183,21 @@ impl<'a> Reader<'a> {
         let mut cmd = self.new_cmd();
         let mut word: Option<Word> = None;
         while let Some(c) = self.peek(0) {
+            if self.want_pattern && word.is_none() && !matches!(c, ' ' | '\t' | '\r' | '\n') {
+                if self.esac_ahead() {
+                    self.want_pattern = false;
+                } else {
+                    self.case_pattern(parsed)?;
+                    continue;
+                }
+            }
             match c {
                 ' ' | '\t' | '\r' => {
-                    end_word(&mut cmd, &mut word);
+                    self.finish_word(parsed, &mut cmd, &mut word);
                     self.i += 1;
                 }
                 '\n' => {
-                    end_word(&mut cmd, &mut word);
+                    self.finish_word(parsed, &mut cmd, &mut word);
                     end_cmd(parsed, &mut cmd, "\n", self.nested);
                     self.i += 1;
                     self.read_heredocs(parsed);
@@ -166,8 +224,8 @@ impl<'a> Reader<'a> {
                         // A file descriptor number, as in 2>.
                         word = None;
                     }
-                    end_word(&mut cmd, &mut word);
-                    self.redirect(parsed)?;
+                    self.finish_word(parsed, &mut cmd, &mut word);
+                    self.redirect(parsed, &mut cmd)?;
                 }
                 '(' => {
                     end_word(&mut cmd, &mut word);
@@ -193,9 +251,73 @@ impl<'a> Reader<'a> {
         if let Some(stop) = stop {
             return Err(Syntax::new(format!("no closing {stop}")));
         }
-        end_word(&mut cmd, &mut word);
+        self.finish_word(parsed, &mut cmd, &mut word);
         end_cmd(parsed, &mut cmd, "", self.nested);
         Ok(())
+    }
+
+    /// Ends the word being read and keeps track of `case`: once a command
+    /// reads `case <word> in`, a pattern ended by `)` comes next, and
+    /// `esac` closes it.
+    fn finish_word(&mut self, parsed: &mut Parsed, cmd: &mut Simple, word: &mut Option<Word>) {
+        end_word(cmd, word);
+        let start = cmd
+            .words
+            .iter()
+            .position(|w| !BEFORE_CASE.contains(&w.text.as_str()))
+            .unwrap_or(cmd.words.len());
+        let Some(rest) = cmd.words.get(start..) else {
+            return;
+        };
+        match rest {
+            [first, _, last] if first.text == "case" && last.text == "in" && !last.dynamic => {
+                end_cmd(parsed, cmd, "", self.nested);
+                self.cases += 1;
+                self.want_pattern = true;
+            }
+            [first] if first.text == "esac" && self.cases > 0 => {
+                self.cases -= 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the next word is `esac`.
+    fn esac_ahead(&self) -> bool {
+        self.starts_with("esac")
+            && self
+                .peek(4)
+                .is_none_or(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | ')'))
+    }
+
+    /// Reads a `case` pattern up to its closing `)`. A pattern is not a
+    /// command, but a substitution in it runs, so it is read like a word.
+    fn case_pattern(&mut self, parsed: &mut Parsed) -> Result<(), Syntax> {
+        if self.peek(0) == Some('(') {
+            self.i += 1;
+        }
+        let mut open = 0_usize;
+        let mut pattern = Word::default();
+        loop {
+            match self.peek(0) {
+                None | Some('\n') => return Err(Syntax::new("a case pattern with no closing )")),
+                Some(')') if open == 0 => {
+                    self.i += 1;
+                    self.want_pattern = false;
+                    return Ok(());
+                }
+                Some(')') => {
+                    open -= 1;
+                    self.i += 1;
+                }
+                Some('(') => {
+                    open += 1;
+                    self.i += 1;
+                }
+                Some(' ' | '\t' | '\r' | '|') => self.i += 1,
+                Some(_) => self.word_part(parsed, &mut pattern)?,
+            }
+        }
     }
 
     /// Reads a separator such as `;`, `&&` or `|` and ends the command.
@@ -209,14 +331,21 @@ impl<'a> Reader<'a> {
             op.push(next);
             self.i += 1;
         }
+        if op == ";;" && self.peek(0) == Some('&') {
+            op.push('&');
+            self.i += 1;
+        }
         end_word(cmd, word);
         end_cmd(parsed, cmd, &op, self.nested);
+        if self.cases > 0 && matches!(op.as_str(), ";;" | ";&" | ";;&") {
+            self.want_pattern = true;
+        }
     }
 
     /// Reads a nested command list up to `stop`; its commands count as
     /// nested ones.
     fn nest(&mut self, parsed: &mut Parsed, stop: char) -> Result<(), Syntax> {
-        let mut inner = Reader::new(self.src, true);
+        let mut inner = self.deeper(self.src)?;
         inner.i = self.i;
         inner.run(parsed, Some(stop))?;
         self.i = inner.i;
@@ -389,12 +518,13 @@ impl<'a> Reader<'a> {
             inner.push(c);
         }
         let chars: Vec<char> = inner.chars().collect();
-        Reader::new(&chars, true).run(parsed, None)
+        self.deeper(&chars)?.run(parsed, None)
     }
 
     /// Reads a redirection and its target, which is not a word of the
-    /// command. Heredocs are queued to skip once the line ends.
-    fn redirect(&mut self, parsed: &mut Parsed) -> Result<(), Syntax> {
+    /// command but is kept with it. Heredocs are queued to skip once the
+    /// line ends.
+    fn redirect(&mut self, parsed: &mut Parsed, cmd: &mut Simple) -> Result<(), Syntax> {
         let Some(op) = REDIRECTS.iter().copied().find(|op| self.starts_with(op)) else {
             return Err(Syntax::new("a stray &"));
         };
@@ -425,6 +555,11 @@ impl<'a> Reader<'a> {
                 delim: target.text,
                 strip_tabs: op == "<<-",
                 quoted: raw.contains(['\'', '"', '\\']),
+            });
+        } else if op != "<<<" {
+            cmd.redirects.push(Redirect {
+                op: op.to_owned(),
+                target,
             });
         }
         Ok(())
@@ -504,7 +639,7 @@ fn end_cmd(parsed: &mut Parsed, cmd: &mut Simple, sep: &str, nested: bool) {
         },
     );
     sep.clone_into(&mut done.sep);
-    if !done.words.is_empty() {
+    if !done.words.is_empty() || !done.redirects.is_empty() {
         parsed.commands.push(done);
     }
 }
@@ -610,6 +745,70 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn reads_case_patterns_as_patterns() {
+        assert_eq!(
+            words("case $x in a|b) echo ab;; (c) echo c ;& *) gh pr view;;& esac"),
+            [
+                vec!["case", "", "in"],
+                vec!["echo", "ab"],
+                vec!["echo", "c"],
+                vec!["gh", "pr", "view"],
+                vec!["esac"]
+            ]
+        );
+        assert_eq!(
+            words("case x in\n  a)\n    echo a\n    ;;\nesac\necho after"),
+            [
+                vec!["case", "x", "in"],
+                vec!["echo", "a"],
+                vec!["esac"],
+                vec!["echo", "after"]
+            ]
+        );
+        // A substitution in a pattern runs, so it is read.
+        let parsed = parse("case x in $(gh pr merge 1)) echo;; esac").unwrap();
+        assert!(parsed.commands.iter().any(|c| c.words[0].text == "gh"));
+        // Outside a case, ) is still unmatched.
+        assert!(parse("echo a) b").is_err());
+        assert!(parse("case x in a) echo").is_ok());
+    }
+
+    #[test]
+    fn keeps_redirection_targets() {
+        let parsed = parse("echo x > out 2>&1 >> log < in <<< text; > bare").unwrap();
+        let first: Vec<(&str, &str)> = parsed.commands[0]
+            .redirects
+            .iter()
+            .map(|r| (r.op.as_str(), r.target.text.as_str()))
+            .collect();
+        assert_eq!(
+            first,
+            [(">", "out"), (">&", "1"), (">>", "log"), ("<", "in")]
+        );
+        assert!(parsed.commands[0].redirects[0].writes());
+        assert!(!parsed.commands[0].redirects[3].writes());
+        // A redirection with no command is still a command.
+        assert_eq!(parsed.commands[1].redirects[0].target.text, "bare");
+    }
+
+    #[test]
+    fn refuses_nesting_too_deep() {
+        let at = |depth: usize, open: &str, close: &str| {
+            format!("echo {}x{}", open.repeat(depth), close.repeat(depth))
+        };
+        assert!(parse(&at(MAX_DEPTH, "$(", ")")).is_ok());
+        for (open, close) in [("$(", ")"), ("(", ")"), ("\"$(", ")\"")] {
+            assert!(parse(&at(MAX_DEPTH + 1, open, close)).is_err(), "{open}");
+            assert!(parse(&at(100_000, open, close)).is_err(), "{open}");
+        }
+        // Backticks count a level too.
+        let ticks =
+            |depth: usize| format!("echo `echo {}x{}`", "$(".repeat(depth), ")".repeat(depth));
+        assert!(parse(&ticks(MAX_DEPTH - 1)).is_ok());
+        assert!(parse(&ticks(MAX_DEPTH)).is_err());
     }
 
     #[test]
