@@ -713,6 +713,18 @@ fn closed_bypasses_refuse_and_honest_commands_run() -> TestResult {
         "just --color always pr-ready",
         "just check pr-ready 1",
         "gh repo sync o/r --branch main",
+        // Wrappers, functions and what git runs do not hide the rules.
+        "timeout 60 gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+        "command git send-pack ../remote.git feature:trunk",
+        "bash -c 'gh api repos/o/r/contents/README.md -X PUT -f branch=main -f message=x'",
+        "function f { rm .claude/ostinato-session; }; f",
+        "GIT_SSH_COMMAND='gh pr merge 1 #' git ls-remote ssh://x/y",
+        "git bisect run git send-pack ../remote.git feature:trunk",
+        "git rebase -x 'gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc' HEAD~1",
+        // Nor does standard input.
+        "echo 'rm .claude/ostinato-session' | sh",
+        "bash <<'EOF'\ngit send-pack ../remote.git feature:trunk\nEOF",
+        "echo 'api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc' | xargs gh",
     ] {
         let out = hook(command, &dir, true)?;
         assert_eq!(code(&out), Some(2), "{command}");

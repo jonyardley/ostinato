@@ -222,9 +222,20 @@ Hiding what runs:
   wrapper's arguments (`timeout 60 gh api ...`, `command git send-pack`,
   `sudo -u me bash -c ...`), every argument of a shell (`bash -c`, `sh
   -c`, `eval`, `ssh`, `trap`, `alias` and the like) read as shell, and the
-  body of `function f { ...; }`. A shell string the reader cannot follow
-  is refused; nesting is followed eight deep. Code for python, perl, node
-  and the like is not read as shell; the argument rule above covers it.
+  body of `function f { ...; }`. A shell string the reader cannot follow,
+  or one built from a variable (`bash -c "$X"`), is refused; nesting is
+  followed eight deep. The same goes for what git runs: a variable set
+  for a command, or a `git -c` value, that names gh or git
+  (`GIT_SSH_COMMAND='git ...'`), and for `rebase`, `bisect`, `submodule`
+  and the other git subcommands that run their arguments, the first gh,
+  git or wrapper after the subcommand and every word naming gh or git.
+  Code for python, perl, awk, node and the like is not read as shell; the
+  argument rule above catches only text reading like ready, merge or
+  push in it (see Known limits).
+- A shell reading its commands from standard input (no script and no
+  `-c`, or `-s`, `-`, `/dev/stdin`), as in `echo '...' | sh` or `bash
+  <<'EOF'`, and `source /dev/stdin`; and `xargs` or `parallel` running gh
+  or git, whose words then come from standard input.
 - Any command whose first words are `pr ready` or `pr merge`, which reads
   like gh under another name; `ln`, `cp`, `mv`, `install`, `rsync` or
   `ditto` naming gh or git; and a substitution that looks up where gh or
@@ -276,6 +287,9 @@ Keeping the guard in place:
 
 Refusals an honest session will meet, and how to get past them:
 
+- A script piped or fed to a shell (`curl ... | sh`, `bash <<'EOF'`),
+  and `bash -c "$CMD"` or `bash -c "cd $DIR && make"`: write the
+  commands out, or put them in a script file and run it by name.
 - `git commit -m "$(cat <<'EOF' ... EOF)"` and `gh pr create --body
   "$(...)"` are refused when the text mentions push, ready or merge,
   because of the substitution. Pass the text by file: `git commit -F`,
@@ -350,10 +364,14 @@ argument parsing, which is the foundation's.
   calls the GitHub API itself.
 - A copy of gh or git under another name, made outside the session, runs
   unseen unless its first words are `pr ready` or `pr merge`.
+- Code run by python, perl, awk, node and the like is not read as shell.
+  Text in it that reads like ready, merge or push is refused, but code
+  that runs another write (`os.system("git send-pack ...")`, a `gh api`
+  call to `git/refs` from `awk`'s `system`) is not seen.
 - A command can still spell its way round the word checks with enough
-  effort, for example by decoding a string and piping it to a shell, when
-  the words gh, git, ready, merge and push never appear. The guard keeps
-  honest sessions on the line; it is not a sandbox.
+  effort, for example by decoding a string inside a program, or writing a
+  script file and running it. Piping text to a shell is refused. The
+  guard keeps honest sessions on the line; it is not a sandbox.
 - Deleting the whole worktree, or a folder above it, removes the marker
   with it; the variable is what still marks the session then.
 - New gh commands added after gh 2.104 are refused until the list in

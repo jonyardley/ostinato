@@ -223,6 +223,54 @@ const SHELL_STRINGS: &[&str] = &[
 /// followed before the guard refuses.
 const MAX_INNER: usize = 8;
 
+/// Shells, which read their commands from standard input when given no
+/// script and no `-c`.
+const SHELLS: &[&str] = &[
+    "bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "csh", "tcsh", "yash",
+];
+
+/// Whether a shell with `args` reads its commands from standard input: no
+/// `-c`, and `-s`, a `-` or standard input's path, or no script named.
+fn reads_standard_input(args: &[Word]) -> bool {
+    let short = |w: &Word, c: char| {
+        w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains(c)
+    };
+    if args.iter().any(|w| short(w, 'c')) {
+        return false;
+    }
+    if args.iter().any(|w| short(w, 's') || is_stdin(&w.text)) {
+        return true;
+    }
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        match word.text.as_str() {
+            "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file" => {
+                words.next();
+            }
+            text if text.starts_with(['-', '+']) => {}
+            // A script to run.
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether a path names standard input.
+fn is_stdin(text: &str) -> bool {
+    text == "-" || text == "/dev/stdin" || text.starts_with("/dev/fd/")
+}
+
+/// Whether `text` holds gh or git as a word of its own, as a command
+/// string that runs one would.
+fn names_gh_or_git(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .split(|c: char| c.is_whitespace() || ";|&(){}\"'`$<>,=".contains(c))
+        .any(|token| {
+            let base = token.rsplit('/').next().unwrap_or(token);
+            base == "gh" || base == "git" || base.starts_with("git-")
+        })
+}
+
 /// The answer for one command: `None` lets it run, `Some` refuses it.
 pub type Verdict = Option<String>;
 
@@ -476,6 +524,9 @@ impl Walk<'_> {
         if let Some(reason) = self.ungated(&name, args, &assigned) {
             return Some(reason);
         }
+        if let Some(reason) = self.runs_inside(&name, args, &assigned, cmd) {
+            return Some(reason);
+        }
         if is_wrapper(&name) {
             if strict {
                 return Some(format!(
@@ -521,13 +572,37 @@ impl Walk<'_> {
     /// A command that runs another: as its arguments (`timeout 60 git
     /// ...`, `sudo bash -c ...`), from the first gh, git or wrapper among
     /// them, with any assignments just before it; or, for a shell, as a
-    /// string (`bash -c '...'`, `trap '...' EXIT`), read as shell. Code for
-    /// python and the like is not read as shell; the text rules cover it.
+    /// string (`bash -c '...'`, `trap '...' EXIT`), read as shell. A shell
+    /// reading its commands from standard input, and xargs or parallel
+    /// running gh or git, are refused, since the guard cannot see what
+    /// arrives there. Code for python, awk and the like is not read as
+    /// shell; only the text rule covers it.
     fn wrapped(&mut self, name: &str, args: &[Word], outer: &Simple) -> Verdict {
-        if let Some(at) = args.iter().position(|w| {
-            let base = w.base();
-            is_gh_or_git(w) || is_wrapper(&base)
-        }) {
+        let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        if SHELLS.contains(&bare) && reads_standard_input(args) {
+            return Some(format!(
+                "{name} with no script and no -c reads its commands from \
+                 standard input, which the guard cannot see. Run the commands \
+                 directly."
+            ));
+        }
+        if matches!(bare, "source" | ".") && args.first().is_some_and(|w| is_stdin(&w.text)) {
+            return Some(format!(
+                "{name} reading standard input runs commands the guard cannot \
+                 see. Run them directly."
+            ));
+        }
+        if let Some(at) = args
+            .iter()
+            .position(|w| is_gh_or_git(w) || is_wrapper(&w.base()))
+        {
+            if matches!(bare, "xargs" | "parallel") && args.get(at).is_some_and(is_gh_or_git) {
+                return Some(format!(
+                    "{name} builds the rest of a gh or git command from its \
+                     input, which the guard cannot see. Run the command \
+                     directly."
+                ));
+            }
             let mut start = at;
             while start > 0
                 && args
@@ -541,27 +616,122 @@ impl Walk<'_> {
                 return Some(reason);
             }
         }
-        let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         if !SHELL_STRINGS.contains(&bare) {
             return None;
         }
         for word in args.iter().filter(|w| !w.text.starts_with('-')) {
-            let parsed = match shell::parse(&word.text) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    return Some(format!(
-                        "could not read the command {name} runs ({err}), so the \
-                         guard cannot tell what it does."
-                    ));
-                }
+            if word.dynamic {
+                return Some(format!(
+                    "{name} runs a string built from a variable or a \
+                     substitution, so the guard cannot tell what runs. Write \
+                     the command out, or run it directly."
+                ));
+            }
+            // alias NAME=VALUE runs VALUE.
+            let text = if bare == "alias" {
+                word.text
+                    .split_once('=')
+                    .map_or(word.text.as_str(), |(_, v)| v)
+            } else {
+                word.text.as_str()
             };
-            for found in parsed.commands {
-                let words = found.words.clone();
-                if let Some(reason) = protect::redirects(&found.redirects, &self.raw_lower) {
-                    return Some(reason);
+            if let Some(reason) = self.read_shell(outer, text, name) {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    /// Reads `text` as shell that `what` runs and checks each command in
+    /// it. Text the reader cannot follow is refused.
+    fn read_shell(&mut self, outer: &Simple, text: &str, what: &str) -> Verdict {
+        let parsed = match shell::parse(text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Some(format!(
+                    "could not read the command {what} runs ({err}), so the \
+                     guard cannot tell what it does."
+                ));
+            }
+        };
+        for found in parsed.commands {
+            if let Some(reason) = protect::redirects(&found.redirects, &self.raw_lower) {
+                return Some(reason);
+            }
+            if let Some(reason) = self.inner(outer, found.words) {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    /// Commands a command runs out of its own words rather than as a
+    /// wrapper: a variable set for it whose value names gh or git
+    /// (`GIT_SSH_COMMAND='git ...'`), git's `-c` values that do, and for a
+    /// git subcommand that runs its arguments (`rebase -x`, `bisect run`,
+    /// `submodule foreach`), the first gh, git or wrapper among them and
+    /// every word that names gh or git, read as shell.
+    fn runs_inside(
+        &mut self,
+        name: &str,
+        args: &[Word],
+        assigned: &[&Word],
+        outer: &Simple,
+    ) -> Verdict {
+        for word in assigned {
+            if let Some((var, value)) = word.text.split_once('=')
+                && names_gh_or_git(value)
+                && let Some(reason) = self.read_shell(outer, value, var)
+            {
+                return Some(reason);
+            }
+        }
+        if name != "git" {
+            return None;
+        }
+        let mut words = args.iter();
+        while let Some(word) = words.next() {
+            match word.text.as_str() {
+                "-c" | "--config-env" => {
+                    if let Some(value) = words.next()
+                        && let Some((key, value)) = value.text.split_once('=')
+                        && names_gh_or_git(value)
+                        && let Some(reason) = self.read_shell(outer, value, key)
+                    {
+                        return Some(reason);
+                    }
                 }
-                if let Some(reason) = self.inner(outer, words) {
-                    return Some(reason);
+                "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--attr-source" => {
+                    words.next();
+                }
+                text if text.starts_with('-') => {}
+                sub => {
+                    if !GIT_RUNS_ARGS.contains(&sub) || sub == "config" {
+                        return None;
+                    }
+                    let rest: Vec<Word> = words.cloned().collect();
+                    if let Some(at) = rest
+                        .iter()
+                        .position(|w| is_gh_or_git(w) || is_wrapper(&w.base()))
+                        && let Some(reason) =
+                            self.inner(outer, rest.get(at..).unwrap_or_default().to_vec())
+                    {
+                        return Some(reason);
+                    }
+                    for word in &rest {
+                        let text = if word.text.starts_with("--") {
+                            word.text.split_once('=').map_or("", |(_, v)| v)
+                        } else {
+                            word.text.as_str()
+                        };
+                        if names_gh_or_git(text)
+                            && let Some(reason) =
+                                self.read_shell(outer, text, &format!("git {sub}"))
+                        {
+                            return Some(reason);
+                        }
+                    }
+                    return None;
                 }
             }
         }
@@ -2393,6 +2563,49 @@ mod tests {
         assert_allowed(&[
             "git commit -m 'gh pr merge 1 is the owner'\\''s'",
             "GIT_EDITOR=true git commit --allow-empty",
+        ]);
+    }
+
+    #[test]
+    fn commands_git_runs_are_checked() {
+        assert_refused(&[
+            "git rebase -x 'gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc' HEAD~1",
+            "git rebase --exec='git send-pack ../r feature:trunk' HEAD~1",
+            "git bisect run git send-pack ../remote.git feature:trunk",
+            "git submodule foreach 'git remote set-head origin -d'",
+            "GIT_SSH_COMMAND='git send-pack ../remote.git feature:trunk #' git fetch",
+            "git -c core.sshCommand='git send-pack ../r feature:trunk #' fetch",
+            "GIT_EDITOR='rm .claude/ostinato-session; git' git commit",
+        ]);
+        assert_allowed(&[
+            "git rebase -x 'cargo test' main",
+            "git bisect run cargo test",
+            "git submodule foreach 'git pull'",
+            "GIT_SSH_COMMAND='ssh -i key' git fetch",
+        ]);
+    }
+
+    #[test]
+    fn commands_on_standard_input_are_refused() {
+        assert_refused(&[
+            "echo 'rm .claude/ostinato-session' | sh",
+            "bash <<'EOF'\ngit send-pack ../remote.git feature:trunk\nEOF",
+            "sh -s < script.sh",
+            "bash -",
+            "bash /dev/stdin < x",
+            "zsh -x",
+            "source /dev/stdin < x",
+            "echo 'api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc' | xargs gh",
+            "echo x | xargs -n 1 git",
+            "X='git send-pack ../r feature:trunk'; bash -c \"$X\"",
+            "alias p='git send-pack ../r feature:trunk'",
+        ]);
+        assert_allowed(&[
+            "bash scripts/build.sh",
+            "sh -e scripts/check.sh",
+            "bash -lc 'cargo build'",
+            "alias ll='ls -la'",
+            "echo a b | xargs -n 1 echo",
         ]);
     }
 
