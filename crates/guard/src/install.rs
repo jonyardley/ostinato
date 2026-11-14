@@ -1,6 +1,7 @@
-//! `osti guard install`: writes the guard hook into a worktree's
-//! `.claude/settings.local.json`, which a background session started in that
-//! worktree reads (docs/guards.md, step 1).
+//! `osti guard install`: writes the guard hook, the agent's identity hook
+//! and Claude Code's sandbox into a worktree's `.claude/settings.local.json`,
+//! which a background session started in that worktree reads
+//! (docs/guards.md, step 1).
 
 use std::fs;
 use std::io::ErrorKind;
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::identity::{Agent, HOOK_TAIL, HOOK_TIMEOUT_SECS, shell_quote};
 use crate::json::{Json, entry};
+use crate::sandbox::{add_sandbox, read_deny_rules};
 use crate::{GuardError, MARKER};
 
 /// What every guard hook command ends with, so a reinstall can find the
@@ -52,9 +54,9 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
         Err(err) if err.kind() == ErrorKind::NotFound => Json::Object(Vec::new()),
         Err(err) => return Err(settings_err(&file, err.to_string())),
     };
-    // Both hooks, the deny rules and the hooks switch are put in place
-    // before anything is written, so a file of an odd shape is left as it
-    // is.
+    // Both hooks, the deny rules, the hooks switch and the sandbox are put
+    // in place before anything is written, so a file of an odd shape is
+    // left as it is.
     let start = match agent {
         Agent::Account(identity) => Some(identity.hook_command(osti)),
         Agent::None => None,
@@ -63,6 +65,7 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
     add_deny_rules(&mut settings).map_err(|why| settings_err(&file, why))?;
     keep_hooks_on(&mut settings).map_err(|why| settings_err(&file, why))?;
     set_identity_hook(&mut settings, start.as_deref()).map_err(|why| settings_err(&file, why))?;
+    add_sandbox(&mut settings).map_err(|why| settings_err(&file, why))?;
 
     let folder = target.parent().unwrap_or(&dir);
     fs::create_dir_all(folder).map_err(|err| settings_err(folder, err.to_string()))?;
@@ -98,13 +101,20 @@ pub const PROJECT_SETTINGS: &str = ".claude/settings.json";
 /// the rest of `.claude`, such as `.claude/commands`.
 pub const PROTECTED: [&str; 3] = [LOCAL_SETTINGS, MARKER, PROJECT_SETTINGS];
 
-/// The deny rules the install writes, one per [`PROTECTED`] file, so a
-/// session's own file tools cannot change them. Claude Code checks every
-/// built-in tool that edits a file, the Write tool included, against
+/// The deny rules the install writes: one `Edit` rule per [`PROTECTED`]
+/// file, so a session's own file tools cannot change them, then the
+/// sandbox's `Read` rules, so the file tools, which run outside the
+/// sandbox, cannot read the owner's credentials either. Claude Code checks
+/// every built-in tool that edits a file, the Write tool included, against
 /// `Edit` rules; a `Write(path)` rule is accepted but never matches. A
 /// leading `/` anchors a rule in the local settings at the session's
 /// working folder, the worktree.
 pub fn deny_rules() -> impl Iterator<Item = String> {
+    edit_deny_rules().chain(read_deny_rules())
+}
+
+/// The `Edit` rules of [`deny_rules`], one per [`PROTECTED`] file.
+pub fn edit_deny_rules() -> impl Iterator<Item = String> {
     PROTECTED.iter().map(|path| format!("Edit(/{path})"))
 }
 
@@ -295,19 +305,16 @@ mod tests {
         }));
         add_deny_rules(&mut settings).unwrap();
         add_deny_rules(&mut settings).unwrap();
+        let mut want = vec![
+            "Read(./.env)".to_owned(),
+            "Edit(/.claude/ostinato-session)".to_owned(),
+            "Edit(/.claude/settings.local.json)".to_owned(),
+            "Edit(/.claude/settings.json)".to_owned(),
+        ];
+        want.extend(read_deny_rules());
         assert_eq!(
             serde_json::to_value(&settings).unwrap(),
-            json!({
-                "permissions": {
-                    "allow": ["Bash(ls)"],
-                    "deny": [
-                        "Read(./.env)",
-                        "Edit(/.claude/ostinato-session)",
-                        "Edit(/.claude/settings.local.json)",
-                        "Edit(/.claude/settings.json)"
-                    ]
-                }
-            })
+            json!({ "permissions": { "allow": ["Bash(ls)"], "deny": want } })
         );
         let mut bare = j(json!({}));
         add_deny_rules(&mut bare).unwrap();
@@ -319,12 +326,18 @@ mod tests {
         // .claude/commands, stays editable. The rules are built from the
         // marker the guard reads and the file the install writes.
         assert_eq!(
-            deny_rules().collect::<Vec<_>>(),
+            edit_deny_rules().collect::<Vec<_>>(),
             [
                 "Edit(/.claude/settings.local.json)",
                 "Edit(/.claude/ostinato-session)",
                 "Edit(/.claude/settings.json)"
             ]
+        );
+        assert_eq!(
+            deny_rules().collect::<Vec<_>>(),
+            edit_deny_rules()
+                .chain(read_deny_rules())
+                .collect::<Vec<_>>()
         );
         assert_eq!(MARKER, ".claude/ostinato-session");
         assert_eq!(PROTECTED, [LOCAL_SETTINGS, MARKER, ".claude/settings.json"]);

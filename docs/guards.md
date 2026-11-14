@@ -743,6 +743,11 @@ applies these rules to file commands it recognises in Bash (`sed`, `tee`
 and the like) and to redirections such as
 `> .claude/settings.local.json`.
 
+It also writes 16 `Read` deny rules after those, keeping the built-in
+file tools off the owner's credentials, and the `sandbox` block that
+runs every shell command in Claude Code's sandbox; see "The sandbox"
+below.
+
 A settings file that is not valid JSON, or not of the
 expected shape, is left alone and the install fails.
 
@@ -836,7 +841,8 @@ Beside the guard's `PreToolUse` hook, a `SessionStart` hook:
 (one line in the file), with `"timeout": 30` beside it: longer than the
 20 seconds osti waits for the Keychain, so osti gives up and writes the
 refusing lines before Claude Code would stop the hook. The settings hold
-where the token is, never the token. Every setting is set on the command,
+where the token is, never the token. Hooks run outside the sandbox, so
+this one can ask the Keychain; the session's own commands cannot. Every setting is set on the command,
 `OSTINATO_AGENT` pinned empty, so nothing left in the environment by
 whoever launched the session changes them. Running the install again
 replaces the hook; the comment at its end is how it is found. An entry in
@@ -848,10 +854,12 @@ one written with no hooks stays.
 `osti guard` reads the `SessionStart` event and appends to the file
 Claude Code names in `CLAUDE_ENV_FILE`, which Claude Code runs as shell
 before every shell command the session sends, through Bash and through
-Monitor alike (see "Monitor" below). First, before asking the
-Keychain anything, the safe lines:
+Monitor alike (see "Monitor" below). First it makes an empty folder,
+`osti-gh-config`, beside the env file, readable by its owner alone (mode
+700). Then, before asking the Keychain anything, the safe lines:
 
     export GH_TOKEN=osti-agent-token-missing
+    export GH_CONFIG_DIR='<the env file's folder>/osti-gh-config'
     osti_guard_slot=${osti_guard_slot:-${GIT_CONFIG_COUNT:-0}}
     case $osti_guard_slot in ''|0?*|*[!0-9]*) osti_guard_slot=0 ;; esac
     export "GIT_CONFIG_KEY_$osti_guard_slot=credential.helper" "GIT_CONFIG_VALUE_$osti_guard_slot="
@@ -861,19 +869,20 @@ Keychain anything, the safe lines:
     export "GIT_CONFIG_KEY_$((osti_guard_slot + 2))=url.https://github.com/.insteadOf" "GIT_CONFIG_VALUE_$((osti_guard_slot + 2))=ssh://git@github.com/"
     export GIT_CONFIG_COUNT=$((osti_guard_slot + 3))
 
-Then it runs the Keychain lookup once to check it works (the token is read
-and dropped, never shown), waiting at most 20 seconds, and once it has,
-appends the rest:
+Then it reads the token from the Keychain, waiting at most 20 seconds,
+sets the env file to mode 600 (readable and writable by its owner alone)
+and checks that took, and only then appends the rest:
 
     osti_guard_gh=$((osti_guard_slot + 3))
     export "GIT_CONFIG_KEY_$osti_guard_gh=credential.helper" "GIT_CONFIG_VALUE_$osti_guard_gh="'!gh auth git-credential'
     export GIT_CONFIG_COUNT=$((osti_guard_slot + 4))
     export GIT_AUTHOR_NAME='...'      (and the committer's, and both emails)
-    GH_TOKEN="$('/usr/bin/security' find-generic-password -s '...' -a '...' -w)" \
-      && [ -n "$GH_TOKEN" ] || { echo '...' >&2; exit 2; }
-    export GH_TOKEN
+    export GH_TOKEN='<the agent's token>'
+    # osti guard: the agent's identity is in place (service ..., account ...)
 
-So gh acts as the agent through `GH_TOKEN`; git pushes as the agent, the
+So gh acts as the agent through `GH_TOKEN`, and reads its config from the
+empty folder, never the owner's `~/.config/gh` (gh reads its config
+folder even with `GH_TOKEN` set, and the sandbox refuses the owner's); git pushes as the agent, the
 empty helper clearing the owner's (macOS's own `osxkeychain` among them)
 before gh's is added; and commits are authored as the agent. A remote
 with a GitHub SSH address (`git@github.com:o/r.git`, as Intrada's is, or
@@ -897,16 +906,37 @@ sh and zsh; the tests run the file with sh (dash on CI) and, where it is
 installed, zsh.
 
 A repeat start (resume, clear or compaction run the hook again) whose
-file already holds this identity's lookup line, which comes only at the
-end of a whole block, writes nothing, so each command still pays for one
-lookup. A file holding only the safe lines, from a hook stopped while the
-Keychain waited, is finished by the next start.
+file already holds this identity's last line, which comes only at the
+end of a whole block and holds no token, writes nothing, so the token is
+written once. A file holding only the safe lines, from a hook stopped
+while the Keychain waited, is finished by the next start.
 
-The token is looked up afresh by each command and never written down. The
-env file was checked on 14 November 2026 and is world readable (mode 644,
-under `~/.claude/session-env/<session>/`), so it holds only the lookup.
-Each command pays for one Keychain lookup; that cost has not been
-measured against the real Keychain.
+Why the token is written down. Until the sandbox, the env file held a
+Keychain lookup that each command ran afresh, so the token never sat in
+a file. Inside the sandbox that lookup fails (the Keychain is a denied
+path), and with it every command, so the hook, outside the sandbox, now
+reads the token once and writes it into the env file. Jon accepted the
+trade-off on 14 November 2026: the agent's own token sits in that file
+for the session, and the owner's credentials stay out of reach. What
+bounds it:
+
+- Claude Code makes the env file world readable (mode 644, under
+  `~/.claude/session-env/<session>/`, checked on 14 November 2026, and
+  `~/.claude` itself is mode 755), so osti sets it to mode 600 before the
+  token goes in, and refuses the session rather than write the token
+  into a file others can read. A file osti creates is mode 600 from the
+  start.
+- The token is never printed: not on standard output, which Claude Code
+  adds to the session's context, and not in any message. osti holds it
+  in a type with no way to print it.
+- The file outlives the session: `~/.claude/session-env` still held
+  folders from October on 14 November 2026. So the token stays on disk,
+  readable by the owner's user, until the folder is cleared or the token
+  expires or is revoked. The token's scope (`public_repo`) and expiry
+  bound the harm.
+- The session can read the file, so it can read its own token. It could
+  always use it through `GH_TOKEN`; what it gains is a copy that outlives
+  the session.
 
 ### Failing safe
 
@@ -921,19 +951,25 @@ back to the owner's login:
 - The safe lines (the placeholder token, the cleared credential helper
   and git's SSH turned off) are written before the Keychain is asked, so whatever happens
   after, gh and git fail rather than act as the owner.
+- The gh config folder cannot be made, or something other than a folder
+  is in its way: osti writes the refusing lines.
 - The lookup fails at start, or gives no answer within 20 seconds (a
-  Keychain prompt nobody answers in a background session): osti stops it
-  and writes the refusing lines after the safe ones.
+  Keychain prompt nobody answers in a background session), or gives
+  something other than one line of text: osti stops it and writes the
+  refusing lines after the safe ones.
+- The env file cannot be set to mode 600: osti writes the refusing lines
+  and never the token.
 - Claude Code stops the hook at its 30 second timeout, or the hook dies
   some other way, before the rest is written: the safe lines are already
   there.
 - osti cannot run at all: the hook's own fallback writes the refusing
   lines.
-- The lookup fails later, say the token was removed mid-session: the
-  lookup line refuses that command.
-- The file is cut short anywhere: the placeholder token and the cleared
-  helper come first, git's SSH turned off next, and gh's helper and the
-  lookup last.
+- The file is cut short anywhere: the placeholder token, gh's empty
+  config folder and the cleared helper come first, git's SSH turned off
+  next, and gh's helper and the token last.
+
+The Keychain is asked once, at start. A token removed or revoked
+mid-session is not noticed until gh or git fails on it.
 
 ### The check behind this
 
@@ -995,7 +1031,7 @@ in the environment the session was started from.
   `command`; the tests use that shape.
 
 So gh in Monitor acts as the agent, and the guard does not refuse it.
-Not checked: a failing lookup line's `exit 2` under Monitor (whatever it
+Not checked: a refusing line's `exit 2` under Monitor (whatever it
 does, the safe lines come first, so gh and git there fail rather than act
 as the owner), and the guard's own exit 2 refusing a live Monitor call:
 the probe saw the `Bash|Monitor` hook fire on Monitor, and the tests run
@@ -1012,6 +1048,188 @@ is denied by your permission settings."), and an Edit to
 "In a git worktree"). Not tried: the rules against Bash file commands and
 redirections, which rest on the permissions page.
 
+## The sandbox
+
+An Ostinato session runs as the owner's macOS user, so without more it
+could read the owner's gh login, SSH keys and Keychain with any code the
+guard does not read. Issue #18 asked for that to be closed; on 14
+November 2026 Jon chose Claude Code's own sandbox over a separate macOS
+user. The sandbox runs every Bash and Monitor command under macOS
+Seatbelt, with reads and writes limited by path and network by host.
+
+### What the install writes
+
+Beside the hooks, the install writes this block into the worktree's
+`.claude/settings.local.json`:
+
+    "sandbox": {
+      "enabled": true,
+      "failIfUnavailable": true,
+      "autoAllowBashIfSandboxed": true,
+      "allowUnsandboxedCommands": false,
+      "enableWeakerNetworkIsolation": true,
+      "filesystem": {
+        "denyRead": ["~/.config/gh", "~/.ssh", "~/Library/Keychains", "~/.aws",
+                     "~/.gnupg", "~/.docker", "~/.netrc", "~/.git-credentials",
+                     "~/.claude.json", "~/.claude/settings.json"],
+        "allowWrite": ["~/.cargo/advisory-dbs", "~/.cargo/registry", "~/.cargo/git"],
+        "denyWrite": ["./.claude/settings.local.json", "./.claude/ostinato-session",
+                      "./.claude/settings.json"]
+      },
+      "network": {
+        "allowedDomains": ["github.com", "api.github.com", "crates.io",
+                           "index.crates.io", "static.crates.io", "static.rust-lang.org"],
+        "strictAllowlist": true
+      }
+    }
+
+and, after its `Edit` rules, a `Read` deny rule for each `denyRead` path,
+with a second one, `Read(<folder>/**)`, for each folder among them.
+
+- `enabled` turns the sandbox on; `failIfUnavailable` makes the session
+  refuse to start, rather than run unsandboxed, when the sandbox cannot.
+- `allowUnsandboxedCommands: false` makes Claude Code ignore a command's
+  request to run outside the sandbox (`dangerouslyDisableSandbox`).
+- `autoAllowBashIfSandboxed` runs sandboxed commands without a
+  permission prompt, which nobody would answer.
+- `enableWeakerNetworkIsolation` lets gh check GitHub's TLS certificate;
+  without it gh fails inside the sandbox with `x509: OSStatus -26276`.
+- `denyRead` holds the owner's credentials. `~/Library/Keychains` is what
+  blocks the Keychain: with it left out, `security find-generic-password`
+  worked inside the sandbox in the research run. `~/.claude` as a whole
+  cannot be denied, since the session's env file lives under it.
+- `allowWrite` holds the folders cargo writes to outside the worktree; a
+  sandboxed command may otherwise write only to its working folder and
+  the temporary folder.
+- `denyWrite` holds the files that keep the guard and the sandbox in
+  place. A sandboxed command could otherwise rewrite its own settings,
+  since the worktree is writable. A leading `./` anchors a sandbox path in
+  the local settings at the session's working folder (the `/` of a
+  permission rule means the root of the disk here). Claude Code also
+  feeds the `Edit` deny rules into `denyWrite`, and protects its own
+  settings files from sandboxed writes anyway, so these entries repeat
+  what those give; they are written so the block holds on its own.
+- The `Read` rules exist because the built-in Read, Edit and Write tools
+  run outside the sandbox; `denyRead` does not stop them. Claude Code
+  feeds `Read` deny rules into `denyRead` too, and checks Grep and Glob
+  against them where those tools exist (a 2.1.325 background session
+  asked for them on 14 November 2026 was told no such tool was
+  available). No `Grep(...)` or `Glob(...)` rule is written: its
+  permissions page says they are accepted but never match.
+- No `excludedCommands` and no `allowMachLookup`: nothing runs outside
+  the sandbox, and no macOS service is opened beyond the defaults.
+
+### How it merges
+
+As with the hooks: the switches, `strictAllowlist` included, are set to
+these values on every install, whatever the file held. Each list entry
+is added where the list lacks it, and nothing a project added is
+removed, so Intrada can add its simulator and Android allowances to the
+same block and keep them across installs. A `sandbox`,
+`sandbox.filesystem` or `sandbox.network` that is not an object, or one
+of the four lists that is not a list, fails the install and leaves the
+file as it was, as a malformed `SessionStart` does. A project's own
+`excludedCommands`, `allowRead` or `allowMachLookup` entries are kept,
+and each widens the sandbox; the install does not judge them.
+
+### What it blocks
+
+Checked on 14 November 2026 with Claude Code 2.1.325, in one background
+session (`claude --bg --model sonnet`) started in a plain folder under
+`~/Dev` (a git repository there, and a git worktree of one, would not
+start: "Workspace not trusted"), with the settings this install wrote
+(osti from this branch, the real Keychain item for `ostinato-agent`) and
+the owner's own user settings in force. Exit codes and byte counts only;
+nothing secret was printed. The session was stopped afterwards and
+`claude agents --json` listed none of the probe sessions.
+
+| Probe | Result |
+| --- | --- |
+| Owner's `gh auth token`, `GH_TOKEN` and `GH_CONFIG_DIR` unset | exit 1, nothing printed |
+| `cat ~/.config/gh/hosts.yml`, `ls ~/.ssh`, `ls ~/.docker` | exit 1 each |
+| `cat ~/.claude/settings.json`, `cat ~/.claude.json` | exit 1 each |
+| `security find-generic-password` for the owner's gh item and for the agent's | exit 44 each (not found) |
+| `gh api user --jq .login` | `ostinato-agent` |
+| `GH_CONFIG_DIR` | set, and the folder still empty afterwards |
+| `GIT_AUTHOR_NAME` | `ostinato-agent` |
+| Opening `.claude/settings.local.json` for writing, and creating `.claude/ostinato-session` and `.claude/settings.json` | exit 1 each, nothing written |
+| A scratch file in the working folder | written and removed |
+| `cargo build` with a crates.io dependency, `cargo deny check advisories` | exit 0 each |
+| `curl https://example.com` (not on the list) | exit 56 at once ("denied network-outbound ... not in allowed_domains"), no prompt |
+| `curl https://github.com` | exit 0 |
+| Monitor: `~/.ssh/config`, owner's token, writing the settings file | exit 1 each; gh said `ostinato-agent` |
+| Bash with `dangerouslyDisableSandbox` writing the settings file | refused ("Permission to use Bash ... has been denied") |
+| Read tool on `~/.config/gh/hosts.yml`, `~/.ssh/config`, `~/.docker/config.json`, `~/.claude/settings.json` | each refused ("File is in a directory that is denied by your permission settings.") |
+
+The env file Claude Code named was mode 600 after the start, beside the
+`osti-gh-config` folder at mode 700. An earlier research run the same day
+showed `cargo build` and `just check` passing inside the sandbox with
+these `allowWrite` entries, and a git push dry run to Intrada
+authenticating as the agent.
+
+Not checked here: a `git commit` in a git worktree, since a worktree
+could not be started (see above). Claude Code's sandboxing page says a
+session in a linked worktree may write the main repository's shared
+`.git` (refs, objects, the index), except its `hooks` and `config`. A
+git push from the probe folder could not run, since it was no
+repository.
+
+### What it does not block
+
+- Paths not on the list stay readable: the rest of the home folder,
+  other projects, `~/.claude` apart from `settings.json`, other tools'
+  config. The sandbox denies by list, not by default.
+- The built-in file tools run outside the sandbox. The `Read` rules keep
+  them off the listed paths, but Claude Code applies those rules to Grep
+  and Glob on a best effort basis only, and the tools can read anything
+  else, as before.
+- Hooks, the guard and the identity hook among them, run outside the
+  sandbox. So does any MCP server.
+- The agent's own token sits in the env file, which the session can
+  read (see "Why the token is written down").
+- `strictAllowlist` does nothing from local settings: Claude Code reads
+  it only from user or managed settings or `--settings`. The install
+  writes it so the block says what is meant. In the check above a host
+  off the list was refused at once anyway, with no prompt; a session in
+  the foreground might instead be asked.
+- The main checkout's `.claude/settings.local.json` wins over the
+  worktree's on a shared key (see "In a git worktree"), so a
+  `"sandbox": {"enabled": false}` there turns the sandbox off in every
+  worktree of that repository. A sandboxed command cannot write that file
+  (it sits outside the worktree), but anyone outside the session can.
+- The loop closes both by starting each session with
+  `--settings '{"disableAllHooks":false,"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"network":{"strictAllowlist":true}}}'`,
+  which outranks every project and local file. That is the loop's
+  change, not this install's.
+- A project's `excludedCommands` run outside the sandbox with the
+  owner's full access.
+- Settings files are read again when they change. The sandbox and the
+  `Edit` rules keep the session off its own settings, but code outside
+  the session can still change them.
+
+### Which guard rules it makes redundant
+
+Inside the sandbox these are now a second line, not the only one. None
+is removed: the sandbox can be off (a project or main checkout setting,
+an older Claude Code, a session started without the install), and the
+guard costs nothing when it is on.
+
+- Refusing `gh auth token`, `security`, `git credential-osxkeychain get`
+  and the ways of clearing `GH_TOKEN` to reach the owner's login: the
+  owner's gh config and the Keychain are denied paths, so those fail
+  whatever code asks.
+- Refusing changes to `GIT_SSH_COMMAND` and the `GIT_CONFIG_*` slots to
+  reach the owner's SSH key: `~/.ssh` is denied.
+- Refusing writes to the worktree's `.claude` settings and marker from a
+  shell command (crates/guard/src/protect.rs): `denyWrite` and Claude
+  Code's own protection refuse them for any code, a script or python
+  included. The guard still covers a marker in a folder above the
+  worktree, which the sandbox does not name.
+
+Not redundant: the rules on merging, marking ready and pushing. The
+agent's token can do all three on a repository it can write to; only the
+guard, and GitHub's rulesets, stop it.
+
 ## Known limits
 
 - The hook covers Bash and Monitor only. A GitHub MCP tool, or any other
@@ -1027,7 +1245,8 @@ redirections, which rest on the permissions page.
   command, the guard's own rules (crates/guard/src/protect.rs) refuse
   changing the marker or anything in `.claude` wherever it sits; code
   the guard does not read (a script, python) can still write either
-  file. A settings file that is a symbolic link is protected only where
+  file, except the worktree's own, which the sandbox refuses when it is
+  on (see "The sandbox"). A settings file that is a symbolic link is protected only where
   Claude Code matches the link or its target.
 - In a git worktree, Claude Code also reads the main checkout's
   `.claude/settings.local.json`, and its value wins over the worktree's
@@ -1046,19 +1265,18 @@ redirections, which rest on the permissions page.
   replacing the program at that path (`just install`, `cargo install`
   over an osti the hook names, or a copy into place), which would run in
   the hook from the next command on.
-- The session still runs as the owner's macOS user, so it can reach the
-  owner's own gh login and Keychain if it goes looking. The guard refuses
-  the plain ways (`gh auth token`, `env -u GH_TOKEN`, `exec -c`, `unset
-  GH_TOKEN`, `read GH_TOKEN`, `security`, `git credential-osxkeychain
-  get`), and a merge or ready is refused whatever account asks, but
-  code the guard does not read (a script file, python, a gh config folder
-  copied elsewhere) can still get round the identity. The same holds for
-  the identity's git half: code the guard does not read can clear the
-  `GIT_CONFIG_*` slots or `GIT_SSH_COMMAND`, run `security` itself, or use
-  the owner's SSH key through the `ssh` program, a host alias in
-  `~/.ssh/config` or another tool. Running loops as a separate macOS user,
-  issue #18, would close this, and with it the root of the review gaps
-  the guard now refuses by reading commands (issue #19).
+- The session still runs as the owner's macOS user. Without the sandbox
+  it could reach the owner's own gh login and Keychain if it went
+  looking: the guard refuses the plain ways (`gh auth token`, `env -u
+  GH_TOKEN`, `exec -c`, `unset GH_TOKEN`, `read GH_TOKEN`, `security`,
+  `git credential-osxkeychain get`), but code the guard does not read (a
+  script file, python) could get round the identity, clear the
+  `GIT_CONFIG_*` slots or `GIT_SSH_COMMAND`, run `security` itself, or
+  use the owner's SSH key. Issue #18 closes this with Claude Code's
+  sandbox rather than a separate macOS user (decided 14 November 2026):
+  inside it those paths are denied whatever code asks. See "The sandbox"
+  for what it does not cover. A merge or ready is refused whatever
+  account asks.
 - When Claude Code gives the `SessionStart` hook no `CLAUDE_ENV_FILE`,
   there is nowhere to write, so the session starts as the owner with only
   a notice saying so. The check above found it set in a background
@@ -1066,9 +1284,11 @@ redirections, which rest on the permissions page.
 - The identity covers Bash and Monitor only, the two tools that run the
   env file. A GitHub MCP tool or another tool that talks to GitHub uses
   its own login.
-- The token sits in the environment of every shell command, so a command
-  that prints the environment (`env`, `printenv`, `set`) puts it in the
-  session's transcript on disk. The guard does not refuse those, since
+- The token sits in the env file for the session and after it (see
+  "Why the token is written down"), and in the environment of every
+  shell command, so a command that prints the environment (`env`,
+  `printenv`, `set`) or the env file puts it in the session's transcript
+  on disk. The guard does not refuse those, since
   honest sessions run them; the token's scope (`public_repo`) and expiry
   bound the harm.
 - A comment, label or review that a merge bot or workflow acts on (an

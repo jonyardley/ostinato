@@ -12,6 +12,7 @@ mod json;
 mod programs;
 mod protect;
 mod rules;
+mod sandbox;
 mod shell;
 
 use std::ffi::OsString;

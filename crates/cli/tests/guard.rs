@@ -450,16 +450,9 @@ fn install_writes_the_hook_once_and_keeps_other_settings() -> TestResult {
     let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
     assert_eq!(settings["permissions"]["allow"][0], "Bash(ls)");
     // The session's file tools may not change the hook's settings, the
-    // marker or the project settings, and only those: written once, however
-    // often the install runs.
-    assert_eq!(
-        settings["permissions"]["deny"],
-        serde_json::json!([
-            "Edit(/.claude/settings.local.json)",
-            "Edit(/.claude/ostinato-session)",
-            "Edit(/.claude/settings.json)"
-        ])
-    );
+    // marker or the project settings, and only those, nor read the owner's
+    // credentials: written once, however often the install runs.
+    assert_eq!(settings["permissions"]["deny"], deny_rules());
     // Hooks are switched on here, where the project settings cannot turn
     // them off.
     assert_eq!(settings["disableAllHooks"], false);
@@ -551,6 +544,226 @@ fn install_leaves_a_broken_settings_file_alone() -> TestResult {
         &named,
     )?;
     assert_ne!(out.status.code(), Some(0));
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Every deny rule the install writes, in order: the `Edit` rules for the
+/// files that keep the guard in place, then the `Read` rules for the
+/// owner's credentials, a folder's contents as well as the folder.
+fn deny_rules() -> serde_json::Value {
+    serde_json::json!([
+        "Edit(/.claude/settings.local.json)",
+        "Edit(/.claude/ostinato-session)",
+        "Edit(/.claude/settings.json)",
+        "Read(~/.config/gh)",
+        "Read(~/.config/gh/**)",
+        "Read(~/.ssh)",
+        "Read(~/.ssh/**)",
+        "Read(~/Library/Keychains)",
+        "Read(~/Library/Keychains/**)",
+        "Read(~/.aws)",
+        "Read(~/.aws/**)",
+        "Read(~/.gnupg)",
+        "Read(~/.gnupg/**)",
+        "Read(~/.docker)",
+        "Read(~/.docker/**)",
+        "Read(~/.netrc)",
+        "Read(~/.git-credentials)",
+        "Read(~/.claude.json)",
+        "Read(~/.claude/settings.json)"
+    ])
+}
+
+/// The sandbox block an install writes into a file that had none.
+fn sandbox_block() -> serde_json::Value {
+    serde_json::json!({
+        "enabled": true,
+        "failIfUnavailable": true,
+        "autoAllowBashIfSandboxed": true,
+        "allowUnsandboxedCommands": false,
+        "enableWeakerNetworkIsolation": true,
+        "filesystem": {
+            "denyRead": [
+                "~/.config/gh", "~/.ssh", "~/Library/Keychains", "~/.aws", "~/.gnupg",
+                "~/.docker", "~/.netrc", "~/.git-credentials", "~/.claude.json",
+                "~/.claude/settings.json"
+            ],
+            "allowWrite": ["~/.cargo/advisory-dbs", "~/.cargo/registry", "~/.cargo/git"],
+            "denyWrite": [
+                "./.claude/settings.local.json",
+                "./.claude/ostinato-session",
+                "./.claude/settings.json"
+            ]
+        },
+        "network": {
+            "allowedDomains": [
+                "github.com", "api.github.com", "crates.io", "index.crates.io",
+                "static.crates.io", "static.rust-lang.org"
+            ],
+            "strictAllowlist": true
+        }
+    })
+}
+
+/// Installs into `dir` with no agent account and returns the settings.
+fn install_plain(dir: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
+    let worktree = dir.to_string_lossy().into_owned();
+    let out = osti(
+        &["guard", "install", "--worktree", &worktree],
+        "",
+        dir,
+        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+    )?;
+    if out.status.code() != Some(0) {
+        return Err(format!("install failed: {}", String::from_utf8_lossy(&out.stderr)).into());
+    }
+    let text = std::fs::read_to_string(dir.join(".claude/settings.local.json"))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+#[test]
+fn install_turns_the_sandbox_on_and_protects_its_settings() -> TestResult {
+    let dir = scratch("sandbox")?;
+    install_plain(&dir)?;
+    let settings = install_plain(&dir)?;
+    // Every switch, list and host, written once however often the install
+    // runs, with no command let out of the sandbox.
+    assert_eq!(settings["sandbox"], sandbox_block());
+    assert!(settings["sandbox"].get("excludedCommands").is_none());
+    // A sandboxed command may not write the files that keep the guard and
+    // the sandbox in place, nor may the file tools change them or read the
+    // owner's credentials.
+    assert_eq!(settings["permissions"]["deny"], deny_rules());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_sets_the_switches_and_keeps_a_projects_sandbox_entries() -> TestResult {
+    let dir = scratch("sandbox-merge")?;
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    let file = dir.join(".claude/settings.local.json");
+    // What a project such as Intrada adds for its simulators, with every
+    // switch turned the other way.
+    std::fs::write(
+        &file,
+        serde_json::json!({
+            "sandbox": {
+                "enabled": false,
+                "failIfUnavailable": false,
+                "autoAllowBashIfSandboxed": false,
+                "allowUnsandboxedCommands": true,
+                "enableWeakerNetworkIsolation": false,
+                "excludedCommands": ["docker *"],
+                "filesystem": {
+                    "allowWrite": ["~/Library/Developer/CoreSimulator", "~/.cargo/git"],
+                    "denyRead": ["~/secrets"]
+                },
+                "network": {
+                    "allowedDomains": ["dl.google.com"],
+                    "allowMachLookup": ["com.apple.CoreSimulator.CoreSimulatorService"],
+                    "strictAllowlist": false
+                }
+            },
+            "permissions": { "deny": ["Read(~/secrets)"] }
+        })
+        .to_string(),
+    )?;
+    install_plain(&dir)?;
+    let settings = install_plain(&dir)?;
+    let sandbox = &settings["sandbox"];
+    for (key, value) in [
+        ("enabled", true),
+        ("failIfUnavailable", true),
+        ("autoAllowBashIfSandboxed", true),
+        ("allowUnsandboxedCommands", false),
+        ("enableWeakerNetworkIsolation", true),
+    ] {
+        assert_eq!(sandbox[key], value, "{key}");
+    }
+    assert_eq!(sandbox["network"]["strictAllowlist"], true);
+    // The project's entries stay, first and once; the install's follow,
+    // none twice.
+    assert_eq!(sandbox["excludedCommands"], serde_json::json!(["docker *"]));
+    assert_eq!(
+        sandbox["network"]["allowMachLookup"],
+        serde_json::json!(["com.apple.CoreSimulator.CoreSimulatorService"])
+    );
+    let block = sandbox_block();
+    let with = |first: &[&str], part: &str, list: &str| -> serde_json::Value {
+        let mut want: Vec<serde_json::Value> = first.iter().map(|s| (*s).into()).collect();
+        for item in block[part][list].as_array().into_iter().flatten() {
+            if !want.contains(item) {
+                want.push(item.clone());
+            }
+        }
+        serde_json::Value::Array(want)
+    };
+    assert_eq!(
+        sandbox["filesystem"]["allowWrite"],
+        with(
+            &["~/Library/Developer/CoreSimulator", "~/.cargo/git"],
+            "filesystem",
+            "allowWrite"
+        )
+    );
+    assert_eq!(
+        sandbox["filesystem"]["denyRead"],
+        with(&["~/secrets"], "filesystem", "denyRead")
+    );
+    assert_eq!(
+        sandbox["filesystem"]["denyWrite"],
+        block["filesystem"]["denyWrite"]
+    );
+    assert_eq!(
+        sandbox["network"]["allowedDomains"],
+        with(&["dl.google.com"], "network", "allowedDomains")
+    );
+    let mut deny = vec![serde_json::Value::from("Read(~/secrets)")];
+    deny.extend(deny_rules().as_array().into_iter().flatten().cloned());
+    assert_eq!(
+        settings["permissions"]["deny"],
+        serde_json::Value::Array(deny)
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_leaves_a_sandbox_block_of_an_odd_shape_alone() -> TestResult {
+    let dir = scratch("sandbox-odd")?;
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    let file = dir.join(".claude/settings.local.json");
+    let worktree = dir.to_string_lossy().into_owned();
+    for (bad, said) in [
+        (r#"{"sandbox":true}"#, "sandbox that is not a JSON object"),
+        (
+            r#"{"sandbox":{"enabled":false,"filesystem":[]}}"#,
+            "sandbox.filesystem that is not a JSON object",
+        ),
+        (
+            r#"{"sandbox":{"network":{"allowedDomains":"github.com"}}}"#,
+            "sandbox.network.allowedDomains that is not a list",
+        ),
+        (
+            r#"{"sandbox":{"filesystem":{"denyWrite":{}}}}"#,
+            "sandbox.filesystem.denyWrite that is not a list",
+        ),
+    ] {
+        std::fs::write(&file, bad)?;
+        let out = osti(
+            &["guard", "install", "--worktree", &worktree],
+            "",
+            &dir,
+            &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+        )?;
+        assert_ne!(out.status.code(), Some(0), "{bad}");
+        let stderr = String::from_utf8(out.stderr)?;
+        assert!(stderr.contains(said), "{bad}: {stderr}");
+        // Nothing at all is written, the hooks included.
+        assert_eq!(std::fs::read_to_string(&file)?, bad);
+    }
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -1825,9 +2038,28 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
     // Standard output lands in the session's context, so nothing goes there.
     assert_eq!(String::from_utf8(out.stdout)?, "");
     assert!(!said.contains(FAKE_TOKEN));
-    // The token is looked up by each command, never written down.
+    // The token is written once, into a file only its owner can read, and
+    // no line asks the Keychain, which a sandboxed command cannot.
     let lines = std::fs::read_to_string(&env_file)?;
-    assert!(!lines.contains(FAKE_TOKEN), "{lines}");
+    assert_eq!(
+        lines
+            .matches(&format!("export GH_TOKEN='{FAKE_TOKEN}'"))
+            .count(),
+        1,
+        "{lines}"
+    );
+    assert_eq!(lines.matches(FAKE_TOKEN).count(), 1, "{lines}");
+    assert!(!lines.contains("find-generic-password"), "{lines}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&env_file)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+    // gh reads an empty config folder of the session's own, never the
+    // owner's login.
+    let gh_config = dir.join("osti-gh-config");
+    assert!(gh_config.is_dir());
+    assert_eq!(std::fs::read_dir(&gh_config)?.count(), 0);
 
     // A command run after the file acts as the agent.
     let out = after_env(
@@ -1849,6 +2081,8 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
         )),
         "{got}"
     );
+    let out = after_env(&env_file, "printf '%s' \"$GH_CONFIG_DIR\"", &dir)?;
+    assert_eq!(String::from_utf8(out.stdout)?, gh_config.to_string_lossy());
     // Helpers set on the machine (macOS's own osxkeychain, the owner's
     // ~/.gitconfig) come first; the empty one clears them, so git asks only
     // gh, which answers with GH_TOKEN.
@@ -1897,13 +2131,12 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
         assert!(said.contains("git over SSH is off"), "{shell}: {said}");
     }
 
-    // When the lookup stops working mid-session, each command is refused
-    // rather than run with no token.
+    // The Keychain is asked once, at start, never by a command: one that
+    // fails mid-session changes nothing for the session.
     std::fs::write(dir.join("fail"), "")?;
-    let out = after_env(&env_file, "touch ran", &dir)?;
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8(out.stderr)?.contains("could not read the agent's GitHub token"));
-    assert!(!dir.join("ran").exists());
+    let out = after_env(&env_file, "printf '%s' \"$GH_TOKEN\"", &dir)?;
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stdout)?, FAKE_TOKEN);
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -1929,7 +2162,8 @@ fn the_safe_lines_are_written_before_the_keychain_is_asked() -> TestResult {
     // as the owner, and the launcher's own slot survives.
     let snapshot = dir.join("snapshot.sh");
     let held = std::fs::read_to_string(&snapshot)?;
-    assert!(!held.contains("find-generic-password"), "{held}");
+    assert!(!held.contains(FAKE_TOKEN), "{held}");
+    assert!(held.contains("export GH_CONFIG_DIR="), "{held}");
     let seen = seen_after("sh", &snapshot, &dir)?;
     let (token, rest) = seen.split_once('#').ok_or("no token part")?;
     let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
@@ -1975,12 +2209,12 @@ fn a_repeat_start_adds_no_second_identity_block() -> TestResult {
     let first = std::fs::read_to_string(&env_file)?;
 
     // Resume, clear and compaction run the hook again on the same file:
-    // nothing is added, so each command still pays for one lookup.
+    // nothing is added, so the token is written once.
     let out = run_start(&command, &dir, Some(&env_file), &[])?;
     assert_eq!(out.status.code(), Some(0));
     let again = std::fs::read_to_string(&env_file)?;
     assert_eq!(again, first);
-    assert_eq!(again.matches("find-generic-password").count(), 1);
+    assert_eq!(again.matches(FAKE_TOKEN).count(), 1);
     let seen = seen_after("sh", &env_file, &dir)?;
     // The machine's own git settings come before the launcher's slot
     // (GitHub's runners set safe.directory to *), so only the end of each
@@ -2011,6 +2245,7 @@ fn a_failed_lookup_at_start_refuses_every_command() -> TestResult {
         said.contains("could not be found") && said.contains("refused"),
         "{said}"
     );
+    assert!(!std::fs::read_to_string(&env_file)?.contains(FAKE_TOKEN));
 
     // Even with the Keychain working again, the session stays refused: it
     // was never given the identity.
