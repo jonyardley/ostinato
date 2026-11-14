@@ -108,18 +108,25 @@ session started in the worktree, with `--setting-sources project,local`
 it needed (`--tools`), and permissions checked as usual. The worktree's
 own local file held a `PreToolUse` hook on `Bash|Monitor` that recorded
 each event and refused any command holding a probe word, the three deny
-rules the install writes, and allow rules for the file tools. Evidence was
-read from disk: the hook's record and the files each step left.
+rules the install writes, and allow rules for the file tools. Every
+`disableAllHooks` value was in place before the session started; a change
+made while a session runs, which is how a session would turn the guard
+off, was not tried. What a hook did, and which files a step left or did
+not, was read from disk (the hook's record and the folder); the refusal
+messages quoted below are the sessions' own account.
 
 - The worktree's own local file is read: its hook ran on every Bash
   command and refused the one holding the probe word, and its deny rules
   applied at the worktree. Write on `.claude/ostinato-session` and on
   `.claude/settings.json`, and Edit on `.claude/settings.local.json`, were
   refused ("File is in a directory that is denied by your permission
-  settings."). A Write to `.claude/commands/probe.md` was not refused by
-  them, but was not let through either: a write under `.claude` needs a
-  permission that a `-p` session cannot ask for. The earlier check, in a
-  plain folder, saw such an edit go through.
+  settings."), and none of those files was written. A Write to
+  `.claude/commands/probe.md` was not written either, with a different
+  message (the permission was not granted yet) despite the allow rule for
+  Write; the cause was not looked into. So this check did not show
+  `.claude/commands` staying editable under the three rules; that rests on
+  each rule naming one exact file, and on the earlier check, in a plain
+  folder with the first two rules, which saw such an edit go through.
 - The main checkout's local file is read too: a hook in it ran on the
   worktree session's Bash command, as well as the worktree's.
 - The main checkout's file wins on a shared key: with `disableAllHooks:
@@ -996,8 +1003,8 @@ the written hook on a Monitor event, but no live Monitor call was
 refused.
 
 A second throwaway session the same day checked the deny rules, with the
-two rules above in its local settings and Edit and Write allowed. Write
-and Edit on `.claude/ostinato-session` and Write on
+first two rules above in its local settings and Edit and Write allowed.
+Write and Edit on `.claude/ostinato-session` and Write on
 `.claude/settings.local.json` were refused ("File is in a directory that
 is denied by your permission settings."), and an Edit to
 `.claude/commands/probe.md` beside them went through. The Edit tool on
