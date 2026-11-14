@@ -1,21 +1,51 @@
-# Ostinato build plan
+# Ostinato plan
 
-The lane table and ownership map from the build plan page
-(https://claude.ai/artifact/3kLXKJ5MDWt36cbbJdZ8EB), which stays the source
-of truth, plus the foundation's additions to the map listed below it. The
-command is `osti`; the project, crates and repo stay Ostinato.
+This file is the source of truth for the plan across Ostinato, Intrada and
+the Cockpit. The original build plan page
+(https://claude.ai/artifact/3kLXKJ5MDWt36cbbJdZ8EB) is kept as history and
+links here. The command is `osti`; the project, crates and repo stay
+Ostinato.
+
+## The board is the live view
+
+The Build order board (https://github.com/users/jonyardley/projects/3) is
+this plan's live view. Every piece of work in any of the three repos that
+the plan depends on is a card there, with its order and what it waits on.
+This file holds the lanes, the ownership map and the reasons; the board
+holds the current state.
+
+Each repo owns its own code and issues. Ostinato never edits Intrada or the
+Cockpit: work for them is filed as an issue in that repo and built by its
+own sessions.
 
 ## Lanes
 
 | Lane | What it does | Model | Waits on | Issue |
 | --- | --- | --- | --- | --- |
-| 0. Foundation | Repo, rules, CI, hooks, and every crate and command as a stub | Opus, medium | Nothing | This pull request |
-| A. Record and write | The record format, reading and writing lines, `osti write`, `osti check`, posting the issue note | Opus, high | Foundation merged | #1 |
-| B. Pricing | Pricing one session from its chat log, subagents included, `osti price` | Sonnet, high | Foundation merged | #2 |
-| C. Guards | The hook a session runs before each command, `osti guard` | Opus, medium | Foundation merged | #3 |
-| D. Intrada adopts it | Rename the crew loop to Ostinato and write the record | Opus, high, an Intrada session | A, B and C merged; Intrada #2829 merged | Filed in Intrada |
-| E. The Ostinato card | Show a run on its workspace's card | Opus, high, a Cockpit session | A merged; the Needs you waits work merged | Filed in the Cockpit |
+| 0. Foundation | Repo, rules, CI, hooks, and every crate and command as a stub | Opus, medium | Nothing | Merged |
+| A. Record and write | The record format, reading and writing lines, `osti write`, `osti check`, posting the issue note | Opus, high | Foundation merged | #1, merged |
+| B. Pricing | Pricing one session from its chat log, subagents included, `osti price` | Sonnet, high | Foundation merged | #2, merged |
+| C. Guards | The hook a session runs before each command, `osti guard` | Opus, medium | Foundation merged | #3, merged |
+| D. Intrada adopts it | Rename the crew loop to Ostinato and write the record | Opus, high, an Intrada session | A, B and C merged; jonyardley/intrada#2821 merged; #24 merged | jonyardley/intrada#2854 |
+| E. The Ostinato card | Show a run on its workspace's card, as the Details tab in the agents panel | Opus, high, a Cockpit session | A merged; the Needs you waits work merged; for the per cycle ledger, a real run from lane D and #20 | The Cockpit's Details tab epic, jonyardley/cmux-cockpit#400 |
 | F. Weekly report | `osti report`, trends across the records | Sonnet, medium; Opus, high to review | Weeks of records | #4 |
+
+Each lane's pull request gets a high level code review from a fresh Opus
+agent (high effort) before it goes ready; a fix round goes to another fresh
+agent.
+
+## Identity work
+
+Decided after the build plan page was written. Loop sessions run as the
+owner's macOS user, so reading commands in the guard can only ever be a
+backstop (#11). The real lock sits on GitHub's side and on the machine.
+
+| Work | What it does | Waits on |
+| --- | --- | --- |
+| #11 | Loop sessions act through a GitHub identity (the machine account ostinato-agent) that can push branches, open draft pull requests and comment, but cannot merge | The first real run of jonyardley/intrada#2854 |
+| #16 | `osti guard install` hands a session that identity and nothing else does | The first real run of jonyardley/intrada#2854 |
+| #18 | Loops run as a separate Mac user with no access to Jon's logins | Jon's decision on the plan |
+| #19 | Closed the gaps the review of #16's change found | Done |
 
 Each lane's pull request gets a high level code review from a fresh Opus
 agent (high effort) before it goes ready; a fix round goes to another fresh
