@@ -26,7 +26,7 @@
 //! command mentions gh and ready or merge, anything that could hide what
 //! runs is refused rather than guessed at: command substitution,
 //! backticks, subshells, process substitution, a heredoc that expands,
-//! every place bash reads arithmetic (`((`, `[[`, `$[`, array subscripts,
+//! the common places bash reads arithmetic (`((`, `[[`, `$[`, subscripts,
 //! `${v:x}`, `${!y}`, `declare` and its kin), which can run a
 //! substitution a variable holds,
 //! bash's `$"..."` quoting, text holding `$(` or a backtick, a wrapper
@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use ostinato_guard::{HEADERS, LEADING_RESERVED, Word, parse};
+use ostinato_guard::{HEADERS, LEADING_RESERVED, Word, is_wrapper, parse};
 use serde_json::Value;
 
 use crate::pr_body;
@@ -58,12 +58,6 @@ pub const PREFIX: &str = "Blocked by the gh pr ready hook (ostinato-repo-tools r
 
 /// The repo this hook guards, as owner and name.
 const THIS_REPO: (&str, &str) = ("jonyardley", "ostinato");
-
-/// Commands the hook counts as wrappers on top of the guard's list
-/// ([`ostinato_guard::WRAPPERS`]): bash's `let` evaluates its arguments as
-/// arithmetic, which runs any substitution a variable's value holds, as in
-/// `x='a[$(cmd)]'; let x`.
-const EXTRA_WRAPPERS: &[&str] = &["let"];
 
 /// The Claude Code tools that run a shell command given as
 /// `tool_input.command`: Bash, and Monitor, which runs its command in the
@@ -194,12 +188,6 @@ fn is_assignment(text: &str) -> bool {
         .unwrap_or(rest.len());
     let tail = rest.get(name_end..).unwrap_or_default();
     tail.starts_with('=') || tail.starts_with("+=")
-}
-
-/// A command that runs another command: the guard's wrappers and the
-/// hook's extras.
-fn is_wrapper(name: &str) -> bool {
-    ostinato_guard::is_wrapper(name) || EXTRA_WRAPPERS.contains(&name)
 }
 
 /// gh's arguments split into positional words, flag words, and the value
@@ -476,6 +464,12 @@ fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, R
     if !(gh || expands || patterns) {
         return Ok(None);
     }
+    // The reader refuses a quote, backslash or backtick inside `((` or
+    // `$((`; on a line already known to mention gh and ready or merge,
+    // the text checks come first, so the reason names the arithmetic.
+    if gh && strict {
+        hidden_text(command)?;
+    }
     // A command that expands anything or holds a pattern is always read,
     // since either can hide gh or ready; one the reader cannot follow is
     // refused.
@@ -522,33 +516,52 @@ fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, R
 /// In a command that mentions gh and ready or merge, refuses what could
 /// run a command the reader does not see.
 fn hidden(command: &str, parsed: &ostinato_guard::Parsed) -> Result<(), Refusal> {
-    let refuse = |what: &str| {
-        Err(Refusal::new(format!(
-            "the command mentions gh and ready or merge and uses {what}, so the hook cannot \
-             tell what runs. Run gh directly, and pass long text by file (--body-file, git \
-             commit -F)."
-        )))
-    };
-    // The guard's reader reads `((...))` and `$((...))` as arithmetic and
-    // looks no further inside, but zsh runs `((cmd))` as nested subshells,
-    // and bash runs a substitution held in a variable that arithmetic
-    // reads, as in `x='a[$(cmd)]'; (( x ))`. `[[` reads variables as
-    // arithmetic too, as in `[[ x -eq 1 ]]`.
+    let refuse = |what: &str| Err(hidden_refusal(what));
+    hidden_text(command)?;
+    if let Some(what) = parsed.indirect.first() {
+        return refuse(what);
+    }
+    hidden_words(command, parsed)
+}
+
+fn hidden_refusal(what: &str) -> Refusal {
+    Refusal::new(format!(
+        "the command mentions gh and ready or merge and uses {what}, so the hook cannot \
+         tell what runs. Run gh directly, and pass long text by file (--body-file, git \
+         commit -F)."
+    ))
+}
+
+/// The part of [`hidden`] that reads only the command's text, run before
+/// the command is read as well.
+fn hidden_text(command: &str) -> Result<(), Refusal> {
+    let refuse = |what: &str| Err(hidden_refusal(what));
+    // bash runs a substitution held in a variable that arithmetic reads,
+    // as in `x='a[$(cmd)]'; (( x ))`, and `[[` reads variables as
+    // arithmetic too, as in `[[ x -eq 1 ]]`. The guard's reader refuses a
+    // quote, backslash or backtick inside `((` or `$((`, where bash and
+    // zsh read differently (zsh runs `((echo ')'; cmd; echo '('))` as
+    // nested subshells), but these are refused here by name first. The
+    // guard refuses the same shapes near its own rules.
     if command.contains("((") {
         return refuse("`((`, which runs arithmetic or nested subshells");
     }
     if command.contains("[[") {
         return refuse("`[[`, whose tests can read a variable as arithmetic");
     }
-    // bash's locale quoting, `$"..."`, which the guard's reader keeps as a
-    // literal `$`, so `$"gh"` would not read as gh. Matched anywhere, a
-    // safe superset of where bash reads it.
+    // bash's locale quoting, `$"..."`. The guard's reader marks such a
+    // word as computed, so a command named by one is refused below anyway;
+    // this refuses it first, by name. Matched anywhere, a safe superset of
+    // where bash reads it.
     if command.contains("$\"") {
         return refuse("bash's `$\"...\"` quoting");
     }
-    if let Some(what) = parsed.indirect.first() {
-        return refuse(what);
-    }
+    Ok(())
+}
+
+/// The part of [`hidden`] that reads the words the reader found.
+fn hidden_words(command: &str, parsed: &ostinato_guard::Parsed) -> Result<(), Refusal> {
+    let refuse = |what: &str| Err(hidden_refusal(what));
     // Text that holds a substitution runs it if arithmetic or an array
     // subscript later reads it, as in `x='a[$(cmd)]'; echo ${a[x]}`.
     if parsed
@@ -561,7 +574,7 @@ fn hidden(command: &str, parsed: &ostinato_guard::Parsed) -> Result<(), Refusal>
     }
     // A substitution can be split across variables, as in `x='a[$';
     // y='(cmd)]'`, which no one word shows, and joined later, so where it
-    // could run is refused instead: every place bash evaluates arithmetic
+    // could run is refused instead: the common places bash reads arithmetic
     // other than `((` and `[[` above. Tried on bash 3.2 and 5.3, these run
     // a substitution a variable's value holds: `$[...]`; an array subscript
     // in a word, as in `a[x]=1`, `printf -v a[x]`, `test -v a[x]` and
@@ -1595,9 +1608,10 @@ mod tests {
 
     #[test]
     fn arithmetic_and_test_brackets_are_refused() {
-        // The guard's reader skips inside `((...))`, quotes included, but zsh
-        // runs `((cmd))` as nested subshells, and bash runs a substitution a
-        // variable holds when arithmetic or `[[` reads it.
+        // zsh runs `((cmd))` as nested subshells, and bash runs a
+        // substitution a variable holds when arithmetic or `[[` reads it.
+        // The guard's reader refuses a quote inside `((`, but the hook
+        // refuses these by name first, so the reason names `((` or `[[`.
         for command in [
             "((echo ')'; gh pr ready 14; echo '('))",
             "echo $((echo ')'; gh pr ready 14; echo '('))",

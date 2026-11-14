@@ -40,8 +40,97 @@ pub const RUN_VAR: &str = "OSTINATO_RUN";
 /// treats as a default branch.
 pub const MARKER: &str = ".claude/ostinato-session";
 
-/// The marker line that names one more default branch.
-const DEFAULT_BRANCH_KEY: &str = "default_branch";
+/// The key of the marker line that names one more default branch, as in
+/// `default_branch=trunk`.
+pub const DEFAULT_BRANCH_KEY: &str = "default_branch";
+
+/// The default branches a marker's bytes name, in order, as the guard
+/// reads them: each `default_branch=<name>` line, spaces around the key and
+/// the name ignored, empty names skipped. Bytes that are not UTF-8 do not
+/// stop the lines around them counting, and lines the guard does not know
+/// are ignored.
+#[must_use]
+pub fn marker_branches(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == DEFAULT_BRANCH_KEY)
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+/// A name a marker line cannot hold as a branch of its own: empty, or with
+/// whitespace, a line break or another control character in it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} is not a branch name: it must be one word, with no spaces or line breaks")]
+pub struct BadBranchName(pub String);
+
+/// Checks that `name` can stand in a `default_branch=<name>` line and be
+/// read back as the same branch: not empty, with no whitespace and no
+/// control characters.
+///
+/// # Errors
+///
+/// [`BadBranchName`] when it cannot.
+pub fn check_branch_name(name: &str) -> Result<(), BadBranchName> {
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(BadBranchName(name.to_owned()));
+    }
+    Ok(())
+}
+
+/// Adds a `default_branch=<name>` line to a marker's bytes for each of
+/// `names` it does not already name, keeping every byte already there and
+/// ending the last line first if it has no line break. Returns whether
+/// anything was added.
+///
+/// # Errors
+///
+/// [`BadBranchName`] for the first of `names` that [`check_branch_name`]
+/// refuses. Every name is checked before anything is added, so `bytes` is
+/// left as it was.
+pub fn add_default_branches(bytes: &mut Vec<u8>, names: &[String]) -> Result<bool, BadBranchName> {
+    for name in names {
+        check_branch_name(name)?;
+    }
+    let mut known = marker_branches(bytes);
+    let mut added = false;
+    for name in names {
+        if known.iter().any(|have| have == name) {
+            continue;
+        }
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(format!("{DEFAULT_BRANCH_KEY}={name}\n").as_bytes());
+        known.push(name.clone());
+        added = true;
+    }
+    Ok(added)
+}
+
+/// The home folder the marker search stops below: `HOME`, when it is set
+/// and not empty.
+#[must_use]
+pub fn home_folder() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The folders the marker search looks in, nearest first: `dir` and each
+/// folder above it, stopping at `home` or any folder above it, so a marker
+/// in the home folder marks nothing. Each may hold [`MARKER`]. The guard
+/// walks these from the session's folder; `osti guard install` walks the
+/// same ones from above the worktree, so both find the same marker.
+pub fn marker_folders<'a>(
+    dir: &'a Path,
+    home: Option<&'a Path>,
+) -> impl Iterator<Item = &'a Path> + 'a {
+    dir.ancestors()
+        .take_while(move |folder| !home.is_some_and(|home| home.starts_with(folder)))
+}
 
 /// What can go wrong deciding or installing a guard.
 #[derive(Debug, thiserror::Error)]
@@ -97,18 +186,12 @@ pub fn detect_session(cwd: &Path) -> Result<Session, GuardError> {
     if let Some(project) = &project {
         dirs.push(project);
     }
-    detect(std::env::var_os(RUN_VAR), &dirs, home().as_deref()).map(|found| found.session)
+    detect(std::env::var_os(RUN_VAR), &dirs, home_folder().as_deref()).map(|found| found.session)
 }
 
 fn project_dir() -> Option<PathBuf> {
     std::env::var_os("CLAUDE_PROJECT_DIR")
         .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-}
-
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
         .map(PathBuf::from)
 }
 
@@ -155,10 +238,7 @@ fn detect(run: Option<OsString>, dirs: &[&Path], home: Option<&Path>) -> Result<
 fn find_marker(dir: &Path, home: Option<&Path>) -> Result<Option<PathBuf>, GuardError> {
     let mut pending: Option<GuardError> = None;
     let mut inside = true;
-    for folder in dir.ancestors() {
-        if home.is_some_and(|home| home.starts_with(folder)) {
-            break;
-        }
+    for folder in marker_folders(dir, home) {
         let path = folder.join(MARKER);
         match path.try_exists() {
             Ok(true) => return Ok(Some(path)),
@@ -187,14 +267,7 @@ fn read_marker(path: &Path) -> Result<Vec<String>, GuardError> {
         path: path.to_path_buf(),
         source,
     })?;
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(text
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .filter(|(key, _)| key.trim() == DEFAULT_BRANCH_KEY)
-        .map(|(_, value)| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .collect())
+    Ok(marker_branches(&bytes))
 }
 
 /// One `PreToolUse` event, checked for the fields the guard needs.
@@ -297,7 +370,7 @@ pub fn run_hook(hook_input: &str, process_cwd: &Path) -> Result<Decision, GuardE
     if let Some(cwd) = &event.cwd {
         dirs.push(cwd);
     }
-    let found = detect(std::env::var_os(RUN_VAR), &dirs, home().as_deref())?;
+    let found = detect(std::env::var_os(RUN_VAR), &dirs, home_folder().as_deref())?;
     Ok(decide(&event, found.session, &found.branches, &git::Git))
 }
 
@@ -458,5 +531,74 @@ mod tests {
         let found = detect(Some(OsString::from("r-1")), &[&root], None).unwrap();
         assert_eq!(found.branches, ["trunk", "release"]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn marker_lines_are_read_and_added_as_the_guard_reads_them() {
+        assert_eq!(
+            marker_branches(b"# x\n\xff\n default_branch = trunk \ndefault_branch=\nother=y\n"),
+            ["trunk"]
+        );
+        // Kept byte for byte; only what is missing is added, after a line
+        // break.
+        let mut bytes = b"# \xff\ndefault_branch=trunk".to_vec();
+        assert!(
+            add_default_branches(
+                &mut bytes,
+                &["trunk".to_owned(), "next".to_owned(), "next".to_owned()]
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            bytes,
+            b"# \xff\ndefault_branch=trunk\ndefault_branch=next\n"
+        );
+        assert!(!add_default_branches(&mut bytes, &["next".to_owned()]).unwrap());
+        let mut empty = Vec::new();
+        assert!(!add_default_branches(&mut empty, &[]).unwrap());
+        assert_eq!(empty, b"");
+    }
+
+    #[test]
+    fn a_name_the_marker_cannot_hold_is_refused_before_anything_is_added() {
+        for bad in ["", "a b", "a\nb", "a\tb", "a\rb", "a\u{7}b", "a\u{a0}b"] {
+            assert!(check_branch_name(bad).is_err(), "{bad:?}");
+            let mut bytes = b"default_branch=trunk\n".to_vec();
+            let names = ["next".to_owned(), bad.to_owned()];
+            assert_eq!(
+                add_default_branches(&mut bytes, &names),
+                Err(BadBranchName(bad.to_owned()))
+            );
+            assert_eq!(bytes, b"default_branch=trunk\n", "{bad:?}");
+        }
+        for good in ["main", "trunk", "release/1.2", "feature-x"] {
+            assert_eq!(check_branch_name(good), Ok(()));
+        }
+        assert_eq!(
+            BadBranchName("a b".to_owned()).to_string(),
+            "\"a b\" is not a branch name: it must be one word, with no spaces or \
+             line breaks"
+        );
+    }
+
+    #[test]
+    fn marker_folders_stop_below_home() {
+        let all: Vec<&Path> = marker_folders(Path::new("/a/b/c"), None).collect();
+        assert_eq!(
+            all,
+            [
+                Path::new("/a/b/c"),
+                Path::new("/a/b"),
+                Path::new("/a"),
+                Path::new("/")
+            ]
+        );
+        let below: Vec<&Path> =
+            marker_folders(Path::new("/a/b/c"), Some(Path::new("/a/b"))).collect();
+        assert_eq!(below, [Path::new("/a/b/c")]);
+        assert_eq!(
+            marker_folders(Path::new("/a/b"), Some(Path::new("/a/b/c"))).count(),
+            0
+        );
     }
 }

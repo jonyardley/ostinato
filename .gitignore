@@ -7,4 +7,3 @@
 .claude/settings.local.json
 # The marker that turns the guards on; a session must not commit it.
 .claude/ostinato-session
-__pycache__/
