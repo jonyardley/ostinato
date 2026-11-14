@@ -3,11 +3,13 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Monitor",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/hooks/guard_ready.py\""
+            "command": "sh \"$CLAUDE_PROJECT_DIR/scripts/hooks/guard-ready.sh\" || exit 2",
+            "timeout": 600,
+            "onFailure": "block"
           }
         ]
       }

@@ -1,0 +1,1797 @@
+//! Claude Code `PreToolUse` hook for Bash and Monitor, the two tools that
+//! run a shell command, set in .claude/settings.json through
+//! scripts/hooks/guard-ready.sh.
+//!
+//! Before an agent's `gh pr ready` on an Ostinato pull request, it reads
+//! the PR's live description and refuses the call while "## Look at" or
+//! "## Review" is empty or a placeholder, by the same rules as `pr-body`.
+//! CI skips that check on drafts, so this is where an unfinished
+//! description is caught. `gh pr ready --undo` goes back to draft and
+//! always passes. Pull requests in other repos are left alone.
+//!
+//! Exit 2 refuses the call, with the reason on standard error; exit 0 lets
+//! it through. Claude Code blocks only on exit 2, so the hook fails closed:
+//! an event it cannot read, a command it cannot follow, a repo it cannot
+//! work out or a description it cannot fetch is refused, and so is any
+//! error or panic of its own. The wrapper script and the settings entry
+//! turn a missing or broken binary into a refusal too.
+//!
+//! How a command is read. A command that mentions a gh word, expands
+//! anything or holds a pattern is read by the guard crate's shell reader
+//! ([`ostinato_guard::parse`]), the same one `osti guard` uses, so the two
+//! cannot drift apart; one it cannot follow is refused. Whether it
+//! mentions gh, and ready or merge, is read from its text and from the
+//! words the reader finds, expansions left out, so `g$()h` counts as gh.
+//! Every `gh pr ready` in it is checked, not only the first. When the
+//! command mentions gh and ready or merge, anything that could hide what
+//! runs is refused rather than guessed at: command substitution,
+//! backticks, subshells, process substitution, a heredoc that expands,
+//! every place bash reads arithmetic (`((`, `[[`, `$[`, array subscripts,
+//! `${v:x}`, `${!y}`, `declare` and its kin), which can run a
+//! substitution a variable holds,
+//! bash's `$"..."` quoting, text holding `$(` or a backtick, a wrapper
+//! such as `bash -c`, `eval`, `let`, `xargs`, `env` or `sudo`, gh given as
+//! an argument to anything, a shell function, and a command name built
+//! from a variable or a pattern. `gh api` calls
+//! that mark a pull request ready or merge one are refused outright, since
+//! which pull request cannot be told from the call. A `case` statement in
+//! a command the hook reads is refused too, as it was before the reader
+//! learnt to follow one.
+
+use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use ostinato_guard::{HEADERS, LEADING_RESERVED, Word, parse};
+use serde_json::Value;
+
+use crate::pr_body;
+use crate::process;
+
+/// The exit code that refuses the call.
+pub const REFUSE: u8 = 2;
+
+/// What every refusal starts with, so it is clear which hook spoke.
+pub const PREFIX: &str = "Blocked by the gh pr ready hook (ostinato-repo-tools ready-hook): ";
+
+/// The repo this hook guards, as owner and name.
+const THIS_REPO: (&str, &str) = ("jonyardley", "ostinato");
+
+/// Commands the hook counts as wrappers on top of the guard's list
+/// ([`ostinato_guard::WRAPPERS`]): bash's `let` evaluates its arguments as
+/// arithmetic, which runs any substitution a variable's value holds, as in
+/// `x='a[$(cmd)]'; let x`.
+const EXTRA_WRAPPERS: &[&str] = &["let"];
+
+/// The Claude Code tools that run a shell command given as
+/// `tool_input.command`: Bash, and Monitor, which runs its command in the
+/// background and streams what it prints.
+pub const SHELL_TOOLS: &[&str] = &["Bash", "Monitor"];
+
+/// How pflag spells true for a bool flag given as `--undo=VALUE`.
+const TRUE_WORDS: &[&str] = &["true", "t", "1"];
+
+/// Separators after which a command runs in a subshell.
+const SUBSHELL_SEPS: &[&str] = &["|", "|&", "&"];
+
+/// How long git may take to list a folder's remotes.
+const GIT_LIMIT: Duration = Duration::from_secs(10);
+
+/// The hook refuses the command, saying why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal(pub String);
+
+impl Refusal {
+    fn new(why: impl Into<String>) -> Self {
+        Self(why.into())
+    }
+}
+
+/// A value read from the command, such as the repo `-R` names, and whether
+/// the shell computes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Given {
+    text: String,
+    dynamic: bool,
+}
+
+/// A `gh pr ready` the command runs: which PR, the repo it names if it
+/// names one, the directory it runs in, and any `GH_REPO` the command or
+/// the environment sets (`?` for one the hook cannot read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyCall {
+    pub pr: Option<String>,
+    pub repo: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub env_repos: Vec<String>,
+}
+
+/// What the hook asks of the outside world, so tests can stand in for gh
+/// and git.
+pub trait Host {
+    /// The PR's live description.
+    ///
+    /// # Errors
+    ///
+    /// A message when it cannot be read.
+    fn fetch_body(
+        &self,
+        pr: Option<&str>,
+        cwd: Option<&Path>,
+        repo: Option<&str>,
+    ) -> Result<String, String>;
+
+    /// The URLs of the git remotes in `cwd`.
+    ///
+    /// # Errors
+    ///
+    /// A message when git cannot say.
+    fn remote_urls(&self, cwd: &Path) -> Result<Vec<String>, String>;
+}
+
+/// The real gh and git.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Real;
+
+impl Host for Real {
+    fn fetch_body(
+        &self,
+        pr: Option<&str>,
+        cwd: Option<&Path>,
+        repo: Option<&str>,
+    ) -> Result<String, String> {
+        pr_body::fetch_body(pr, cwd, repo)
+    }
+
+    fn remote_urls(&self, cwd: &Path) -> Result<Vec<String>, String> {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(cwd).args(["remote", "-v"]);
+        let out = process::run(&mut command, GIT_LIMIT)?;
+        if out.code != Some(0) {
+            let stderr = out.stderr.trim();
+            return Err(if stderr.is_empty() {
+                format!("git exited {:?}", out.code)
+            } else {
+                stderr.to_owned()
+            });
+        }
+        Ok(out
+            .stdout
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .map(str::to_owned)
+            .collect())
+    }
+}
+
+/// gh as a word of its own, once quotes and backslashes are gone, so
+/// `g"h"` and `\gh` count but "github" and "high" do not.
+fn mentions_gh(plain: &str) -> bool {
+    let chars: Vec<char> = plain.chars().collect();
+    let before = |c: char| c.is_ascii_alphanumeric() || "_.-".contains(c);
+    let after = |c: char| c.is_ascii_alphanumeric() || "_-".contains(c);
+    chars.windows(2).enumerate().any(|(at, pair)| {
+        matches!(pair, [g, h] if g.eq_ignore_ascii_case(&'g') && h.eq_ignore_ascii_case(&'h'))
+            && (at == 0 || !chars.get(at - 1).copied().is_some_and(before))
+            && !chars.get(at + 2).copied().is_some_and(after)
+    })
+}
+
+/// `NAME=` or `NAME+=` at the start of a word: an assignment.
+fn is_assignment(text: &str) -> bool {
+    let mut chars = text.chars();
+    if !chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return false;
+    }
+    let rest: &str = chars.as_str();
+    let name_end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let tail = rest.get(name_end..).unwrap_or_default();
+    tail.starts_with('=') || tail.starts_with("+=")
+}
+
+/// A command that runs another command: the guard's wrappers and the
+/// hook's extras.
+fn is_wrapper(name: &str) -> bool {
+    ostinato_guard::is_wrapper(name) || EXTRA_WRAPPERS.contains(&name)
+}
+
+/// gh's arguments split into positional words, flag words, and the value
+/// of `-R` or `--repo` in any of its spellings.
+fn gh_args(words: &[Word]) -> (Vec<&Word>, Vec<&Word>, Option<Given>) {
+    let mut positional = Vec::new();
+    let mut flags = Vec::new();
+    let mut repo = None;
+    let mut only_positional = false;
+    let mut i = 0;
+    while let Some(word) = words.get(i) {
+        let text = word.text.as_str();
+        if only_positional || !text.starts_with('-') || text == "-" {
+            positional.push(word);
+        } else if text == "--" {
+            only_positional = true;
+        } else if text == "-R" || text == "--repo" {
+            flags.push(word);
+            repo = Some(match words.get(i + 1) {
+                Some(value) => {
+                    i += 1;
+                    Given {
+                        text: value.text.clone(),
+                        dynamic: value.dynamic,
+                    }
+                }
+                None => Given {
+                    text: String::new(),
+                    dynamic: true,
+                },
+            });
+        } else if let Some(value) = text.strip_prefix("--repo=") {
+            flags.push(word);
+            repo = Some(Given {
+                text: value.to_owned(),
+                dynamic: word.dynamic,
+            });
+        } else if let Some(value) = text.strip_prefix("-R") {
+            flags.push(word);
+            repo = Some(Given {
+                text: value.trim_start_matches('=').to_owned(),
+                dynamic: word.dynamic,
+            });
+        } else {
+            flags.push(word);
+        }
+        i += 1;
+    }
+    (positional, flags, repo)
+}
+
+fn is_undo(flags: &[&Word]) -> bool {
+    let mut undo = false;
+    for flag in flags {
+        if flag.text == "--undo" {
+            undo = true;
+        } else if let Some(value) = flag.text.strip_prefix("--undo=") {
+            undo = TRUE_WORDS.contains(&value.to_lowercase().as_str());
+        }
+    }
+    undo
+}
+
+/// Every index where `needle` starts in `text`, overlapping or not.
+fn starts(text: &str, needle: &str) -> Vec<usize> {
+    text.match_indices(needle).map(|(at, _)| at).collect()
+}
+
+/// `key` at the start of `token` or straight after an `=`.
+fn assigns(token: &str, key: &str) -> bool {
+    starts(token, key)
+        .into_iter()
+        .any(|at| at == 0 || token.get(..at).is_some_and(|b| b.ends_with('=')))
+}
+
+/// What follows `pulls/` at the start of `token` or after a `/`, for each
+/// place it does.
+fn after_pulls(token: &str) -> Vec<&str> {
+    starts(token, "pulls/")
+        .into_iter()
+        .filter(|&at| at == 0 || token.get(..at).is_some_and(|b| b.ends_with('/')))
+        .filter_map(|at| token.get(at + "pulls/".len()..))
+        .collect()
+}
+
+/// `pulls/N/merge`, with an optional `/` after it.
+fn is_merge_path(token: &str) -> bool {
+    after_pulls(token).into_iter().any(|rest| {
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        rest.strip_suffix("/merge")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    })
+}
+
+/// `pulls/N`, with an optional `/` after it.
+fn is_pull_path(token: &str) -> bool {
+    after_pulls(token).into_iter().any(|rest| {
+        let id = rest.strip_suffix('/').unwrap_or(rest);
+        !id.is_empty() && !id.contains('/')
+    })
+}
+
+/// Refuses a gh api call that marks a pull request ready or merges one,
+/// or whose GraphQL query the hook cannot see.
+fn check_api(words: &[Word], strict: bool) -> Result<(), Refusal> {
+    let lowered: Vec<String> = words.iter().map(|w| w.text.to_lowercase()).collect();
+    let joined = lowered.join(" ");
+    if joined.contains("markpullrequestreadyforreview") {
+        return Err(Refusal::new(
+            "gh api marks a pull request ready, which skips the description check. \
+             Use `gh pr ready` instead.",
+        ));
+    }
+    if [
+        "mergepullrequest",
+        "enablepullrequestautomerge",
+        "enqueuepullrequest",
+    ]
+    .iter()
+    .any(|name| joined.contains(name))
+        || lowered.iter().any(|t| is_merge_path(t))
+    {
+        return Err(Refusal::new(
+            "gh api merges a pull request. Agents never merge.",
+        ));
+    }
+    if lowered.iter().any(|t| is_pull_path(t)) && lowered.iter().any(|t| assigns(t, "draft=")) {
+        return Err(Refusal::new(
+            "gh api changes a pull request's draft state, which skips the description check. \
+             Use `gh pr ready` instead.",
+        ));
+    }
+    if lowered.iter().any(|t| t == "graphql")
+        && lowered
+            .iter()
+            .any(|t| t == "--input" || t.starts_with("--input=") || assigns(t, "query=@"))
+    {
+        return Err(Refusal::new(
+            "gh api graphql reads its query from a file, so the hook cannot see whether it \
+             marks a pull request ready. Pass the query inline.",
+        ));
+    }
+    if strict && words.iter().any(|w| w.dynamic) {
+        return Err(Refusal::new(
+            "a gh api call in a command that mentions ready or merge uses a variable or a \
+             substitution, so the hook cannot see what it does.",
+        ));
+    }
+    Ok(())
+}
+
+/// The command's first word after any leading reserved words and
+/// assignments, and the `GH_REPO=` among those assignments.
+fn head_of(words: &[Word]) -> (usize, Option<Given>) {
+    let mut i = 0;
+    let mut prefix_repo = None;
+    while let Some(word) = words.get(i) {
+        let text = word.text.as_str();
+        if LEADING_RESERVED.contains(&text) {
+            i += 1;
+        } else if is_assignment(text) {
+            if let Some(value) = text.strip_prefix("GH_REPO=") {
+                prefix_repo = Some(Given {
+                    text: value.to_owned(),
+                    dynamic: word.dynamic,
+                });
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    (i, prefix_repo)
+}
+
+/// `~` and `~/...` with the home folder in place.
+fn expand_home(target: &str) -> String {
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    match (home, target) {
+        (Some(home), "~") => home,
+        (Some(home), _) if target.starts_with("~/") => {
+            format!("{home}{}", target.get(1..).unwrap_or_default())
+        }
+        _ => target.to_owned(),
+    }
+}
+
+/// What the whole command says, which every simple command in it is read
+/// against.
+struct Context {
+    /// The command mentions gh as a word.
+    gh: bool,
+    /// The command mentions ready or merge.
+    strict: bool,
+    /// Every `GH_REPO` the command or the environment sets.
+    env_repos: Vec<String>,
+}
+
+/// Ready or merge in lower cased text.
+fn mentions_ready_or_merge(lower: &str) -> bool {
+    lower.contains("ready") || lower.contains("merge")
+}
+
+/// The command with every variable and parameter expansion (`$x`, `${x}`,
+/// `$@`, `$1`) removed, and then quotes, backslashes, `$`, backticks and
+/// parentheses, so `g$()h`, `g${x}h`, `re$@ady` and g and h around two
+/// backticks read as gh and ready. A second, rougher look at what the command spells, for the
+/// places the reader yields no words, such as inside `((...))`.
+fn squashed(command: &str) -> String {
+    let chars: Vec<char> = command.replace("\\\n", "").chars().collect();
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if c == '$' {
+            match chars.get(i + 1) {
+                Some('{') => {
+                    let close = chars
+                        .get(i + 2..)
+                        .and_then(|rest| rest.iter().position(|&ch| ch == '}'));
+                    i = close.map_or(chars.len(), |at| i + 2 + at + 1);
+                    continue;
+                }
+                Some(&next) if next.is_ascii_alphabetic() || next == '_' => {
+                    i += 1;
+                    while chars
+                        .get(i)
+                        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    {
+                        i += 1;
+                    }
+                    continue;
+                }
+                Some(&next) if next.is_ascii_digit() || "@*#?$!-".contains(next) => {
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if !"\"'\\$`()".contains(c) {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Characters that make a shell pattern or a brace list, either of which
+/// can spell a word the hook looks for, as `/opt/homebrew/bin/g?` can.
+const PATTERN_CHARS: &[char] = &['*', '?', '[', '{'];
+
+/// The command read, or `None` when it cannot run gh and so is not read at
+/// all.
+///
+/// Whether the command mentions gh, and ready or merge, is read three
+/// ways and any one counts: the text with quotes and backslashes removed,
+/// the [`squashed`] text, and the words the reader finds, whose text
+/// leaves expansions out, so `g$()h` reads as gh. ANSI-C quoting (`$'`)
+/// can spell anything, so a command with one counts as mentioning ready,
+/// and so does a pattern word, such as `rea?y`.
+fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, Refusal> {
+    let plain: String = command
+        .replace("\\\n", "")
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '\\'))
+        .collect();
+    let squashed = squashed(command);
+    let mut gh = mentions_gh(&plain) || mentions_gh(&squashed);
+    let mut strict = mentions_ready_or_merge(&plain.to_lowercase())
+        || mentions_ready_or_merge(&squashed.to_lowercase())
+        || command.contains("$'");
+    let expands = command.contains('$') || command.contains('`');
+    let patterns = command.contains(PATTERN_CHARS);
+    if !(gh || expands || patterns) {
+        return Ok(None);
+    }
+    // A command that expands anything or holds a pattern is always read,
+    // since either can hide gh or ready; one the reader cannot follow is
+    // refused.
+    let parsed = parse(command).map_err(|err| {
+        Refusal::new(format!(
+            "could not read the command ({err}), and it could run gh."
+        ))
+    })?;
+    for word in parsed.commands.iter().flat_map(|cmd| &cmd.words) {
+        gh = gh || mentions_gh(&word.text);
+        strict = strict || mentions_ready_or_merge(&word.text.to_lowercase());
+    }
+    // A pattern word can spell ready, as `rea?y` does, so any one counts as
+    // a mention. That refuses some honest lines, such as a `for` loop over
+    // `*.rs` that runs a command named by a variable; the hook leans strict.
+    strict = strict
+        || parsed
+            .commands
+            .iter()
+            .flat_map(|cmd| &cmd.words)
+            .any(|w| w.dynamic && w.text.contains(PATTERN_CHARS));
+    if !(gh || (strict && (expands || patterns))) {
+        return Ok(None);
+    }
+    // The guard's reader follows `case`; the Python hook this replaced
+    // could not, and refused any command with one. Kept refused.
+    if parsed.commands.iter().any(|cmd| {
+        let (at, _) = head_of(&cmd.words);
+        cmd.words
+            .get(at)
+            .is_some_and(|w| w.text == "case" && !w.dynamic)
+    }) {
+        return Err(Refusal::new(
+            "could not read the command (a case statement, which this hook does not \
+             follow), and it could run gh.",
+        ));
+    }
+    if gh && strict {
+        hidden(command, &parsed)?;
+    }
+    Ok(Some((parsed, gh, strict)))
+}
+
+/// In a command that mentions gh and ready or merge, refuses what could
+/// run a command the reader does not see.
+fn hidden(command: &str, parsed: &ostinato_guard::Parsed) -> Result<(), Refusal> {
+    let refuse = |what: &str| {
+        Err(Refusal::new(format!(
+            "the command mentions gh and ready or merge and uses {what}, so the hook cannot \
+             tell what runs. Run gh directly, and pass long text by file (--body-file, git \
+             commit -F)."
+        )))
+    };
+    // The guard's reader reads `((...))` and `$((...))` as arithmetic and
+    // looks no further inside, but zsh runs `((cmd))` as nested subshells,
+    // and bash runs a substitution held in a variable that arithmetic
+    // reads, as in `x='a[$(cmd)]'; (( x ))`. `[[` reads variables as
+    // arithmetic too, as in `[[ x -eq 1 ]]`.
+    if command.contains("((") {
+        return refuse("`((`, which runs arithmetic or nested subshells");
+    }
+    if command.contains("[[") {
+        return refuse("`[[`, whose tests can read a variable as arithmetic");
+    }
+    // bash's locale quoting, `$"..."`, which the guard's reader keeps as a
+    // literal `$`, so `$"gh"` would not read as gh. Matched anywhere, a
+    // safe superset of where bash reads it.
+    if command.contains("$\"") {
+        return refuse("bash's `$\"...\"` quoting");
+    }
+    if let Some(what) = parsed.indirect.first() {
+        return refuse(what);
+    }
+    // Text that holds a substitution runs it if arithmetic or an array
+    // subscript later reads it, as in `x='a[$(cmd)]'; echo ${a[x]}`.
+    if parsed
+        .commands
+        .iter()
+        .flat_map(|cmd| &cmd.words)
+        .any(|w| w.text.contains("$(") || w.text.contains('`'))
+    {
+        return refuse("text holding `$(` or a backtick, which arithmetic can run");
+    }
+    // A substitution can be split across variables, as in `x='a[$';
+    // y='(cmd)]'`, which no one word shows, and joined later, so where it
+    // could run is refused instead: every place bash evaluates arithmetic
+    // other than `((` and `[[` above. Tried on bash 3.2 and 5.3, these run
+    // a substitution a variable's value holds: `$[...]`; an array subscript
+    // in a word, as in `a[x]=1`, `printf -v a[x]`, `test -v a[x]` and
+    // `b=([x]=1)`; and in an expansion, `${a[x]}`, a substring offset
+    // `${v:x}` and indirection `${!y}`. `declare -i` and its kin evaluate
+    // on assignment, and `let` is refused as a wrapper. Refusing every `$`
+    // in text instead would not do: the split text is single quoted, and
+    // can be built without a literal `$`.
+    if command.contains("$[") {
+        return refuse("bash's `$[...]` arithmetic");
+    }
+    if let Some(body) = arithmetic_expansion(command) {
+        return refuse(&format!(
+            "`${{{body}}}`, an expansion whose subscript, offset or indirection is read as \
+             arithmetic"
+        ));
+    }
+    if parsed
+        .commands
+        .iter()
+        .flat_map(|cmd| &cmd.words)
+        .any(|w| w.text.contains('[') && !matches!(w.text.as_str(), "[" | "]"))
+    {
+        return refuse("a `[` in a word, which bash can read as an array subscript");
+    }
+    if let Some(name) = parsed.commands.iter().find_map(|cmd| {
+        let (at, _) = head_of(&cmd.words);
+        cmd.words
+            .get(at)
+            .map(Word::base)
+            .filter(|name| DECLARERS.contains(&name.as_str()))
+    }) {
+        return refuse(&format!(
+            "{name}, which can make a variable read its value as arithmetic"
+        ));
+    }
+    Ok(())
+}
+
+/// Builtins that can give a variable an attribute, such as `-i` (its
+/// value read as arithmetic on assignment) or `-n` (a reference to a name
+/// that may hold a subscript).
+const DECLARERS: &[&str] = &["declare", "typeset", "local", "readonly", "export"];
+
+/// The body of the first `${...}` in `command` that bash reads partly as
+/// arithmetic: one holding `[` (a subscript) or `:` (a substring offset,
+/// or a default value, refused with it), or starting with `!`
+/// (indirection).
+fn arithmetic_expansion(command: &str) -> Option<&str> {
+    command.match_indices("${").find_map(|(at, _)| {
+        let body = command.get(at + 2..)?.split('}').next()?;
+        (body.contains(['[', ':']) || body.starts_with('!')).then_some(body)
+    })
+}
+
+/// Every `GH_REPO` the command sets (`?` for one it computes), then the
+/// one the hook was given.
+fn env_repos(parsed: &ostinato_guard::Parsed, env_gh_repo: Option<&str>) -> Vec<String> {
+    let mut found = Vec::new();
+    for word in parsed.commands.iter().flat_map(|cmd| &cmd.words) {
+        let value = word
+            .text
+            .strip_prefix("GH_REPO=")
+            .or_else(|| word.text.strip_prefix("GH_REPO+="));
+        if let Some(value) = value {
+            found.push(if word.dynamic {
+                "?".to_owned()
+            } else {
+                value.to_owned()
+            });
+        }
+    }
+    if let Some(repo) = env_gh_repo.filter(|r| !r.is_empty()) {
+        found.push(repo.to_owned());
+    }
+    found
+}
+
+/// Every `gh pr ready` the command runs, in order. `env_gh_repo` is the
+/// `GH_REPO` the hook itself was given, if any.
+///
+/// # Errors
+///
+/// A [`Refusal`] when the command could run one, or mark ready or merge
+/// another way, in a way the hook cannot check.
+pub fn ready_calls(
+    command: &str,
+    cwd: Option<&Path>,
+    env_gh_repo: Option<&str>,
+) -> Result<Vec<ReadyCall>, Refusal> {
+    let Some((parsed, gh, strict)) = read(command)? else {
+        return Ok(Vec::new());
+    };
+    let context = Context {
+        gh,
+        strict,
+        env_repos: env_repos(&parsed, env_gh_repo),
+    };
+    let mut calls = Vec::new();
+    let mut place: Option<PathBuf> = cwd.map(Path::to_path_buf);
+    let mut prev_sep = String::new();
+    for cmd in &parsed.commands {
+        let piped = cmd.nested
+            || SUBSHELL_SEPS.contains(&cmd.sep.as_str())
+            || prev_sep == "|"
+            || prev_sep == "|&";
+        if !cmd.nested {
+            prev_sep.clone_from(&cmd.sep);
+        }
+        if let Some(call) = simple(&context, &cmd.words, piped, &mut place)? {
+            calls.push(call);
+        }
+    }
+    Ok(calls)
+}
+
+/// One simple command: the `gh pr ready` it runs, if any. Follows `cd` in
+/// `place`.
+fn simple(
+    context: &Context,
+    words: &[Word],
+    piped: bool,
+    place: &mut Option<PathBuf>,
+) -> Result<Option<ReadyCall>, Refusal> {
+    let Context { gh, strict, .. } = *context;
+    let (at, prefix_repo) = head_of(words);
+    let Some(head) = words.get(at) else {
+        return Ok(None);
+    };
+    let args = words.get(at + 1..).unwrap_or_default();
+    let shown = if head.text.is_empty() {
+        "a computed command"
+    } else {
+        head.text.as_str()
+    };
+    if strict && gh && args.iter().any(|w| w.base() == "gh") {
+        return Err(Refusal::new(format!(
+            "gh is an argument of {shown} in a command that mentions ready or merge, so the \
+             hook cannot tell whether it runs. Run gh directly."
+        )));
+    }
+    if head.text == "function" && !head.dynamic {
+        if strict {
+            return Err(Refusal::new(
+                "the command defines a shell function and mentions ready or merge, so the hook \
+                 cannot tell what runs.",
+            ));
+        }
+        return Ok(None);
+    }
+    if HEADERS.contains(&head.text.as_str()) {
+        return Ok(None);
+    }
+    if head.dynamic {
+        // A computed name whose text left over is gh, as `g$()h` is, runs gh.
+        if strict || head.base() == "gh" {
+            let name = if head.text.is_empty() {
+                "(computed)"
+            } else {
+                head.text.as_str()
+            };
+            return Err(Refusal::new(format!(
+                "the command name {name} is built from a variable, a substitution or a \
+                 pattern, and the command mentions ready or merge."
+            )));
+        }
+        return Ok(None);
+    }
+    let name = head.base();
+    if is_wrapper(&name) {
+        if strict && gh {
+            return Err(Refusal::new(format!(
+                "the command runs something through {} and mentions gh and ready or merge, so \
+                 the hook cannot tell what runs. Run gh directly.",
+                head.text
+            )));
+        }
+        // A computed argument can name gh, as `xargs /opt/homebrew/bin/g?`
+        // or `xargs $TOOL` does.
+        if strict && let Some(arg) = args.iter().find(|w| w.dynamic) {
+            let what = if arg.text.contains(PATTERN_CHARS) {
+                "a pattern"
+            } else {
+                "a variable or a substitution"
+            };
+            return Err(Refusal::new(format!(
+                "the command runs something through {} with {what} for an argument and \
+                 mentions ready or merge, so the hook cannot tell what runs. Spell the \
+                 command out.",
+                head.text
+            )));
+        }
+        return Ok(None);
+    }
+    if name == "git" && strict && args.iter().any(|w| w.text.contains("alias.")) {
+        return Err(Refusal::new(
+            "the command sets a git alias and mentions ready or merge.",
+        ));
+    }
+    if matches!(name.as_str(), "cd" | "pushd" | "popd") {
+        if !piped {
+            // Piped, it runs in a subshell and the directory does not carry.
+            *place = change_dir(&name, args, place.take());
+        }
+        return Ok(None);
+    }
+    if name != "gh" {
+        return Ok(None);
+    }
+    gh_ready(context, args, prefix_repo, place.as_ref())
+}
+
+/// Where a `cd`, `pushd` or `popd` leaves the shell, `None` when the hook
+/// cannot tell.
+fn change_dir(name: &str, args: &[Word], from: Option<PathBuf>) -> Option<PathBuf> {
+    match args {
+        [target] if name == "cd" && !target.dynamic => {
+            let target = expand_home(&target.text);
+            if target == "-" {
+                None
+            } else if target.starts_with('/') {
+                Some(PathBuf::from(target))
+            } else {
+                from.map(|p| p.join(target))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The `gh pr ready` a gh command runs, if it is one, given gh's
+/// arguments.
+fn gh_ready(
+    context: &Context,
+    args: &[Word],
+    prefix_repo: Option<Given>,
+    place: Option<&PathBuf>,
+) -> Result<Option<ReadyCall>, Refusal> {
+    let (positional, flags, repo) = gh_args(args);
+    let Some(group) = positional.first() else {
+        return Ok(None);
+    };
+    let sub = positional.get(1);
+    if group.dynamic || sub.is_some_and(|s| s.dynamic) {
+        return Err(Refusal::new(
+            "a gh subcommand is built from a variable, a substitution or a pattern, so the hook \
+             cannot tell what it runs.",
+        ));
+    }
+    let group_name = group.text.to_lowercase();
+    if group_name == "api" {
+        check_api(args, context.strict)?;
+        return Ok(None);
+    }
+    if group_name == "alias" && context.strict {
+        return Err(Refusal::new(
+            "the command sets a gh alias and mentions ready or merge.",
+        ));
+    }
+    if group_name != "pr" || sub.is_none_or(|s| s.text.to_lowercase() != "ready") {
+        return Ok(None);
+    }
+    if args.iter().any(|w| w.dynamic) || prefix_repo.as_ref().is_some_and(|r| r.dynamic) {
+        return Err(Refusal::new(
+            "this `gh pr ready` has a word built from a variable or a substitution, so the hook \
+             cannot tell which pull request.",
+        ));
+    }
+    if is_undo(&flags) {
+        return Ok(None);
+    }
+    Ok(Some(ReadyCall {
+        pr: positional.get(2).map(|w| w.text.clone()),
+        repo: repo.or(prefix_repo).map(|r| r.text),
+        cwd: place.cloned(),
+        env_repos: context.env_repos.clone(),
+    }))
+}
+
+/// `scheme://` at the start, as `[A-Za-z][A-Za-z0-9+.-]*://`, removed.
+fn drop_scheme(text: &str) -> &str {
+    let mut chars = text.char_indices();
+    if !chars.next().is_some_and(|(_, c)| c.is_ascii_alphabetic()) {
+        return text;
+    }
+    for (at, c) in chars {
+        if c.is_ascii_alphanumeric() || "+.-".contains(c) {
+            continue;
+        }
+        return match text.get(at..) {
+            Some(rest) if rest.starts_with("://") => rest.get(3..).unwrap_or_default(),
+            _ => text,
+        };
+    }
+    text
+}
+
+/// `user@` at the start, as `[^/@]+@`, removed.
+fn drop_user(text: &str) -> &str {
+    match text.find(['/', '@']) {
+        Some(at) if at > 0 && text.get(at..).is_some_and(|r| r.starts_with('@')) => {
+            text.get(at + 1..).unwrap_or_default()
+        }
+        _ => text,
+    }
+}
+
+/// An scp style remote, `user@host:path` with no port, as `host/path`.
+fn scp_form(text: &str) -> Option<String> {
+    let at = text.find(['/', '@', ':'])?;
+    if at == 0 || !text.get(at..)?.starts_with('@') {
+        return None;
+    }
+    let after = text.get(at + 1..)?;
+    let colon = after.find(['/', ':'])?;
+    if colon == 0 || !after.get(colon..)?.starts_with(':') {
+        return None;
+    }
+    let host = after.get(..colon)?;
+    let path = after.get(colon + 1..)?;
+    let digits = path
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(path.len());
+    if digits > 0 && path.get(digits..).is_some_and(|r| r.starts_with('/')) {
+        return None; // a port, as in host:22/path
+    }
+    if path.contains('\n') {
+        return None;
+    }
+    Some(format!("{host}/{path}"))
+}
+
+/// Owner and repo from OWNER/REPO, HOST/OWNER/REPO, a URL or an scp style
+/// remote, the way gh reads them: scheme, user, trailing slash and .git
+/// dropped. `None` when it cannot.
+#[must_use]
+pub fn parse_repo(spec: &str) -> Option<(String, String)> {
+    let text = drop_scheme(spec.trim());
+    let text = scp_form(text).unwrap_or_else(|| text.to_owned());
+    let mut text = drop_user(&text).trim_end_matches('/').to_owned();
+    if text.to_lowercase().ends_with(".git") {
+        text.truncate(text.len() - ".git".len());
+        text = text.trim_end_matches('/').to_owned();
+    }
+    let parts: Vec<&str> = text.split('/').collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    match parts.as_slice() {
+        [owner, repo] | [_, owner, repo] => Some(((*owner).to_owned(), (*repo).to_owned())),
+        _ => None,
+    }
+}
+
+/// Owner and repo from a pull request URL; `None` when it is not one.
+#[must_use]
+pub fn parse_pr_url(url: &str) -> Option<(String, String)> {
+    let text = drop_user(drop_scheme(url.trim()));
+    let parts: Vec<&str> = text.split('/').collect();
+    match parts.as_slice() {
+        [host, owner, repo, kind, _, ..]
+            if matches!(kind.to_lowercase().as_str(), "pull" | "pulls")
+                && !host.is_empty()
+                && !owner.is_empty()
+                && !repo.is_empty() =>
+        {
+            Some(((*owner).to_owned(), (*repo).to_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// True when the repo is Ostinato, or could not be read.
+#[must_use]
+pub fn ours(found: Option<&(String, String)>) -> bool {
+    found.is_none_or(|(owner, repo)| {
+        owner.to_lowercase() == THIS_REPO.0 && repo.to_lowercase() == THIS_REPO.1
+    })
+}
+
+fn is_http(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// True when the call readies an Ostinato PR, or might. A URL or a repo
+/// named with -R, --repo or a `GH_REPO` prefix decides it; otherwise the
+/// directory's git remotes do, along with any `GH_REPO` the command or the
+/// environment sets.
+///
+/// # Errors
+///
+/// A [`Refusal`] when the directory's repo cannot be worked out.
+pub fn is_ours(call: &ReadyCall, host: &dyn Host) -> Result<bool, Refusal> {
+    if let Some(pr) = call.pr.as_deref().filter(|pr| is_http(pr)) {
+        if ours(parse_pr_url(pr).as_ref()) {
+            return Ok(true);
+        }
+        return Ok(call
+            .repo
+            .as_deref()
+            .is_some_and(|repo| ours(parse_repo(repo).as_ref())));
+    }
+    if let Some(repo) = &call.repo {
+        return Ok(ours(parse_repo(repo).as_ref()));
+    }
+    if call
+        .env_repos
+        .iter()
+        .any(|r| r == "?" || ours(parse_repo(r).as_ref()))
+    {
+        return Ok(true);
+    }
+    let Some(cwd) = call.cwd.as_deref().filter(|c| !c.as_os_str().is_empty()) else {
+        return Err(Refusal::new(
+            "could not tell which repo this `gh pr ready` is for: no working directory. Name \
+             it with -R owner/repo.",
+        ));
+    };
+    let urls = host.remote_urls(cwd).map_err(|err| {
+        Refusal::new(format!(
+            "could not tell which repo this `gh pr ready` is for ({err}). Name it with -R \
+             owner/repo."
+        ))
+    })?;
+    if urls.is_empty() {
+        return Err(Refusal::new(
+            "could not tell which repo this `gh pr ready` is for: the directory has no git \
+             remote. Name it with -R owner/repo.",
+        ));
+    }
+    Ok(urls.iter().any(|url| ours(parse_repo(url).as_ref())))
+}
+
+/// The hook's answer for one event: the exit code and the reason to print.
+#[must_use]
+pub fn decide(event: &Value, host: &dyn Host, env_gh_repo: Option<&str>) -> (u8, Option<String>) {
+    let refuse = |why: &str| (REFUSE, Some(format!("{PREFIX}{why}")));
+    let Some(event) = event.as_object() else {
+        return refuse("the hook event is not a JSON object.");
+    };
+    let Some(tool) = event.get("tool_name").and_then(Value::as_str) else {
+        return refuse("the hook event names no tool.");
+    };
+    if !SHELL_TOOLS.contains(&tool) {
+        return (0, None);
+    }
+    let input = event.get("tool_input").and_then(Value::as_object);
+    let Some(command) = input
+        .and_then(|input| input.get("command"))
+        .and_then(Value::as_str)
+    else {
+        // A Monitor that watches a WebSocket runs no shell command.
+        if tool == "Monitor"
+            && input.is_some_and(|input| input.contains_key("ws") && !input.contains_key("command"))
+        {
+            return (0, None);
+        }
+        return refuse(&format!("the {tool} event has no command."));
+    };
+    let cwd = event
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map(Path::new);
+    let calls = match ready_calls(command, cwd, env_gh_repo) {
+        Ok(calls) => calls,
+        Err(Refusal(why)) => return refuse(&why),
+    };
+    for call in calls {
+        match is_ours(&call, host) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(Refusal(why)) => return refuse(&why),
+        }
+        let body = match host.fetch_body(
+            call.pr.as_deref(),
+            call.cwd.as_deref(),
+            call.repo.as_deref(),
+        ) {
+            Ok(body) => body,
+            Err(err) => return refuse(&format!("could not read the PR description. {err}")),
+        };
+        if let Some(message) = pr_body::body_message(&body) {
+            return refuse(&format!("{message} Then run `gh pr ready` again."));
+        }
+    }
+    (0, None)
+}
+
+/// The whole hook on `input`, the event as Claude Code sends it: any error
+/// or panic refuses. Returns the exit code and the reason to print.
+#[must_use]
+pub fn run(input: &[u8], host: &dyn Host, env_gh_repo: Option<&str>) -> (u8, Option<String>) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let text = std::str::from_utf8(input)
+            .map_err(|err| format!("the hook event is not UTF-8 text ({err})"))?;
+        let event: Value = serde_json::from_str(text)
+            .map_err(|err| format!("the hook event is not JSON ({err})"))?;
+        Ok::<_, String>(decide(&event, host, env_gh_repo))
+    }));
+    match outcome {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(why)) => (
+            REFUSE,
+            Some(format!("{PREFIX}{why}, so the command is refused.")),
+        ),
+        Err(_) => (
+            REFUSE,
+            Some(format!(
+                "{PREFIX}the hook failed, so the command is refused."
+            )),
+        ),
+    }
+}
+
+/// `ready-hook`: reads the event on standard input, decides, prints any
+/// reason on standard error. Returns the exit code, 0 or 2 and nothing
+/// else.
+#[must_use]
+pub fn main() -> u8 {
+    let outcome = catch_unwind(|| {
+        let mut input = Vec::new();
+        if let Err(err) = std::io::stdin().read_to_end(&mut input) {
+            return (
+                REFUSE,
+                Some(format!(
+                    "{PREFIX}could not read the hook event ({err}), so the command is refused."
+                )),
+            );
+        }
+        let env_gh_repo = std::env::var("GH_REPO").ok();
+        run(&input, &Real, env_gh_repo.as_deref())
+    });
+    let (code, reason) = outcome.unwrap_or_else(|_| {
+        (
+            REFUSE,
+            Some(format!(
+                "{PREFIX}the hook failed, so the command is refused."
+            )),
+        )
+    });
+    if let Some(reason) = reason {
+        // A closed standard error must not change the answer.
+        writeln!(std::io::stderr(), "{reason}").ok();
+    }
+    if code == 0 { 0 } else { REFUSE }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::pr_body::tests::{empty_review, filled};
+
+    const OURS: &[&str] = &["https://github.com/jonyardley/ostinato.git"];
+    const INTRADA: &[&str] = &["git@github.com:jonyardley/intrada.git"];
+
+    /// One description fetched: the PR, the folder and the repo.
+    type Fetch = (Option<String>, Option<PathBuf>, Option<String>);
+
+    enum Remotes {
+        List(Vec<String>),
+        Fail(String),
+        ByDir(HashMap<PathBuf, Vec<String>>),
+    }
+
+    /// gh and git replaced by fakes.
+    struct Fake {
+        bodies: HashMap<String, String>,
+        body: String,
+        error: Option<String>,
+        remotes: Remotes,
+        fetched: RefCell<Vec<Fetch>>,
+        panics: bool,
+    }
+
+    impl Fake {
+        fn new(body: &str) -> Self {
+            Self {
+                bodies: HashMap::new(),
+                body: body.to_owned(),
+                error: None,
+                remotes: Remotes::List(list(OURS)),
+                fetched: RefCell::new(Vec::new()),
+                panics: false,
+            }
+        }
+
+        fn remotes(mut self, urls: &[&str]) -> Self {
+            self.remotes = Remotes::List(list(urls));
+            self
+        }
+    }
+
+    impl Host for Fake {
+        fn fetch_body(
+            &self,
+            pr: Option<&str>,
+            cwd: Option<&Path>,
+            repo: Option<&str>,
+        ) -> Result<String, String> {
+            self.fetched.borrow_mut().push((
+                pr.map(str::to_owned),
+                cwd.map(Path::to_path_buf),
+                repo.map(str::to_owned),
+            ));
+            if let Some(err) = &self.error {
+                return Err(err.clone());
+            }
+            if let Some(body) = pr.and_then(|pr| self.bodies.get(pr)) {
+                return Ok(body.clone());
+            }
+            Ok(self.body.clone())
+        }
+
+        fn remote_urls(&self, cwd: &Path) -> Result<Vec<String>, String> {
+            assert!(!self.panics, "a fault inside the hook");
+            match &self.remotes {
+                Remotes::List(urls) => Ok(urls.clone()),
+                Remotes::Fail(err) => Err(err.clone()),
+                Remotes::ByDir(map) => Ok(map[cwd].clone()),
+            }
+        }
+    }
+
+    fn list(urls: &[&str]) -> Vec<String> {
+        urls.iter().map(|u| (*u).to_owned()).collect()
+    }
+
+    fn bash(command: &str) -> Value {
+        serde_json::json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": "/work/ostinato"})
+    }
+
+    fn code(event: &Value, host: &Fake) -> u8 {
+        decide(event, host, None).0
+    }
+
+    fn refused(command: &str, host: &Fake) -> bool {
+        code(&bash(command), host) == 2
+    }
+
+    fn passed(command: &str, host: &Fake) -> bool {
+        code(&bash(command), host) == 0
+    }
+
+    // What must still pass.
+
+    #[test]
+    fn other_commands_pass() {
+        let host = Fake::new(&empty_review());
+        for command in [
+            "cargo test",
+            "ls -la",
+            "echo it's high time",
+            "git log --oneline | head",
+            "cat <<'EOF'\nit's already done, ready or not\nEOF",
+            "echo the merge is ready",
+        ] {
+            assert!(passed(command, &host), "{command}");
+        }
+        assert_eq!(
+            code(&serde_json::json!({"tool_name": "Edit"}), &Fake::new("")),
+            0
+        );
+    }
+
+    #[test]
+    fn gh_look_alikes_pass() {
+        let host = Fake::new(&empty_review());
+        for command in [
+            "gh pr view 5",
+            "gh pr view 5 --json body",
+            "gh pr list --state open",
+            "gh pr checks 5 --watch",
+            "gh pr create --draft --title x --body-file body.md",
+            "gh pr merge --help >/dev/null; echo done",
+            "gh issue view 1",
+            "gh pr view 5 --json isDraft --jq .isDraft | grep -q ready",
+            "gh api repos/{owner}/{repo}/pulls/5 --jq .mergeable",
+            "git commit -m \"then; gh pr ready 12\"",
+            "git commit -F msg.txt && gh pr view 5",
+        ] {
+            assert!(passed(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn ready_on_another_repo_passes() {
+        let host = Fake::new("");
+        for command in [
+            "gh pr ready 3 -R jonyardley/intrada",
+            "gh pr ready 3 --repo=jonyardley/intrada",
+            "gh pr ready 3 -Rjonyardley/intrada",
+            "GH_REPO=jonyardley/intrada gh pr ready 3",
+            "gh pr ready https://github.com/jonyardley/intrada/pull/3",
+            "gh pr ready 3 -R https://github.com/jonyardley/intrada.git/",
+        ] {
+            assert!(passed(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn ready_in_another_repos_directory_passes() {
+        assert!(passed(
+            "gh pr ready 3",
+            &Fake::new(&empty_review()).remotes(INTRADA)
+        ));
+        let mut host = Fake::new(&empty_review());
+        host.remotes = Remotes::ByDir(HashMap::from([(
+            PathBuf::from("/work/intrada"),
+            list(INTRADA),
+        )]));
+        assert!(passed("cd /work/intrada && gh pr ready 3", &host));
+    }
+
+    #[test]
+    fn ready_with_filled_body_passes() {
+        let host = Fake::new(&filled());
+        assert_eq!(code(&bash("gh pr ready 12"), &host), 0);
+        assert_eq!(code(&bash("gh pr ready 12\ngh pr view 12"), &host), 0);
+    }
+
+    #[test]
+    fn undo_passes() {
+        let host = Fake::new("");
+        assert!(passed("gh pr ready 12 --undo", &host));
+        assert!(passed("gh pr ready 12 --undo=true", &host));
+    }
+
+    // Refusals by the description check.
+
+    #[test]
+    fn ready_with_empty_review_is_refused() {
+        let host = Fake::new(&empty_review());
+        for command in [
+            "gh pr ready 12",
+            "cd x && gh pr ready",
+            "gh -R jonyardley/ostinato pr ready 1",
+            "gh pr ready 5 --undo=false",
+            "gh pr ready 5 2>/dev/null",
+            "gh 2>/dev/null pr ready 5",
+            "/opt/homebrew/bin/gh pr ready 5",
+            "g\"h\" pr re\\ady 5",
+            "if true; then gh pr ready 5; fi",
+            "time gh pr ready 5",
+            "gh pr \\\n  ready 5",
+            "gh \\\n  pr ready 5",
+            "\\\n  gh pr ready 5",
+            "g\\\nh pr ready 5",
+        ] {
+            assert!(refused(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn every_ready_call_is_checked() {
+        let mut host = Fake::new(&filled());
+        host.bodies = HashMap::from([
+            ("3".to_owned(), String::new()),
+            ("5".to_owned(), empty_review()),
+        ]);
+        assert_eq!(
+            code(
+                &bash("gh pr ready 3 -R jonyardley/intrada && gh pr ready 5"),
+                &host
+            ),
+            2
+        );
+        let host = Fake::new(&empty_review());
+        assert!(refused("gh pr ready 4 --undo; gh pr ready 5", &host));
+        assert!(refused("gh pr view 5 --json body\ngh pr ready 5", &host));
+        let host = Fake::new(&filled());
+        assert_eq!(code(&bash("gh pr ready 1; gh pr ready 2"), &host), 0);
+        let prs: Vec<Option<String>> = host.fetched.borrow().iter().map(|f| f.0.clone()).collect();
+        assert_eq!(prs, [Some("1".to_owned()), Some("2".to_owned())]);
+    }
+
+    #[test]
+    fn repo_spellings_count_as_ours() {
+        let host = Fake::new(&empty_review());
+        for repo in [
+            "jonyardley/ostinato",
+            "JonYardley/Ostinato",
+            "github.com/jonyardley/ostinato",
+            "https://github.com/jonyardley/ostinato",
+            "https://github.com/jonyardley/ostinato/",
+            "https://github.com/jonyardley/ostinato.git",
+            "git@github.com:jonyardley/ostinato.git",
+            "ssh://git@github.com/jonyardley/ostinato.git",
+            "someone/ostinato/extra/parts",
+            "ostinato",
+            "",
+        ] {
+            assert!(
+                refused(&format!("gh pr ready 5 -R '{repo}'"), &host),
+                "{repo}"
+            );
+        }
+        assert!(refused(
+            "gh pr ready https://GitHub.com/JonYardley/Ostinato/pull/5/",
+            &host
+        ));
+        assert!(refused("gh pr ready https://example.com/not-a-pr", &host));
+    }
+
+    #[test]
+    fn lookalike_repo_names_are_not_ours() {
+        assert!(!ours(parse_repo("evil/ostinato").as_ref()));
+        assert!(!ours(parse_repo("jonyardley/ostinato-x").as_ref()));
+    }
+
+    #[test]
+    fn repo_spellings_are_read_like_gh() {
+        let pair = |o: &str, r: &str| Some((o.to_owned(), r.to_owned()));
+        assert_eq!(parse_repo("git@github.com:a/b.git"), pair("a", "b"));
+        assert_eq!(parse_repo("ssh://git@github.com/a/b.git/"), pair("a", "b"));
+        assert_eq!(parse_repo("git@host:22/a/b"), pair("a", "b"));
+        assert_eq!(parse_repo("a/b"), pair("a", "b"));
+        assert_eq!(parse_repo("h/a/b"), pair("a", "b"));
+        assert_eq!(parse_repo("a"), None);
+        assert_eq!(parse_repo("a//b"), None);
+        assert_eq!(
+            parse_pr_url("https://github.com/a/b/pull/5"),
+            pair("a", "b")
+        );
+        assert_eq!(parse_pr_url("https://github.com/a/b/issues/5"), None);
+    }
+
+    #[test]
+    fn repo_from_the_directory() {
+        let body = empty_review();
+        assert!(refused("gh pr ready 5", &Fake::new(&body).remotes(OURS)));
+        let both: Vec<&str> = INTRADA.iter().chain(OURS).copied().collect();
+        assert!(refused("gh pr ready 5", &Fake::new(&body).remotes(&both)));
+        assert!(refused(
+            "gh pr ready 5",
+            &Fake::new(&body).remotes(&["/some/local/path"])
+        ));
+        assert!(refused("gh pr ready 5", &Fake::new(&body).remotes(&[])));
+        let mut failing = Fake::new(&body);
+        failing.remotes = Remotes::Fail("not a repo".to_owned());
+        assert!(refused("gh pr ready 5", &failing));
+        assert!(refused(
+            "cd $DIR && gh pr ready 5",
+            &Fake::new(&body).remotes(INTRADA)
+        ));
+        let no_cwd =
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "gh pr ready 5"}});
+        assert_eq!(code(&no_cwd, &Fake::new("").remotes(INTRADA)), 2);
+    }
+
+    #[test]
+    fn gh_repo_in_the_command_or_environment_counts() {
+        assert!(refused(
+            "export GH_REPO=jonyardley/ostinato; gh pr ready 5",
+            &Fake::new(&empty_review()).remotes(INTRADA)
+        ));
+        let host = Fake::new("").remotes(INTRADA);
+        assert_eq!(
+            decide(&bash("gh pr ready 5"), &host, Some("jonyardley/ostinato")).0,
+            2
+        );
+        // And without it, the same call in Intrada's folder passes.
+        assert_eq!(decide(&bash("gh pr ready 5"), &host, None).0, 0);
+    }
+
+    #[test]
+    fn unreadable_description_is_refused() {
+        let mut host = Fake::new(&filled());
+        host.error = Some("offline".to_owned());
+        assert_eq!(code(&bash("gh pr ready 12"), &host), 2);
+    }
+
+    // Refusals because the hook cannot tell what runs.
+
+    #[test]
+    fn wrappers_are_refused() {
+        let host = Fake::new(&filled());
+        for command in [
+            "bash -c 'gh pr ready 5'",
+            "sh -c 'gh pr ready 5'",
+            "zsh -c 'gh pr ready 5'",
+            "eval 'gh pr ready 5'",
+            "eval gh pr ready 5",
+            "echo 5 | xargs gh pr ready",
+            "echo 5 | xargs -I{} gh pr ready {}",
+            "env gh pr ready 5",
+            "env GH_REPO=jonyardley/intrada gh pr ready 5",
+            "sudo gh pr ready 5",
+            "command gh pr ready 5",
+            "exec gh pr ready 5",
+            "nohup gh pr ready 5",
+            "timeout 30 gh pr ready 5",
+            "python3 -c \"import os; os.system('gh pr ready 5')\"",
+            "python3.12 -c \"import os; os.system('gh pr ready 5')\"",
+            "echo 'gh pr ready 5' | sh",
+            "bash <<'EOF'\ngh pr ready 5\nEOF",
+            "find . -name x -exec gh pr ready 5 \\;",
+            "alias r='gh pr ready'",
+            "git -c alias.r='!gh pr ready 5' r",
+            "function f { gh pr ready 5; }; f",
+            "time -p gh pr ready 5",
+            "noglob gh pr ready 5",
+            "nocorrect gh pr ready 5",
+            "let x; gh pr ready 5",
+        ] {
+            assert!(refused(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn substitutions_and_subshells_are_refused() {
+        let host = Fake::new(&filled());
+        for command in [
+            "echo $(gh pr ready 5)",
+            "echo \"$(gh pr ready 5)\"",
+            "echo `gh pr ready 5`",
+            "(gh pr ready 5)",
+            "(cd /work/intrada; gh pr ready 5)",
+            "f() { gh pr ready 5; }; f",
+            "cat <(gh pr ready 5)",
+            "x=$(gh pr ready 5)",
+            "gh pr ready $(echo 5)",
+            "cat <<EOF\n$(gh pr ready 5)\nEOF",
+            "echo ${X:-$(gh pr ready 5)}",
+            "echo ${X:-`gh pr ready 5`}",
+            "git commit -m \"$(cat <<'EOF'\nfix gh pr ready\nEOF\n)\"",
+        ] {
+            assert!(refused(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn variables_and_patterns_in_the_gh_position_are_refused() {
+        let host = Fake::new(&filled());
+        for command in [
+            "GH=gh; $GH pr ready 5",
+            "${GH} pr ready 5",
+            "X=g; ${X}h pr ready 5",
+            "gh pr $SUB 5",
+            "gh $GROUP ready 5",
+            "gh pr rea? 5",
+            "gh pr {ready,view} 5",
+            "gh pr ready $PR",
+            "gh pr ready 5 -R $REPO",
+            "gh pr ready 5 $FLAGS",
+            "=gh pr ready 5",
+            "$'\\x67h' pr ready 5",
+            "gh pr $'\\x72eady' 5",
+            "for n in 5; do gh pr ready $n; done",
+        ] {
+            assert!(refused(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn gh_api_ready_and_merge_are_refused() {
+        let host = Fake::new(&filled());
+        for command in [
+            "gh api graphql -f query='mutation { markPullRequestReadyForReview(\
+             input: {pullRequestId: \"PR_x\"}) { clientMutationId } }'",
+            "gh api graphql -F query=@ready.graphql",
+            "gh api graphql --input q.json",
+            "gh api -X PUT repos/jonyardley/ostinato/pulls/5/merge",
+            "gh api --method PUT repos/{owner}/{repo}/pulls/5/merge",
+            "gh api repos/jonyardley/intrada/pulls/3/merge -X PUT",
+            "gh api graphql -f query='mutation { mergePullRequest(input: {}) { x } }'",
+            "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { x } }'",
+            "gh api -X PATCH repos/jonyardley/ostinato/pulls/5 -F draft=false",
+            "Q='markPullRequestReadyForReview'; gh api graphql -f query=\"$Q\"",
+        ] {
+            assert!(refused(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn unreadable_commands_are_refused() {
+        let host = Fake::new(&filled());
+        for command in [
+            "gh pr ready 12 'oops",
+            "gh pr view 5 \"oops",
+            "echo `gh pr view 5",
+            "case x in a) gh pr ready 5;; esac",
+            "echo ) gh",
+            "X=$(echo ready 'oops",
+        ] {
+            assert!(refused(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_case_statement_stays_refused() {
+        // The guard's reader follows this case, which the Python reader
+        // could not; the hook still refuses it, by its own rule.
+        let command = "case x in a) gh pr ready 5;; esac";
+        assert!(parse(command).is_ok());
+        let (code, reason) = decide(&bash(command), &Fake::new(&filled()), None);
+        assert_eq!(code, 2);
+        assert!(reason.unwrap().contains("a case statement"));
+        // A command that cannot run gh is not read, so a case in it passes.
+        assert!(passed("case $x in a) echo a;; esac", &Fake::new("")));
+    }
+
+    #[test]
+    fn the_guards_reader_limits_depth() {
+        let host = Fake::new(&filled());
+        let deep = format!(
+            "echo {}x{}; gh pr view 5",
+            "$(".repeat(ostinato_guard::MAX_DEPTH + 1),
+            ")".repeat(ostinato_guard::MAX_DEPTH + 1)
+        );
+        assert!(refused(&deep, &host));
+    }
+
+    #[test]
+    fn unclosed_quote_without_gh_passes() {
+        let command = "cat <<EOF\nit's already done\nEOF\necho it's";
+        assert!(passed(command, &Fake::new("")));
+    }
+
+    /// The reason the hook gives for `command`, with a filled description,
+    /// so only a refusal for what the command hides can come back.
+    fn reason(command: &str) -> String {
+        let (code, reason) = decide(&bash(command), &Fake::new(&filled()), None);
+        assert_eq!(code, 2, "{command}");
+        reason.unwrap()
+    }
+
+    #[test]
+    fn arithmetic_and_test_brackets_are_refused() {
+        // The guard's reader skips inside `((...))`, quotes included, but zsh
+        // runs `((cmd))` as nested subshells, and bash runs a substitution a
+        // variable holds when arithmetic or `[[` reads it.
+        for command in [
+            "((echo ')'; gh pr ready 14; echo '('))",
+            "echo $((echo ')'; gh pr ready 14; echo '('))",
+            "((echo ')'; g$()h pr re$()ady 14; echo '('))",
+            "((echo ')'; g${x}h pr re${y}ady 14; echo '('))",
+            "x='a[$(gh pr ready 5)]'; (( x ))",
+            "x='a[$(gh pr ready 5)]'; echo $(( x ))",
+            "x='a[$(gh pr ready 5)]'; [[ x -eq 1 ]]",
+            "for ((i=0;i<1;i++)); do gh pr ready 5; done",
+        ] {
+            let why = reason(command);
+            assert!(
+                why.contains("`((`") || why.contains("`[[`"),
+                "{command}: {why}"
+            );
+        }
+        for command in [
+            "x='a[$(gh pr ready 5)]'; let x",
+            "x='a[$(gh pr ready 5)]'; echo ${a[x]}",
+        ] {
+            assert!(reason(command).contains("text holding"), "{command}");
+        }
+        // Split across variables, no one word holds `$(`; the subscript or
+        // `$[` that would join and run it is refused instead.
+        for command in [
+            "x='a[$'; y='(gh pr ready 5)]'; echo ${a[$x$y]}",
+            "p='a[$'; q='(gh pr ready 5)]'; x=$p$q; echo ${a[x]}",
+            "p='a[$'; q='(gh pr ready 5)]'; x=$p$q; echo $[x]",
+            "p='a[$'; q='(gh pr ready 5)]'; x=$p$q; a[x]=1",
+            "p='a[$'; q='(gh pr ready 5)]'; x=$p$q; printf -v 'a[x]' 1",
+            "p='a[$'; q='(gh pr ready 5)]'; x=$p$q; test -v 'a[x]'",
+        ] {
+            let why = reason(command);
+            assert!(
+                why.contains("subscript") || why.contains("arithmetic"),
+                "{command}: {why}"
+            );
+        }
+        // With no `[` in any word, as when ANSI-C quoting spells it, every
+        // other place bash evaluates arithmetic is refused by its own rule.
+        let split = "p=a; o=$'\\x5b\\x24'; q='(gh pr ready 5)]'; x=$p$o$q;";
+        for (tail, says) in [
+            ("echo $[x]", "`$[...]`"),
+            ("echo ${v:x}", "`${v:x}`"),
+            ("set -- a; echo ${1:x}", "`${1:x}`"),
+            ("y=a; echo ${!y}", "`${!y}`"),
+            ("echo ${a[x]}", "`${a[x]}`"),
+            ("declare -i z=x", "declare"),
+            ("typeset -i z=x", "typeset"),
+            ("local -i z=x", "local"),
+            ("export -n z", "export"),
+            ("let x", "let"),
+            ("(( x ))", "`((`"),
+            ("[[ x -eq 1 ]]", "`[[`"),
+        ] {
+            let command = format!("{split} {tail}");
+            let why = reason(&command);
+            assert!(why.contains(says), "{command}: {why}");
+        }
+        // Without gh and ready or merge, arithmetic and `[[` pass.
+        let host = Fake::new(&empty_review());
+        for command in [
+            "echo $((1+2))",
+            "for ((i=0;i<3;i++)); do echo $i; done",
+            "[[ -n $HOME ]] && echo yes",
+            "(( 1 )) && gh pr view 5",
+        ] {
+            assert!(passed(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn expansions_that_hide_gh_or_ready_are_read_through() {
+        for command in [
+            "g$()h pr re$()ady 14",
+            "g``h pr re``ady 14",
+            "g${x}h pr re${y}ady 14",
+            "g$@h pr re$@ady 14",
+            "g$()h pr $'\\x72eady' 14",
+            "$GH pr $'\\x72eady' 14",
+            "g$()h pr view 14",
+            "/opt/homebrew/bin/g? pr ready 14",
+            "/opt/homebrew/bin/g? pr rea?y 14",
+            "echo 14 | xargs /opt/homebrew/bin/g? pr ready",
+            "x=$(echo 'g'h); $x pr re$()ady 5",
+            // A wrapper with a computed argument, which can be gh.
+            "T=$(printf '\\x67h'); echo pr ready 14 | xargs $T",
+            // A pattern anywhere can spell ready, not only in the name.
+            "T=$(printf '\\x67h'); $T pr rea?y 14",
+        ] {
+            reason(command);
+        }
+        // A command that expands anything is read, so one the reader cannot
+        // follow is refused.
+        reason("g$()h pr view 5 'oops");
+        // Honest commands with expansions or patterns still pass.
+        let host = Fake::new(&empty_review());
+        for command in [
+            "echo $HOME",
+            "awk '{print $1}' file",
+            "IFS=$'\\n'; for f in $(ls); do echo $f; done",
+            "ls *.md | xargs grep -l ready",
+            "case $x in a) echo a;; esac",
+            "gh pr view $(git branch --show-current) --json files --jq '.files[].path'",
+            "gh pr list --state merged | awk '{print $1}'",
+            "for f in *.md; do grep -l ready \"$f\"; done",
+            "git log --merges --format='%h %s' | head",
+            "echo \"merged ${COUNT} PRs\"",
+            "gh pr view 14 --json mergeable --jq .mergeable",
+            "for f in crates/*/Cargo.toml; do echo $f; done",
+        ] {
+            assert!(passed(command, &host), "{command}");
+        }
+        // Accepted false refusals: honest lines refused because the hook
+        // leans strict. The first runs a wrapper with a computed argument
+        // in a line that mentions merge; the second has a pattern word,
+        // which counts as mentioning ready, and a computed command name.
+        // The third mentions gh and ready and has a `[` in a word, which
+        // bash could read as an array subscript.
+        for command in [
+            "find \"$d\" -name '*.rs' | xargs grep -l merge",
+            "for f in *.rs; do \"$TOOL\" \"$f\"; done",
+            "gh pr checks 14 --json name,bucket --jq '.[] | .name' | grep -i ready",
+        ] {
+            assert!(!passed(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn locale_quoting_is_refused() {
+        for command in [
+            "$\"gh\" pr ready 14",
+            "gh pr $\"ready\" 14",
+            "echo \"'\"; $\"gh\" pr ready 14; echo \"'\"",
+        ] {
+            assert!(reason(command).contains("$\"...\""), "{command}");
+        }
+    }
+
+    #[test]
+    fn monitor_commands_are_checked_like_bash() {
+        let monitor = |command: &str| serde_json::json!({"tool_name": "Monitor", "tool_input": {"command": command, "description": "x"}, "cwd": "/work/ostinato"});
+        assert_eq!(
+            code(&monitor("gh pr ready 5"), &Fake::new(&empty_review())),
+            2
+        );
+        assert_eq!(code(&monitor("gh pr ready 5"), &Fake::new(&filled())), 0);
+        assert_eq!(
+            code(&monitor("echo $(gh pr ready 5)"), &Fake::new(&filled())),
+            2
+        );
+        assert_eq!(code(&monitor("tail -f log"), &Fake::new("")), 0);
+        // A WebSocket monitor runs no shell; one with neither is refused.
+        let ws =
+            serde_json::json!({"tool_name": "Monitor", "tool_input": {"ws": {"url": "wss://x"}}});
+        assert_eq!(code(&ws, &Fake::new("")), 0);
+        let neither =
+            serde_json::json!({"tool_name": "Monitor", "tool_input": {"description": "x"}});
+        assert_eq!(code(&neither, &Fake::new("")), 2);
+        let both =
+            serde_json::json!({"tool_name": "Monitor", "tool_input": {"ws": {}, "command": 5}});
+        assert_eq!(code(&both, &Fake::new("")), 2);
+    }
+
+    // Inputs the hook cannot read.
+
+    #[test]
+    fn odd_events_are_refused() {
+        let host = Fake::new(&filled());
+        for event in [
+            serde_json::json!({}),
+            serde_json::json!([]),
+            Value::Null,
+            serde_json::json!("gh pr ready 5"),
+            serde_json::json!(3),
+            serde_json::json!({"tool_name": 7}),
+            serde_json::json!({"tool_name": "Bash"}),
+            serde_json::json!({"tool_name": "Bash", "tool_input": []}),
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": 5}}),
+        ] {
+            assert_eq!(code(&event, &host), 2, "{event}");
+        }
+    }
+
+    #[test]
+    fn errors_inside_the_hook_are_refused() {
+        let mut host = Fake::new(&filled());
+        host.panics = true;
+        let input = bash("gh pr ready 5").to_string();
+        let (code, reason) = run(input.as_bytes(), &host, None);
+        assert_eq!(code, 2);
+        assert!(reason.unwrap().starts_with(PREFIX));
+        for bad in [&b""[..], b"not json", b"\xff\xfe"] {
+            assert_eq!(run(bad, &host, None).0, 2);
+        }
+    }
+}

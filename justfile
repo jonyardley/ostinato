@@ -10,11 +10,11 @@ default:
 # Everything a pull request must pass: format, lints, tests, licences and
 # advisories, secrets in the whole history, no lint escapes, and no .jsonl
 # outside fixtures/.
-check: fmt clippy test scripts-test lints deny secrets jsonl
+check: fmt clippy test lints deny secrets jsonl
 
 # What the pre-commit hook runs: the same, except the secret scan looks only
 # at what is staged and cargo deny skips advisories when offline.
-pre-commit: fmt clippy test scripts-test lints deny-local secrets-staged jsonl
+pre-commit: fmt clippy test lints deny-local secrets-staged jsonl
 
 # Formatting, checked not applied. `cargo fmt` applies it.
 fmt:
@@ -24,19 +24,16 @@ fmt:
 clippy:
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
-# The Rust tests.
+# The Rust tests, the repo tools' own included: the PR description
+# check, the hook that checks it before an agent marks a PR ready (and its
+# wrapper script), and the lint escape check, all in crates/repo-tools.
 test:
     cargo test --workspace --locked
-
-# The tests for the PR description check, the gh pr ready hook and the lint
-# escape check.
-scripts-test:
-    python3 -m unittest discover -s scripts -p 'test_*.py'
 
 # No allow or expect lint attributes, and every crate takes the workspace
 # lints.
 lints:
-    python3 scripts/check_lints.py
+    cargo run --quiet --locked -p ostinato-repo-tools -- check-lints
 
 # Licences, advisories, bans and sources.
 deny:
@@ -69,7 +66,7 @@ jsonl:
 
 # Checks a pull request's description by hand, before `gh pr ready`.
 pr-body pr="":
-    python3 scripts/pr_body.py {{pr}}
+    cargo run --quiet --locked -p ostinato-repo-tools -- pr-body {{pr}}
 
 # Builds osti and puts it on your PATH.
 install:

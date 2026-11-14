@@ -23,9 +23,13 @@ jobs:
     # commit would replace an earlier failure with a pass.
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    # Long enough to build the check (crates/repo-tools) from cold.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: python3 scripts/pr_body.py
+      # The toolchain rust-toolchain.toml names.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo run --quiet --locked -p ostinato-repo-tools -- pr-body

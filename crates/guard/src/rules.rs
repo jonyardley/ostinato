@@ -18,17 +18,17 @@ use crate::shell::{self, Redirect, Simple, Word};
 use crate::{api, protect};
 
 /// Words that open a compound command; the command proper follows.
-const LEADING_RESERVED: &[&str] = &[
+pub const LEADING_RESERVED: &[&str] = &[
     "!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "time",
 ];
 
 /// Words that open a line with no command of their own in it.
-const HEADERS: &[&str] = &["for", "select", "case", "esac", "in", "[", "[[", "test"];
+pub const HEADERS: &[&str] = &["for", "select", "case", "esac", "in", "[", "[[", "test"];
 
 /// Commands that run another command, or a script, given as their
 /// arguments or their input. Matched on the name without any version, so
 /// python3.12 counts as python. The same list as `scripts/hooks/guard_ready.py`.
-const WRAPPERS: &[&str] = &[
+pub const WRAPPERS: &[&str] = &[
     "bash",
     "sh",
     "zsh",
@@ -1991,7 +1991,8 @@ fn is_gh_or_git(word: &Word) -> bool {
     base == "gh" || base == "git" || base.starts_with("git-")
 }
 
-fn is_wrapper(name: &str) -> bool {
+#[must_use]
+pub fn is_wrapper(name: &str) -> bool {
     let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
     WRAPPERS.contains(&name) || WRAPPERS.contains(&bare)
 }
