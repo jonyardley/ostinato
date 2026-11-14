@@ -79,91 +79,191 @@ pub const SESSION_ENV: &str = "~/.claude/session-env";
 /// admin folder (HEAD, the index, logs) stays writable, or commits fail.
 pub const ADMIN_FILES: [&str; 3] = ["commondir", "gitdir", "config.worktree"];
 
-/// The admin folder of the linked git worktree at `worktree`, read from its
-/// `.git` file (`gitdir: <path>`, relative to the worktree when not
-/// absolute) and resolved to its real path, since the sandbox matches real
-/// paths. `None` when `.git` is no file: a plain checkout, whose `.git`
-/// folder must stay writable for commits, or no repository at all.
+/// The files and folder in a repository's own git folder (a plain
+/// checkout's `.git`, or a linked worktree's common git dir) whose change
+/// runs code: the config, the per worktree config and the hooks. Claude
+/// Code's sandbox already denies writes to `config` and `hooks` there;
+/// they are written so the block holds on its own. HEAD, the index, refs,
+/// objects and logs stay writable, or commits fail.
+pub const GIT_DIR_FILES: [&str; 3] = ["config", "config.worktree", "hooks"];
+
+/// What kind of git checkout the worktree is, as far as the install's
+/// protection goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checkout {
+    /// No `.git` at all.
+    NoRepository,
+    /// A `.git` folder: a plain checkout.
+    Plain,
+    /// A `.git` file naming the admin folder of a linked worktree, and the
+    /// common git dir that admin folder's `commondir` names, both by their
+    /// real, absolute paths.
+    Linked {
+        /// `<common git dir>/worktrees/<name>`.
+        admin: PathBuf,
+        /// The repository's shared git folder.
+        common: PathBuf,
+    },
+}
+
+/// Characters a permission rule or a sandbox path would read as a pattern
+/// or as the rule's end, so a path holding one cannot be written literally.
+const PATTERN_CHARS: [char; 8] = ['*', '?', '[', ']', '{', '}', '(', ')'];
+
+/// Works out what kind of checkout `worktree` is. A linked worktree's
+/// admin folder is read from its `.git` file (`gitdir: <path>`, relative to
+/// the worktree when not absolute) and its common git dir from the admin
+/// folder's `commondir` (relative to the admin folder when not absolute),
+/// each resolved to its real path, since the sandbox matches real paths.
 ///
 /// # Errors
 ///
-/// A message when `.git` is a file that cannot be read, does not name a
-/// folder, or names one that is not there: a silent skip would leave the
-/// files open.
-pub fn worktree_admin(worktree: &Path) -> Result<Option<PathBuf>, String> {
+/// A message when `.git` is a symbolic link or something other than a
+/// file or a folder, when it cannot be looked at, when it is a file that
+/// does not name a folder, when `commondir` does not, or when either path
+/// holds a character a rule would read as a pattern: a silent skip would
+/// leave the files open.
+pub fn checkout(worktree: &Path) -> Result<Checkout, String> {
     let dot_git = worktree.join(".git");
-    match std::fs::symlink_metadata(&dot_git) {
-        Ok(meta) if meta.is_file() => {}
-        _ => return Ok(None),
+    let meta = match std::fs::symlink_metadata(&dot_git) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Checkout::NoRepository);
+        }
+        Err(err) => {
+            return Err(format!(
+                "could not look at {} ({err}), so the worktree's git files could \
+                 not be protected",
+                dot_git.display()
+            ));
+        }
+    };
+    if meta.is_dir() {
+        return Ok(Checkout::Plain);
     }
-    let text = std::fs::read_to_string(&dot_git)
-        .map_err(|err| format!("could not read {}: {err}", dot_git.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{} is a symbolic link or not a plain file or folder, so the \
+             worktree's git files could not be protected",
+            dot_git.display()
+        ));
+    }
+    let admin = named_folder(&dot_git, "gitdir:", worktree)?;
+    let commondir = admin.join("commondir");
+    let common = named_folder(&commondir, "", &admin)?;
+    for path in [&admin, &common] {
+        let text = path.to_string_lossy();
+        if text.contains(PATTERN_CHARS) || text.chars().any(char::is_control) {
+            return Err(format!(
+                "{} holds a character a permission rule or a sandbox path would \
+                 read as a pattern, so the worktree's git files could not be \
+                 protected",
+                path.display()
+            ));
+        }
+    }
+    Ok(Checkout::Linked { admin, common })
+}
+
+/// The real path of the folder the first line of `file` names after
+/// `prefix`, relative to `base` when not absolute.
+fn named_folder(file: &Path, prefix: &str, base: &Path) -> Result<PathBuf, String> {
+    let text = std::fs::read_to_string(file).map_err(|err| {
+        format!(
+            "could not read {} ({err}), so the worktree's git files could not \
+             be protected",
+            file.display()
+        )
+    })?;
     let named = text
         .lines()
         .next()
-        .and_then(|line| line.strip_prefix("gitdir:"))
+        .and_then(|line| line.strip_prefix(prefix))
         .map(str::trim)
         .filter(|path| !path.is_empty())
         .ok_or_else(|| {
             format!(
-                "{} is a file that does not start with a gitdir: line, so the \
-                 worktree's git files could not be protected",
-                dot_git.display()
+                "{} does not name a folder on its first line, so the worktree's \
+                 git files could not be protected",
+                file.display()
             )
         })?;
-    let admin = worktree.join(named);
-    let real = std::fs::canonicalize(&admin).map_err(|err| {
+    let path = base.join(named);
+    let real = std::fs::canonicalize(&path).map_err(|err| {
         format!(
             "{} names {}, which could not be found ({err}), so the worktree's \
              git files could not be protected",
-            dot_git.display(),
-            admin.display()
+            file.display(),
+            path.display()
         )
     })?;
     if !real.is_dir() {
         return Err(format!(
             "{} names {}, which is not a folder, so the worktree's git files \
              could not be protected",
-            dot_git.display(),
+            file.display(),
             real.display()
         ));
     }
-    Ok(Some(real))
+    Ok(real)
+}
+
+/// The paths of the git files the install protects in `checkout`, each
+/// with whether it is a folder: in a plain checkout the [`GIT_DIR_FILES`]
+/// under `./.git`, relative to the worktree; in a linked worktree its
+/// `.git` file, then the [`ADMIN_FILES`] and the common git dir's
+/// [`GIT_DIR_FILES`] by absolute path. None outside a repository.
+fn git_paths(checkout: &Checkout) -> Vec<(String, bool)> {
+    let is_folder = |file: &str| file == "hooks";
+    match checkout {
+        Checkout::NoRepository => Vec::new(),
+        Checkout::Plain => GIT_DIR_FILES
+            .iter()
+            .map(|file| (format!("./.git/{file}"), is_folder(file)))
+            .collect(),
+        Checkout::Linked { admin, common } => std::iter::once(("./.git".to_owned(), false))
+            .chain(
+                ADMIN_FILES
+                    .iter()
+                    .map(|file| (admin.join(file).to_string_lossy().into_owned(), false)),
+            )
+            .chain(GIT_DIR_FILES.iter().map(|file| {
+                (
+                    common.join(file).to_string_lossy().into_owned(),
+                    is_folder(file),
+                )
+            }))
+            .collect(),
+    }
 }
 
 /// The sandbox paths a sandboxed command may not write: the files the
 /// install protects, relative to the worktree (a leading `./` anchors a
 /// sandbox path in the local settings at the session's working folder);
-/// then, in a linked worktree whose admin folder is `admin`, its `.git`
-/// file and the [`ADMIN_FILES`] there, by absolute path (a leading `/` is
-/// the root of the disk in a sandbox path).
-pub fn deny_write(admin: Option<&Path>) -> impl Iterator<Item = String> {
-    let protected = crate::install::PROTECTED
+/// then the checkout's git files (a leading `/` is the root of the disk
+/// in a sandbox path, and a folder covers all it holds).
+pub fn deny_write(checkout: &Checkout) -> impl Iterator<Item = String> {
+    crate::install::PROTECTED
         .iter()
-        .map(|path| format!("./{path}"));
-    let linked = admin.into_iter().flat_map(|admin| {
-        std::iter::once("./.git".to_owned()).chain(
-            ADMIN_FILES
-                .iter()
-                .map(move |file| admin.join(file).to_string_lossy().into_owned()),
-        )
-    });
-    protected.chain(linked)
+        .map(|path| format!("./{path}"))
+        .chain(git_paths(checkout).into_iter().map(|(path, _)| path))
 }
 
-/// The `Edit` deny rules matching the linked worktree entries of
-/// [`deny_write`], for the file tools, which run outside the sandbox: the
-/// worktree's `.git` file (a leading `/` anchors a permission rule at the
-/// session's working folder) and the [`ADMIN_FILES`] in `admin` by
-/// absolute path (`//` in a permission rule). None outside a linked
-/// worktree.
-pub fn git_edit_rules(admin: Option<&Path>) -> impl Iterator<Item = String> {
-    admin.into_iter().flat_map(|admin| {
-        std::iter::once("Edit(/.git)".to_owned()).chain(
-            ADMIN_FILES
-                .iter()
-                .map(move |file| format!("Edit(/{})", admin.join(file).to_string_lossy())),
-        )
+/// The `Edit` deny rules matching the git entries of [`deny_write`], for
+/// the file tools, which run outside the sandbox. In a permission rule a
+/// single leading `/` anchors at the session's working folder, so a
+/// `./` path becomes `/...` and an absolute path `//...`; a folder gets
+/// `/**`.
+pub fn git_edit_rules(checkout: &Checkout) -> impl Iterator<Item = String> {
+    git_paths(checkout).into_iter().map(|(path, folder)| {
+        let rule = path
+            .strip_prefix('.')
+            .map_or_else(|| format!("/{path}"), std::borrow::ToOwned::to_owned);
+        if folder {
+            format!("Edit({rule}/**)")
+        } else {
+            format!("Edit({rule})")
+        }
     })
 }
 
@@ -188,18 +288,18 @@ pub fn file_tool_deny_rules() -> impl Iterator<Item = String> {
 /// Puts the sandbox block into `settings`: each of [`SWITCHES`] and the
 /// strict allowlist set to its value, and each list entry added where the
 /// list lacks it, keeping every entry a project added and the order of
-/// every key. `admin` is the worktree's admin folder when it is a linked
-/// git worktree ([`worktree_admin`]). The work is done on a copy, so a
+/// every key. `checkout` is what kind of git checkout the worktree is
+/// ([`checkout`]). The work is done on a copy, so a
 /// block of an odd shape leaves `settings` as it was.
-pub fn add_sandbox(settings: &mut Json, admin: Option<&Path>) -> Result<(), String> {
+pub fn add_sandbox(settings: &mut Json, checkout: &Checkout) -> Result<(), String> {
     let mut copy = settings.clone();
-    fill(&mut copy, admin)?;
+    fill(&mut copy, checkout)?;
     *settings = copy;
     Ok(())
 }
 
 /// [`add_sandbox`]'s work, which may stop part way.
-fn fill(settings: &mut Json, admin: Option<&Path>) -> Result<(), String> {
+fn fill(settings: &mut Json, checkout: &Checkout) -> Result<(), String> {
     let Json::Object(root) = settings else {
         return Err("does not hold a JSON object; left as it is".to_owned());
     };
@@ -218,7 +318,7 @@ fn fill(settings: &mut Json, admin: Option<&Path>) -> Result<(), String> {
         filesystem,
         "denyWrite",
         "sandbox.filesystem",
-        deny_write(admin),
+        deny_write(checkout),
     )?;
     let network = object(sandbox, "network", "sandbox.network")?;
     let hosts = ALLOWED_DOMAINS.iter().map(|host| (*host).to_owned());
@@ -281,7 +381,7 @@ mod tests {
     #[test]
     fn writes_every_setting_into_an_empty_file() {
         let mut settings = j(json!({}));
-        add_sandbox(&mut settings, None).unwrap();
+        add_sandbox(&mut settings, &Checkout::NoRepository).unwrap();
         assert_eq!(
             sandbox_of(&settings),
             json!({
@@ -329,7 +429,7 @@ mod tests {
             "enableWeakerNetworkIsolation": false,
             "network": { "strictAllowlist": false }
         } }));
-        add_sandbox(&mut settings, None).unwrap();
+        add_sandbox(&mut settings, &Checkout::NoRepository).unwrap();
         let sandbox = sandbox_of(&settings);
         for (key, value) in SWITCHES {
             assert_eq!(sandbox[key], value, "{key}");
@@ -351,9 +451,9 @@ mod tests {
                 "allowMachLookup": ["com.apple.CoreSimulator.CoreSimulatorService"]
             }
         } }));
-        add_sandbox(&mut settings, None).unwrap();
+        add_sandbox(&mut settings, &Checkout::NoRepository).unwrap();
         let once = settings.clone();
-        add_sandbox(&mut settings, None).unwrap();
+        add_sandbox(&mut settings, &Checkout::NoRepository).unwrap();
         assert_eq!(settings, once);
         let sandbox = sandbox_of(&settings);
         // A project's own entries stay, first, in their order.
@@ -390,7 +490,7 @@ mod tests {
             r#"{"model":"opus","sandbox":{"network":{"allowedDomains":[]},"z":1,"enabled":false}}"#,
         )
         .unwrap();
-        add_sandbox(&mut settings, None).unwrap();
+        add_sandbox(&mut settings, &Checkout::NoRepository).unwrap();
         let text = serde_json::to_string(&settings).unwrap();
         assert!(
             text.starts_with(r#"{"model":"opus","sandbox":{"network":{"allowedDomains":["#),
@@ -413,7 +513,10 @@ mod tests {
             json!({ "sandbox": { "enabled": false, "network": { "allowedDomains": "github.com" } } }),
         ] {
             let mut settings = j(bad.clone());
-            assert!(add_sandbox(&mut settings, None).is_err(), "{bad}");
+            assert!(
+                add_sandbox(&mut settings, &Checkout::NoRepository).is_err(),
+                "{bad}"
+            );
             assert_eq!(settings, j(bad));
         }
     }
@@ -462,18 +565,27 @@ mod tests {
     #[test]
     fn a_linked_worktree_denies_its_git_file_and_the_admin_files_only() {
         let dir = scratch("linked");
-        let admin = dir.join("main/.git/worktrees/wt");
+        let common = dir.join("main/.git");
+        let admin = common.join("worktrees/wt");
         std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
         let worktree = dir.join("wt");
         std::fs::create_dir_all(&worktree).unwrap();
         // Relative, as `git worktree add --relative-paths` writes it.
         std::fs::write(worktree.join(".git"), "gitdir: ../main/.git/worktrees/wt\n").unwrap();
-        let found = worktree_admin(&worktree).unwrap().unwrap();
-        assert_eq!(found, admin);
+        let found = checkout(&worktree).unwrap();
+        assert_eq!(
+            found,
+            Checkout::Linked {
+                admin: admin.clone(),
+                common: common.clone()
+            }
+        );
         let mut settings = j(json!({}));
-        add_sandbox(&mut settings, Some(&found)).unwrap();
-        add_sandbox(&mut settings, Some(&found)).unwrap();
+        add_sandbox(&mut settings, &found).unwrap();
+        add_sandbox(&mut settings, &found).unwrap();
         let admin_text = admin.to_string_lossy();
+        let common_text = common.to_string_lossy();
         assert_eq!(
             deny_write_of(&settings),
             [
@@ -484,48 +596,83 @@ mod tests {
                 format!("{admin_text}/commondir"),
                 format!("{admin_text}/gitdir"),
                 format!("{admin_text}/config.worktree"),
+                format!("{common_text}/config"),
+                format!("{common_text}/config.worktree"),
+                format!("{common_text}/hooks"),
             ]
         );
-        // Never the admin folder itself, which holds HEAD and the index
-        // that a commit writes.
-        assert!(!deny_write_of(&settings).contains(&admin_text.into_owned()));
+        // Never the admin folder or the common git dir itself, which hold
+        // HEAD, the index, refs and objects that a commit writes.
+        let denied = deny_write_of(&settings);
+        assert!(!denied.contains(&admin_text.into_owned()));
+        assert!(!denied.contains(&common_text.into_owned()));
         // An absolute gitdir line is read the same.
         std::fs::write(
             worktree.join(".git"),
             format!("gitdir: {}\n", admin.display()),
         )
         .unwrap();
-        assert_eq!(worktree_admin(&worktree).unwrap(), Some(admin));
+        assert_eq!(checkout(&worktree).unwrap(), found);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_plain_checkout_or_no_repository_keeps_git_writable() {
+    fn a_plain_checkout_denies_only_its_config_and_hooks() {
         let dir = scratch("plain");
-        assert_eq!(worktree_admin(&dir).unwrap(), None);
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        assert_eq!(worktree_admin(&dir).unwrap(), None);
+        assert_eq!(checkout(&dir).unwrap(), Checkout::NoRepository);
         let mut settings = j(json!({}));
-        add_sandbox(&mut settings, None).unwrap();
-        // A `.git` folder must stay writable, or commits fail.
+        add_sandbox(&mut settings, &Checkout::NoRepository).unwrap();
         assert!(!deny_write_of(&settings).iter().any(|p| p.contains(".git")));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert_eq!(checkout(&dir).unwrap(), Checkout::Plain);
+        let mut settings = j(json!({}));
+        add_sandbox(&mut settings, &Checkout::Plain).unwrap();
+        // The .git folder itself, HEAD, the index, refs and objects stay
+        // writable, or commits fail.
+        let git: Vec<String> = deny_write_of(&settings)
+            .into_iter()
+            .filter(|p| p.contains(".git"))
+            .collect();
+        assert_eq!(
+            git,
+            ["./.git/config", "./.git/config.worktree", "./.git/hooks"]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_git_file_that_names_nothing_usable_fails() {
+    fn a_git_entry_that_cannot_be_trusted_fails() {
         let dir = scratch("bad-git-file");
+        std::fs::write(dir.join("a-file"), "").unwrap();
         for text in [
             "not a gitdir line\n",
             "gitdir:\n",
             "gitdir: ./missing\n",
             "gitdir: ./a-file\n",
+            // An admin folder with no commondir.
+            "gitdir: ./admin\n",
         ] {
-            std::fs::write(dir.join("a-file"), "").unwrap();
+            std::fs::create_dir_all(dir.join("admin")).unwrap();
             std::fs::write(dir.join(".git"), text).unwrap();
-            let err = worktree_admin(&dir).unwrap_err();
+            let err = checkout(&dir).unwrap_err();
             assert!(err.contains("could not be protected"), "{text}: {err}");
         }
+        // A commondir that names no folder.
+        std::fs::write(dir.join("admin/commondir"), "../nowhere\n").unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: ./admin\n").unwrap();
+        assert!(checkout(&dir).is_err());
+        // A path a rule would read as a pattern.
+        let odd = dir.join("odd[1]");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::write(odd.join("commondir"), ".\n").unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: ./odd[1]\n").unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert!(err.contains("pattern"), "{err}");
+        // A .git that is a symbolic link, even to a folder, is refused.
+        std::fs::remove_file(dir.join(".git")).unwrap();
+        std::os::unix::fs::symlink(dir.join("admin"), dir.join(".git")).unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

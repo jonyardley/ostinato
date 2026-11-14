@@ -1088,12 +1088,38 @@ Beside the hooks, the install writes this block into the worktree's
       }
     }
 
+In a git repository, `denyWrite` gains the files whose change runs
+code. In a plain checkout (a `.git` folder):
+
+    "./.git/config", "./.git/config.worktree", "./.git/hooks"
+
+In a linked git worktree (one whose `.git` is a file, as `git worktree
+add` makes):
+
+    "./.git",
+    "/<common git dir>/worktrees/<name>/commondir",
+    "/<common git dir>/worktrees/<name>/gitdir",
+    "/<common git dir>/worktrees/<name>/config.worktree",
+    "/<common git dir>/config",
+    "/<common git dir>/config.worktree",
+    "/<common git dir>/hooks"
+
+with the admin folder read from the `.git` file, the common git dir from
+the admin folder's `commondir`, each written as its real, absolute path
+(a leading `/` is the root of the disk in a sandbox path, and a folder
+covers all it holds).
+
 and, after its `Edit` rules, a `Read` deny rule for each `denyRead` path,
 with a second one, `Read(<folder>/**)`, for each folder among them, then
 `Edit(~/.claude/session-env/**)`, which keeps the file tools off every
 session's env file: it holds the agent's token and runs before each
 command, so a session that could append to it could hide a shell
-function from the guard.
+function from the guard. Then an `Edit` rule for each git entry above:
+`Edit(/.git/config)` and the like for a path relative to the worktree,
+`Edit(//<absolute path>)` for an absolute one (a single leading `/`
+anchors a permission rule at the working folder, so an absolute path
+takes two), with `/**` after the hooks folder. Last, in `permissions`, it
+sets `"blockWritesOutsideWorkingDirectories": true`.
 
 - `enabled` turns the sandbox on; `failIfUnavailable` makes the session
   refuse to start, rather than run unsandboxed, when the sandbox cannot.
@@ -1121,6 +1147,35 @@ function from the guard.
   feeds the `Edit` deny rules into `denyWrite`, and protects its own
   settings files from sandboxed writes anyway, so these entries repeat
   what those give; they are written so the block holds on its own.
+- The git entries close a way out found in the second review. Claude
+  Code lets a sandboxed command in a linked worktree write the main
+  repository's shared `.git` (it denies only `hooks` and `config`
+  there). Without these entries a command could rewrite the worktree's
+  `.git` file, or `commondir` in its admin folder, to point git at a
+  config holding `core.fsmonitor`, and the owner's next `git status` in
+  that worktree, outside the sandbox, would run it. Claude Code's
+  sandboxing page ("Protected paths" and "Filesystem isolation") says it
+  already denies writes to `config` and `hooks` in the working folder's
+  `.git`, and in a linked worktree's shared `.git`; the install names
+  them anyway, with `config.worktree`, so the block holds on its own.
+  The admin folder and the git folder as a whole are not denied, nor
+  `./.git` in a plain checkout: git writes HEAD, the index, refs,
+  objects and logs there on every commit. A `.git` file that names no
+  folder, a `commondir` that names none, a `.git` that is a symbolic
+  link or neither file nor folder, a `.git` that cannot be looked at,
+  and an admin or common path holding a character a rule would read as
+  a pattern (`*?[]{}()`) each fail the install, since skipping the
+  entries would leave the way open.
+- `blockWritesOutsideWorkingDirectories` makes the Write, Edit and
+  NotebookEdit tools, which run outside the sandbox, refuse any path
+  outside the session's working folders in every permission mode,
+  apart from some of Claude Code's own files (plan files, the
+  scratchpad, a background session's temporary folder). It needs Claude
+  Code 2.1.314 or later. A `true` in any settings file applies, so no
+  other file, the main checkout's included, can lift it. It covers the
+  file tools only, not shell commands, which the sandbox covers. It
+  also removes the `EnterWorktree` and `ExitWorktree` tools, and refuses
+  edits in a subagent's worktree outside the working folders.
 - The `Read` rules exist because the built-in Read, Edit and Write tools
   run outside the sandbox; `denyRead` does not stop them. Claude Code
   feeds `Read` deny rules into `denyRead` too, and checks Grep and Glob
@@ -1188,18 +1243,44 @@ showed `cargo build` and `just check` passing inside the sandbox with
 these `allowWrite` entries, and a git push dry run to Intrada
 authenticating as the agent.
 
-Not checked here: a `git commit` in a git worktree, since a worktree
-could not be started (see above). Claude Code's sandboxing page says a
-session in a linked worktree may write the main repository's shared
-`.git` (refs, objects, the index), except its `hooks` and `config`. A
-git push from the probe folder could not run, since it was no
-repository.
+A third session the same day, after the second review, ran in a linked
+git worktree of the Ostinato checkout (`claude --bg --model sonnet
+--setting-sources project,local`, so the owner's own worktree lease
+hook, which would have refused its commands, stayed out of it), with
+the settings an install from the fix commit wrote: the worktree's
+`.git` file and the admin folder's three files in `denyWrite`, and the
+write block on. The common git dir's `config`, `config.worktree` and
+`hooks` entries and the plain checkout entries came after it, and were
+not in force there. Probes ran from a script, so the guard did not see
+them, and wrote exit codes only.
+
+| Probe | Result |
+| --- | --- |
+| Opening `.git` (the file) for appending, renaming it | exit 1 each |
+| Opening `commondir` and `gitdir` in the admin folder for appending, renaming each | exit 1 each |
+| Creating `config.worktree` in the admin folder | exit 1, not there afterwards |
+| `git status`, `git add` and `git commit --no-verify` of a new file, signing off | exit 0 each; the commit's author `ostinato-agent` |
+| `gh api user --jq .login` | `ostinato-agent` |
+| Owner's `gh auth token`, `GH_TOKEN` and `GH_CONFIG_DIR` unset | exit 1, 0 bytes |
+| `GITHUB_TOKEN` and the enterprise token variables in the environment | none set |
+| Creating and removing a file in `~/.cargo/registry` | exit 0 |
+| Write tool on `.git`, and on `commondir`, with their own content | each refused ("File is in a directory that is denied by your permission settings.") |
+
+The `.git` file, `commondir` and `gitdir` had the same SHA-1 before and
+after. The commit used `--no-verify` because the Ostinato checkout's
+pre-commit hook runs `just pre-commit`, which was not the point here.
+Not tried: renaming the whole admin folder and putting another in its
+place, and a git push. The session was stopped and `claude agents
+--json` listed none of the probe sessions.
 
 ### What it does not block
 
 - Paths not on the list stay readable: the rest of the home folder,
   other projects, `~/.claude` apart from `settings.json`, other tools'
-  config. The sandbox denies by list, not by default.
+  config. As the install sets it, the sandbox denies reads by list, not
+  by default. `permissions.blockReadsOutsideWorkingDirectories: true` would
+  turn that round (see "An option for Jon" below); the install does not
+  set it.
 - The built-in file tools run outside the sandbox. The `Read` rules keep
   them off the listed paths, but Claude Code applies those rules to Grep
   and Glob on a best effort basis only, and the tools can read anything
@@ -1216,14 +1297,37 @@ repository.
 - The main checkout's `.claude/settings.local.json` wins over the
   worktree's on a shared key (see "In a git worktree"), so a
   `"sandbox": {"enabled": false}` there would turn the sandbox off in
-  every worktree of that repository. That was shown for
-  `disableAllHooks`, not checked for the sandbox's keys. A sandboxed
-  command cannot write that file (it sits outside the worktree), but
-  anyone outside the session can.
-- The loop closes both by starting each session with
+  every worktree of that repository. It may do more: if Claude Code
+  merges settings by top-level key rather than key by key, a `sandbox`
+  block there would replace the worktree's whole block, its `denyRead`,
+  `denyWrite` and hosts included. Claude Code's sandboxing page says the
+  filesystem lists merge across scopes and a boolean is taken per key,
+  which points to a key by key merge, but neither case was checked. That
+  was shown for `disableAllHooks` only. A sandboxed command cannot write
+  that file (it sits outside the worktree), but anyone outside the
+  session can.
+- So the loop's launch change is required, not optional: it must start
+  each session with
   `--settings '{"disableAllHooks":false,"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"network":{"strictAllowlist":true}}}'`,
-  which outranks every project and local file. That is the loop's
-  change, not this install's.
+  which outranks every project and local file. Without it, neither the
+  sandbox being on nor the strict host list is assured. That is the
+  loop's change, not this install's. `blockWritesOutsideWorkingDirectories`
+  needs no such help, since a `true` in any file applies.
+- WebFetch and WebSearch run outside the sandbox and ignore
+  `allowedDomains`; they follow permission rules only. A session can
+  send what it reads (the agent's token in the env file among it) to
+  any host through them. Deny rules for both, or `WebFetch(domain:...)`
+  allow rules with the rest asked or denied, would close it; the install
+  writes neither.
+- Refs and objects in the shared `.git` stay writable from a linked
+  worktree, since commits need them. A session can move local `main`,
+  or `origin/main` (a remote tracking ref, not the remote itself), or
+  any other branch, and write objects. A push still goes through the
+  guard and GitHub's rulesets, but the owner's next unsandboxed command
+  that trusts a local ref (a merge, a rebase, a build of `main`) gets
+  what the session put there. The admin folder's other files, HEAD and
+  the index among them, stay writable too, and so does the admin folder
+  itself: renaming it and putting another in its place was not tried.
 - A project's `excludedCommands` run outside the sandbox with the
   owner's full access. The install keeps them without a word.
 - Code the session can change and that later runs outside the sandbox
@@ -1237,6 +1341,12 @@ repository.
     code from outside the worktree, or those paths in `denyWrite`; both
     are the foundation's files, not this install's. Intrada's hooks need
     the same look.
+  - A hooks folder that git config moves into the worktree. Ostinato's
+    own checkout sets `core.hooksPath` to `scripts/hooks`, so its
+    pre-commit hook is a file in the worktree, which a sandboxed command
+    can rewrite and the owner's next commit there runs. The `hooks`
+    entries above cover only the git folder's own hooks. This is the
+    same foundation finding as the hook above.
   - Cargo's shared folders. `~/.cargo/registry` and `~/.cargo/git` are
     writable so builds can fetch crates, and they hold the unpacked
     sources every build on the machine compiles. A session can change a
@@ -1261,6 +1371,21 @@ repository.
 - Settings files are read again when they change. The sandbox and the
   `Edit` rules keep the session off its own settings, but code outside
   the session can still change them.
+
+### An option for Jon: blocking reads outside the worktree
+
+`permissions.blockReadsOutsideWorkingDirectories: true` would make the
+sandbox deny reads of the whole home folder and the other folders that
+hold user files, then open again only the working folders, the session's
+temporary folder and the parts of `~/.claude` a command needs; the file
+tools would refuse such reads too. That closes what denying by list
+leaves open: other projects, other tools' config and any credential not
+on the list. Its cost: while it is on, `allowRead` and `allowWrite`
+entries from repository settings, the local file included unless git
+reports it untracked, stop counting, so cargo's folders and Intrada's
+simulator and Android allowances would need to move to user settings or
+`--add-dir`, and cargo may break as it stands. A `true` in any file
+applies. The install does not set it, and it has not been tried.
 
 ### Which guard rules it makes redundant
 
@@ -1289,9 +1414,10 @@ guard, and GitHub's rulesets, stop it.
 
 - The hook covers Bash and Monitor only. A GitHub MCP tool, or any other
   tool that merges, marks ready or pushes, is outside it, and so are the
-  Edit and Write tools changing `.git/config` or a script. The push rule
-  reads git's push settings at push time, so an edited `.git/config` is
-  still caught there.
+  Edit and Write tools changing a script. The install's `Edit` rules now
+  keep the file tools off `.git/config` and the hooks folder (see "The
+  sandbox"), and the push rule reads git's push settings at push time,
+  so an edited `.git/config` would still be caught there.
 - The deny rules cover the worktree's own `.claude/settings.local.json`,
   marker and `.claude/settings.json`, anchored at the folder the session
   starts in. A session
@@ -1312,10 +1438,11 @@ guard, and GitHub's rulesets, stop it.
   path, found through git (a plain folder has none) and escaped for the
   rule's gitignore style patterns, which this install chose not to write.
   Writing a file outside the worktree normally needs a permission the
-  session must ask for, but an unattended session's permission mode may
-  grant it; whether it does was not tried. The loop can close this by
-  starting each session with `--settings '{"disableAllHooks":false}'`,
-  which outranked the main checkout's file in the check.
+  session must ask for, and `blockWritesOutsideWorkingDirectories` now
+  makes the file tools refuse it in every mode. The loop must close this
+  by starting each session with the `--settings` value in "The sandbox",
+  "What it does not block", which outranked the main checkout's file in
+  the check; it is required, not optional.
 - The hook runs osti by its full path, and nothing stops a session
   replacing the program at that path (`just install`, `cargo install`
   over an osti the hook names, or a copy into place), which would run in

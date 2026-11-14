@@ -698,34 +698,59 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
         &main,
         &["worktree", "add", "-q", &wt.to_string_lossy(), "-b", "wt"],
     )?;
-    let admin = main.join(".git/worktrees/wt").canonicalize()?;
-    let admin = admin.to_string_lossy();
+    let common = main.join(".git").canonicalize()?;
+    let common = common.to_string_lossy();
+    let admin = format!("{common}/worktrees/wt");
     let settings = install_plain(&wt)?;
     let mut want = sandbox_block()["filesystem"]["denyWrite"].clone();
+    let mut rules = deny_rules().as_array().ok_or("no rules")?.clone();
     if let Some(list) = want.as_array_mut() {
         list.push("./.git".into());
+        rules.push("Edit(/.git)".into());
         for file in ["commondir", "gitdir", "config.worktree"] {
             list.push(format!("{admin}/{file}").into());
+            // Two slashes: an absolute path in a permission rule.
+            rules.push(format!("Edit(/{admin}/{file})").into());
         }
+        for file in ["config", "config.worktree", "hooks"] {
+            list.push(format!("{common}/{file}").into());
+        }
+        rules.push(format!("Edit(/{common}/config)").into());
+        rules.push(format!("Edit(/{common}/config.worktree)").into());
+        rules.push(format!("Edit(/{common}/hooks/**)").into());
     }
     assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], want);
-    let deny = settings["permissions"]["deny"]
-        .as_array()
-        .ok_or("no deny list")?;
-    let mut rules = deny_rules().as_array().ok_or("no rules")?.clone();
-    rules.push("Edit(/.git)".into());
-    for file in ["commondir", "gitdir", "config.worktree"] {
-        rules.push(format!("Edit(/{admin}/{file})").into());
-    }
-    assert_eq!(deny, &rules);
-
-    // A plain checkout: its .git folder stays writable, for commits.
-    let settings = install_plain(&main)?;
-    assert_eq!(
-        settings["sandbox"]["filesystem"]["denyWrite"],
-        sandbox_block()["filesystem"]["denyWrite"]
+    // Each rule naming the common git dir is absolute: two slashes.
+    assert!(
+        rules
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|r| r.contains(common.as_ref()))
+            .all(|r| r.starts_with("Edit(//") && !r.starts_with("Edit(///"))
     );
-    assert_eq!(settings["permissions"]["deny"], deny_rules());
+    assert_eq!(
+        settings["permissions"]["deny"],
+        serde_json::Value::Array(rules)
+    );
+
+    // A plain checkout: its .git folder stays writable, for commits, but
+    // not its config or hooks.
+    let settings = install_plain(&main)?;
+    let mut want = sandbox_block()["filesystem"]["denyWrite"].clone();
+    let mut rules = deny_rules().as_array().ok_or("no rules")?.clone();
+    if let Some(list) = want.as_array_mut() {
+        for file in ["config", "config.worktree", "hooks"] {
+            list.push(format!("./.git/{file}").into());
+        }
+    }
+    rules.push("Edit(/.git/config)".into());
+    rules.push("Edit(/.git/config.worktree)".into());
+    rules.push("Edit(/.git/hooks/**)".into());
+    assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], want);
+    assert_eq!(
+        settings["permissions"]["deny"],
+        serde_json::Value::Array(rules)
+    );
 
     // A .git file that names no folder fails the install, which writes
     // nothing.
