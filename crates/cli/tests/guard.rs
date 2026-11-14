@@ -1788,6 +1788,23 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
         );
     }
 
+    // A GitHub SSH address is rewritten to HTTPS, so it pushes as the
+    // agent, and git's SSH is off, so no other address reaches the owner's
+    // SSH key.
+    let out = after_env(
+        &env_file,
+        "git ls-remote --get-url git@github.com:o/r.git; \
+         git ls-remote --get-url ssh://git@github.com/o/r.git; \
+         git ls-remote git@example.com:o/r.git",
+        &dir,
+    )?;
+    assert_eq!(
+        String::from_utf8(out.stdout)?,
+        "https://github.com/o/r.git\nhttps://github.com/o/r.git\n"
+    );
+    let said = String::from_utf8(out.stderr)?;
+    assert!(said.contains("git over SSH is off"), "{said}");
+
     // When the lookup stops working mid-session, each command is refused
     // rather than run with no token.
     std::fs::write(dir.join("fail"), "")?;

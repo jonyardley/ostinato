@@ -729,14 +729,18 @@ Keychain anything, the safe lines:
     case $osti_guard_slot in ''|0?*|*[!0-9]*) osti_guard_slot=0 ;; esac
     export "GIT_CONFIG_KEY_$osti_guard_slot=credential.helper" "GIT_CONFIG_VALUE_$osti_guard_slot="
     export GIT_CONFIG_COUNT=$((osti_guard_slot + 1))
+    export GIT_SSH_COMMAND='echo '\''osti guard: git over SSH is off ...'\'' >&2; false'
+    export "GIT_CONFIG_KEY_$((osti_guard_slot + 1))=url.https://github.com/.insteadOf" "GIT_CONFIG_VALUE_$((osti_guard_slot + 1))=git@github.com:"
+    export "GIT_CONFIG_KEY_$((osti_guard_slot + 2))=url.https://github.com/.insteadOf" "GIT_CONFIG_VALUE_$((osti_guard_slot + 2))=ssh://git@github.com/"
+    export GIT_CONFIG_COUNT=$((osti_guard_slot + 3))
 
 Then it runs the Keychain lookup once to check it works (the token is read
 and dropped, never shown), waiting at most 20 seconds, and once it has,
 appends the rest:
 
-    osti_guard_gh=$((osti_guard_slot + 1))
+    osti_guard_gh=$((osti_guard_slot + 3))
     export "GIT_CONFIG_KEY_$osti_guard_gh=credential.helper" "GIT_CONFIG_VALUE_$osti_guard_gh="'!gh auth git-credential'
-    export GIT_CONFIG_COUNT=$((osti_guard_slot + 2))
+    export GIT_CONFIG_COUNT=$((osti_guard_slot + 4))
     export GIT_AUTHOR_NAME='...'      (and the committer's, and both emails)
     GH_TOKEN="$('/usr/bin/security' find-generic-password -s '...' -a '...' -w)" \
       && [ -n "$GH_TOKEN" ] || { echo '...' >&2; exit 2; }
@@ -744,7 +748,15 @@ appends the rest:
 
 So gh acts as the agent through `GH_TOKEN`; git pushes as the agent, the
 empty helper clearing the owner's (macOS's own `osxkeychain` among them)
-before gh's is added; and commits are authored as the agent. Nothing is
+before gh's is added; and commits are authored as the agent. A remote
+with a GitHub SSH address (`git@github.com:o/r.git`, as Intrada's is, or
+`ssh://git@github.com/...`) is rewritten to HTTPS, so it too goes through
+gh's helper as the agent; git's SSH is turned off, since it would sign in
+with the owner's SSH key, so any other SSH address fails with a message
+saying so. `GIT_SSH_COMMAND` takes precedence over `GIT_SSH` and
+`core.sshCommand`, and the guard refuses setting or clearing it. A rule in
+the owner's `~/.gitconfig` that rewrites HTTPS to SSH still applies, and
+then fails on the same message rather than signing in as the owner. Nothing is
 printed to standard output, which Claude Code would add to the session's
 context.
 
@@ -779,8 +791,8 @@ back to the owner's login:
 - A setting is missing or unusable: osti writes lines that set a
   placeholder token and then refuse every command with the reason, and
   exits 2 so the notice shows.
-- The safe lines (the placeholder token and the cleared credential
-  helper) are written before the Keychain is asked, so whatever happens
+- The safe lines (the placeholder token, the cleared credential helper
+  and git's SSH turned off) are written before the Keychain is asked, so whatever happens
   after, gh and git fail rather than act as the owner.
 - The lookup fails at start, or gives no answer within 20 seconds (a
   Keychain prompt nobody answers in a background session): osti stops it
@@ -793,7 +805,8 @@ back to the owner's login:
 - The lookup fails later, say the token was removed mid-session: the
   lookup line refuses that command.
 - The file is cut short anywhere: the placeholder token and the cleared
-  helper come first, and gh's helper and the lookup last.
+  helper come first, git's SSH turned off next, and gh's helper and the
+  lookup last.
 
 ### The check behind this
 
@@ -850,8 +863,13 @@ timeout was not tried in a live session either.
   GH_TOKEN`, `read GH_TOKEN`, `security`, `git credential-osxkeychain
   get`), and a merge or ready is refused whatever account asks, but
   code the guard does not read (a script file, python, a gh config folder
-  copied elsewhere) can still get round the identity. Running loops as a
-  separate macOS user would close this; it is a later issue.
+  copied elsewhere) can still get round the identity. The same holds for
+  the identity's git half: code the guard does not read can clear the
+  `GIT_CONFIG_*` slots or `GIT_SSH_COMMAND`, run `security` itself, or use
+  the owner's SSH key through the `ssh` program, a host alias in
+  `~/.ssh/config` or another tool. Running loops as a separate macOS user,
+  issue #18, would close this, and with it the root of the review gaps
+  the guard now refuses by reading commands (issue #19).
 - When Claude Code gives the `SessionStart` hook no `CLAUDE_ENV_FILE`,
   there is nowhere to write, so the session starts as the owner with only
   a notice saying so. The check above found it set in a background

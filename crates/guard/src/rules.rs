@@ -145,7 +145,14 @@ const IDENTITY_VARS: &[&str] = &[
 /// that cleared or changed one (`unset GIT_CONFIG_COUNT`) would leave git
 /// asking the owner's own login. `GIT_CONFIG_KEY_<n>` and
 /// `GIT_CONFIG_VALUE_<n>` match by the prefixes in [`GIT_IDENTITY_SLOTS`].
-const GIT_IDENTITY_VARS: &[&str] = &["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"];
+/// The install also turns git's SSH off in `GIT_SSH_COMMAND`, which takes
+/// precedence over `GIT_SSH` and `core.sshCommand`, so the owner's SSH key
+/// is never used.
+const GIT_IDENTITY_VARS: &[&str] = &[
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_SSH_COMMAND",
+];
 
 const GIT_IDENTITY_SLOTS: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
 
@@ -4140,6 +4147,20 @@ mod tests {
             "zsh -c 'N=GH_TOKEN; : ${(P)N::=}'",
             "sh -c 'echo ${GIT_CONFIG_COUNT:=0}'",
         ]);
+    }
+
+    #[test]
+    fn refuses_turning_gits_ssh_back_on() {
+        // The identity turns git's SSH off, so the owner's SSH key is
+        // never used; any value, empty included, would undo that.
+        assert_refused(&[
+            "GIT_SSH_COMMAND= git push origin feature",
+            "GIT_SSH_COMMAND=cat git fetch",
+            "unset GIT_SSH_COMMAND; git push origin feature",
+            "env -u GIT_SSH_COMMAND git fetch",
+            "export -n GIT_SSH_COMMAND",
+        ]);
+        assert_allowed(&["git remote set-url origin git@github.com:o/r.git"]);
     }
 
     #[test]
