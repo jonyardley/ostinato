@@ -2404,7 +2404,8 @@ fn named_words(args: &[Word], value_flags: &str, name_flags: &str, positional: b
 /// among their arguments, refused when that variable marks the session or
 /// chooses gh's account, or when its name is built from a variable:
 /// `read GH_TOKEN`, `printf -v GH_TOKEN`, `mapfile`, `getopts`, `let`,
-/// zsh's `vared` and `set -A`, and name references (`nameref`).
+/// zsh's `vared`, `set -A` and `zstyle -s`, and name references
+/// (`nameref`).
 fn sets_by_name(name: &str, args: &[Word]) -> Verdict {
     let names = match name {
         "read" => named_words(args, "adinNptuk", "a", true),
@@ -2422,6 +2423,17 @@ fn sets_by_name(name: &str, args: &[Word]) -> Verdict {
             .cloned()
             .into_iter()
             .collect(),
+        // zsh's `zstyle -s|-a|-b CONTEXT STYLE NAME` and `zstyle -g NAME`
+        // put a style's value in the variable NAME.
+        "zstyle" => {
+            let words: Vec<&Word> = args.iter().filter(|w| w.text != "--").collect();
+            let at = match words.first().map(|w| w.text.as_str()) {
+                Some("-s" | "-a" | "-b") => 3,
+                Some("-g") => 1,
+                _ => return None,
+            };
+            words.get(at).map(|w| (*w).clone()).into_iter().collect()
+        }
         // Every word of let is an expression that may assign; a name
         // reference makes one variable stand for another; set -A and
         // zparseopts fill arrays they are given by name. Resetting the
@@ -4082,8 +4094,18 @@ mod tests {
             "echo ${GITHUB_TOKEN=x}",
             ": ${=GH_TOKEN::=}",
             "N=GH_TOKEN; : ${(P)N::=}",
+            // zsh's zstyle forms that put a style's value in a variable.
+            "zstyle -s x y GIT_CONFIG_COUNT",
+            "zstyle -a x y GH_TOKEN",
+            "zstyle -b x y GIT_CONFIG_KEY_0",
+            "zstyle -g GH_TOKEN",
+            "zstyle -s x y \"$N\"",
         ]);
         assert_allowed(&[
+            "zstyle ':completion:*' menu select",
+            "zstyle -s ':vcs_info:*' formats fmt",
+            "zstyle -t ':x' y",
+            "zstyle -L",
             "git commit -m 'unset GH_TOKEN'",
             "printf '%s\\n' hello",
             "printf '%s\\n' GH_TOKEN",

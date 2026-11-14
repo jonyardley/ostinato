@@ -455,8 +455,8 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
   back to the owner's own login, macOS's `osxkeychain` among them. Each is
   refused on every command, not only a push: with `export`, `unset` and the like (`+=` and
   `NAME[0]` included) or as an assignment; with `read`, `printf -v`,
-  zsh's `print -v` and `vared`, `mapfile` or `readarray`, `getopts`,
-  `let`, `set -A`, `integer` or `float`; as a `for` or `select` loop's
+  zsh's `print -v`, `vared` and `zstyle -s`, `-a`, `-b` or `-g`, `mapfile`
+  or `readarray`, `getopts`, `let`, `set -A`, `integer` or `float`; as a `for` or `select` loop's
   variable; through a name reference (`declare -n`, `typeset -n`,
   `local -n` or `nameref` on a line naming one of them, quotes removed, so
   `R=GH_T''OKEN` counts, or with a target built from a variable or left
