@@ -3,15 +3,17 @@
 //! `CLAUDE_ENV_FILE` so that every shell command in the session acts on
 //! GitHub as the agent account (docs/guards.md, "The agent's identity").
 //!
-//! The token never sits in a file. The settings file holds only where to
-//! find it in the macOS Keychain, and the env file holds a lookup that each
-//! shell command runs afresh. Claude Code cannot stop a session from a
-//! `SessionStart` hook, so every failure writes lines that refuse every
-//! later command instead, rather than leaving the session to act as the
-//! owner.
+//! The settings file holds only where to find the token in the macOS
+//! Keychain. The hook, which runs outside Claude Code's sandbox, reads it
+//! there once and writes it into the env file, made readable by its owner
+//! alone first; a sandboxed command cannot ask the Keychain itself. Claude
+//! Code cannot stop a session from a `SessionStart` hook, so every failure
+//! writes lines that refuse every later command instead, rather than
+//! leaving the session to act as the owner.
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -44,6 +46,12 @@ const NO_TOKEN: &str = "osti-agent-token-missing";
 /// The comment every identity hook command ends with, so a reinstall can
 /// find the old one, wherever osti lived then, and replace it.
 pub const HOOK_TAIL: &str = " # osti guard agent identity";
+
+/// The folder, beside the env file, that `GH_CONFIG_DIR` names: empty, so
+/// gh reads no login of the owner's and no config of its own. gh reads its
+/// config folder even with `GH_TOKEN` set, and the sandbox refuses the
+/// owner's `~/.config/gh`.
+pub const GH_CONFIG: &str = "osti-gh-config";
 
 /// How long the start-up check waits for the Keychain, which may be
 /// asking someone to allow the lookup, before it counts as failed.
@@ -209,49 +217,21 @@ impl Identity {
         )
     }
 
-    /// The lookup a shell runs for the token, by the Keychain program's
-    /// full path.
-    fn lookup(&self) -> String {
+    /// The line that ends a whole identity block, naming where its token
+    /// came from, so a repeat start can tell the block is there. It holds
+    /// no token.
+    fn done_line(&self) -> String {
         format!(
-            "{} find-generic-password -s {} -a {} -w",
-            shell_quote(&self.security.to_string_lossy()),
-            shell_quote(&self.service),
-            shell_quote(&self.account),
-        )
-    }
-
-    /// The line that looks the token up for each command, and refuses the
-    /// command when the lookup fails. It comes only at the end of a whole
-    /// identity block, so a file holding it already has one.
-    fn lookup_line(&self) -> String {
-        let refuse = shell_quote(&format!(
-            "osti guard: could not read the agent's GitHub token from the \
-             Keychain (service {}, account {}), so this command is refused.",
+            "# osti guard: the agent's identity is in place (service {}, account {})",
             self.service, self.account
-        ));
-        format!(
-            "GH_TOKEN=\"$({})\" && [ -n \"$GH_TOKEN\" ] || {{ echo {refuse} >&2; exit 2; }}",
-            self.lookup()
         )
     }
 
-    /// The lines that make every later shell command act as the agent:
-    /// [`safe_lines`], written before the start-up check, then
-    /// [`Self::rest_lines`], written once it passes. The placeholder token
-    /// and the cleared credential helper come first, so a file cut short
-    /// leaves gh and git failing, never acting as the owner; the lookup
-    /// comes last and refuses the command when it fails.
-    #[must_use]
-    pub fn env_lines(&self) -> Vec<String> {
-        let mut lines = safe_lines();
-        lines.extend(self.rest_lines());
-        lines
-    }
-
-    /// The lines written once the start-up check passes: gh's credential
-    /// helper in the slot after the cleared one, the commit names, and the
-    /// lookup. Every one stays valid sh and zsh.
-    fn rest_lines(&self) -> Vec<String> {
+    /// The lines written once the token has been read: gh's credential
+    /// helper in the slot after the cleared one, the commit names, the
+    /// token, and the line that ends the block. Every one stays valid sh
+    /// and zsh.
+    fn rest_lines(&self, token: &Token) -> Vec<String> {
         vec![
             format!("osti_guard_gh=$(({SLOT} + 3))"),
             format!(
@@ -264,15 +244,15 @@ impl Identity {
             format!("export GIT_COMMITTER_NAME={}", shell_quote(&self.name)),
             format!("export GIT_AUTHOR_EMAIL={}", shell_quote(&self.email)),
             format!("export GIT_COMMITTER_EMAIL={}", shell_quote(&self.email)),
-            self.lookup_line(),
-            "export GH_TOKEN".to_owned(),
+            format!("export GH_TOKEN={}", shell_quote(&token.0)),
+            self.done_line(),
         ]
     }
 
-    /// Runs the lookup once, to check it works before the session starts,
-    /// waiting at most `wait`: a Keychain prompt nobody answers counts as a
-    /// failure. The token is read and dropped, never shown.
-    fn check_lookup(&self, wait: Duration) -> Result<(), String> {
+    /// Reads the token from the Keychain, waiting at most `wait`: a
+    /// Keychain prompt nobody answers counts as a failure. The token is
+    /// never shown; only security's own message on a failure is.
+    fn read_token(&self, wait: Duration) -> Result<Token, String> {
         let where_ = format!("service {}, account {}", self.service, self.account);
         let mut child = Command::new(&self.security)
             .args([
@@ -324,17 +304,27 @@ impl Identity {
             ));
         }
         let token = out.stdout.trim_ascii();
-        if token.is_empty() || token.contains(&b'\n') {
+        if token.is_empty() || token.iter().any(u8::is_ascii_control) {
             return Err(format!(
                 "the Keychain lookup ({where_}) did not give one line of token"
             ));
         }
-        Ok(())
+        String::from_utf8(token.to_vec())
+            .map(Token)
+            .map_err(|_| format!("the Keychain lookup ({where_}) did not give a token in text"))
     }
 }
 
-/// The lines written before the start-up check, safe on their own: the
-/// placeholder token; an empty credential helper, which clears every
+/// The agent's token, read from the Keychain. It has no `Debug` or
+/// `Display`, so no message or log line can print it; it is used only to
+/// write the env file's `GH_TOKEN` line.
+struct Token(String);
+
+/// The lines written before the token is read, safe on their own: the
+/// placeholder token; the other token variables gh reads
+/// ([`INHERITED_TOKENS`]) unset; gh's config folder pointed at the empty
+/// `gh_config`, so gh never reads the owner's login; an empty credential
+/// helper, which clears every
 /// helper before it (macOS's own `osxkeychain` among them); git's SSH
 /// turned off, so the owner's SSH key is never used; and GitHub's SSH
 /// addresses rewritten to HTTPS, so a remote given that way still works,
@@ -345,10 +335,15 @@ impl Identity {
 /// the slot is
 /// kept in a shell variable, so reading the file twice in one shell, or a
 /// second copy of these lines, reuses it. Every line is valid sh and zsh.
-fn safe_lines() -> Vec<String> {
+fn safe_lines(gh_config: &Path) -> Vec<String> {
     vec![
         "# osti guard: the agent's GitHub identity (docs/guards.md)".to_owned(),
         format!("export GH_TOKEN={NO_TOKEN}"),
+        format!("unset {}", INHERITED_TOKENS.join(" ")),
+        format!(
+            "export GH_CONFIG_DIR={}",
+            shell_quote(&gh_config.to_string_lossy())
+        ),
         format!("{SLOT}=${{{SLOT}:-${{GIT_CONFIG_COUNT:-0}}}}"),
         format!("case ${SLOT} in ''|0?*|*[!0-9]*) {SLOT}=0 ;; esac"),
         format!(
@@ -364,6 +359,17 @@ fn safe_lines() -> Vec<String> {
         format!("export GIT_CONFIG_COUNT=$(({SLOT} + 3))"),
     ]
 }
+
+/// Token variables gh reads besides `GH_TOKEN` that the launcher may have
+/// left in the environment: `GITHUB_TOKEN`, which gh uses for github.com
+/// when `GH_TOKEN` is unset, and the two it uses for an enterprise host.
+/// The safe lines unset them, so no command reaches a token of the
+/// owner's that way.
+const INHERITED_TOKENS: [&str; 3] = [
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
 
 /// What git says when a session tries SSH, which would sign in with the
 /// owner's SSH key rather than the agent's token.
@@ -403,12 +409,14 @@ pub fn shell_quote(text: &str) -> String {
 }
 
 /// Answers a `SessionStart` event: reads the settings the hook command
-/// sets with `get`, and appends to the file `CLAUDE_ENV_FILE` names the
-/// safe lines, then, once the Keychain lookup has answered within
-/// [`CHECK_WAIT`], the rest of the identity lines. On any failure after
-/// the env file is known, the refusing lines go there instead. A repeat
-/// start (resume, clear, compaction) whose env file already holds a whole
-/// identity block writes nothing.
+/// sets with `get`, makes the empty gh config folder beside the file
+/// `CLAUDE_ENV_FILE` names, and appends to that file the safe lines, then,
+/// once the Keychain has given the token within [`CHECK_WAIT`] and the
+/// file is readable by its owner alone, the rest of the identity lines,
+/// the token among them. On any failure after the env file is known, the
+/// refusing lines go there instead, and the token is never written. A
+/// repeat start (resume, clear, compaction) whose env file already holds a
+/// whole identity block writes nothing.
 ///
 /// # Errors
 ///
@@ -422,6 +430,16 @@ pub fn session_start(get: impl Fn(&str) -> Option<OsString>) -> Result<(), Guard
 fn session_start_within(
     get: impl Fn(&str) -> Option<OsString>,
     wait: Duration,
+) -> Result<(), GuardError> {
+    session_start_with(get, wait, make_private)
+}
+
+/// [`session_start_within`], making the env file private with `private`,
+/// which the tests replace with one that fails.
+fn session_start_with(
+    get: impl Fn(&str) -> Option<OsString>,
+    wait: Duration,
+    private: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<(), GuardError> {
     let env_file = get("CLAUDE_ENV_FILE")
         .filter(|f| !f.is_empty())
@@ -453,16 +471,66 @@ fn session_start_within(
         Ok(Agent::None) => return refuse(format!("{AGENT_VAR}=none is set on the start-up hook")),
         Err(err) => return refuse(err.to_string()),
     };
-    if holds_line(&env_file, &identity.lookup_line()) {
+    if holds_line(&env_file, &identity.done_line()) {
         return Ok(());
     }
-    // Written before the check, so a hook stopped while the Keychain waits
-    // still leaves gh and git failing rather than acting as the owner.
-    write(&safe_lines())?;
-    match identity.check_lookup(wait) {
-        Ok(()) => write(&identity.rest_lines()),
-        Err(why) => refuse(why),
+    let gh_config = match gh_config_folder(&env_file) {
+        Ok(folder) => folder,
+        Err(why) => return refuse(why),
+    };
+    // Written before the token is read, so a hook stopped while the
+    // Keychain waits still leaves gh and git failing rather than acting as
+    // the owner.
+    write(&safe_lines(&gh_config))?;
+    let token = match identity.read_token(wait) {
+        Ok(token) => token,
+        Err(why) => return refuse(why),
+    };
+    // The file may be world readable as Claude Code makes it; the token
+    // goes in only once nobody else can read it.
+    if let Err(err) = private(&env_file) {
+        return refuse(format!(
+            "could not make {} readable by its owner alone ({err}), so the \
+             agent's token was not written there",
+            env_file.display()
+        ));
     }
+    write(&identity.rest_lines(&token))
+}
+
+/// Makes the empty folder `GH_CONFIG_DIR` names, beside `env_file`,
+/// readable by its owner alone, and returns its full path. One already
+/// there is used as it is, if it is a folder and not a link.
+fn gh_config_folder(env_file: &Path) -> Result<PathBuf, String> {
+    let full = std::path::absolute(env_file)
+        .map_err(|err| format!("could not find {}: {err}", env_file.display()))?;
+    let folder = full.parent().unwrap_or(&full).join(GH_CONFIG);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folder)
+        .map_err(|err| format!("could not make {}: {err}", folder.display()))?;
+    match std::fs::symlink_metadata(&folder) {
+        Ok(meta) if meta.is_dir() => Ok(folder),
+        Ok(_) => Err(format!(
+            "{} is a link or not a folder, so gh's config folder could not be set",
+            folder.display()
+        )),
+        Err(err) => Err(format!("could not check {}: {err}", folder.display())),
+    }
+}
+
+/// Sets `file` to be read and written by its owner alone, and checks it
+/// took: a plain file with no permission for the group or others.
+fn make_private(file: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+    let meta = std::fs::metadata(file)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(std::io::Error::other(
+            "it is not a plain file, or others can still read it",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `file` holds `line` as a whole line. A file that cannot be read
@@ -475,13 +543,15 @@ fn holds_line(file: &Path, line: &str) -> bool {
     })
 }
 
-/// Appends `lines` to `file` in one write.
+/// Appends `lines` to `file` in one write. A file made here is readable by
+/// its owner alone.
 fn append(file: &Path, lines: &[String]) -> std::io::Result<()> {
     let mut text = lines.join("\n");
     text.push('\n');
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(file)?
         .write_all(text.as_bytes())
 }
@@ -591,15 +661,33 @@ mod tests {
     }
 
     #[test]
-    fn identity_lines_put_the_placeholder_first_and_the_lookup_last() {
+    fn identity_lines_put_the_placeholder_first_and_the_token_last() {
         let Agent::Account(identity) = Agent::from_env(env(FULL)).unwrap() else {
             panic!("no identity");
         };
-        let lines = identity.env_lines();
+        let gh_config = Path::new("/s/osti-gh-config");
+        let mut lines = safe_lines(gh_config);
+        lines.extend(identity.rest_lines(&Token("tok'en".to_owned())));
         let at = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap();
         assert!(at(NO_TOKEN) < at("credential.helper"));
-        assert!(at("credential.helper") < at("find-generic-password"));
-        assert_eq!(lines.last().unwrap(), "export GH_TOKEN");
+        // The token, quoted for sh, comes after every other setting, and
+        // only the line ending the block, which holds no token, follows it.
+        let token_at = lines
+            .iter()
+            .position(|l| l == r"export GH_TOKEN='tok'\''en'")
+            .unwrap();
+        assert!(at("credential.helper") < token_at);
+        assert!(at("GIT_COMMITTER_EMAIL") < token_at);
+        assert_eq!(token_at, lines.len() - 2);
+        assert_eq!(lines.last().unwrap(), &identity.done_line());
+        assert!(!identity.done_line().contains("tok"));
+        // gh's config folder is the empty one, from the safe lines on.
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "export GH_CONFIG_DIR='/s/osti-gh-config'")
+        );
+        assert!(at("GH_CONFIG_DIR") < at("credential.helper"));
         // The empty helper, in the slot after the launcher's, then gh's in
         // the slot after that.
         assert!(lines.iter().any(|l| l
@@ -609,14 +697,12 @@ mod tests {
             == "export \"GIT_CONFIG_KEY_$osti_guard_gh=credential.helper\" \
                 \"GIT_CONFIG_VALUE_$osti_guard_gh=\"'!gh auth git-credential'"));
         assert!(at("GIT_CONFIG_VALUE_$osti_guard_slot=") < at("GIT_CONFIG_VALUE_$osti_guard_gh="));
-        // The safe lines hold no lookup and no gh helper.
-        let safe = safe_lines();
+        // No line asks the Keychain: a sandboxed command cannot.
+        assert!(!lines.iter().any(|l| l.contains("find-generic-password")));
+        // The safe lines hold no token and no gh helper.
+        let safe = safe_lines(gh_config);
         assert!(safe.iter().any(|l| l.contains(NO_TOKEN)));
-        assert!(
-            !safe
-                .iter()
-                .any(|l| l.contains("find-generic-password") || l.contains("!gh"))
-        );
+        assert!(!safe.iter().any(|l| l.contains("tok'") || l.contains("!gh")));
         // GitHub SSH addresses go over HTTPS, and git's SSH is off, from
         // the safe lines on, so a start that fails never leaves the
         // owner's SSH key in reach.
@@ -644,6 +730,32 @@ mod tests {
     }
 
     #[test]
+    fn the_safe_lines_clear_token_variables_the_launcher_left() {
+        let lines = safe_lines(Path::new("/s/osti-gh-config")).join("\n");
+        let script = format!(
+            "{lines}\nfor v in GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; do \
+             eval \"[ -z \\\"\\${{$v+set}}\\\" ] || echo still:$v\"; done\necho \"gh:$GH_TOKEN\""
+        );
+        for shell in ["sh", "zsh"] {
+            let Ok(out) = Command::new(shell)
+                .arg("-c")
+                .arg(&script)
+                .env("GITHUB_TOKEN", "owner-a")
+                .env("GH_ENTERPRISE_TOKEN", "owner-b")
+                .env("GITHUB_ENTERPRISE_TOKEN", "owner-c")
+                .output()
+            else {
+                // zsh is not on every CI machine; sh always is.
+                assert_ne!(shell, "sh");
+                continue;
+            };
+            assert!(out.status.success(), "{shell}");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(said.trim(), format!("gh:{NO_TOKEN}"), "{shell}: {said}");
+        }
+    }
+
+    #[test]
     fn a_keychain_that_never_answers_counts_as_failed_in_time() {
         let dir = scratch("hang");
         let security = stand_in(&dir, "exec sleep 30");
@@ -658,8 +770,9 @@ mod tests {
         };
         let started = Instant::now();
         let err = identity
-            .check_lookup(Duration::from_millis(300))
-            .unwrap_err();
+            .read_token(Duration::from_millis(300))
+            .err()
+            .unwrap();
         assert!(started.elapsed() < Duration::from_secs(10), "{err}");
         assert!(err.contains("no answer"), "{err}");
 
@@ -679,15 +792,39 @@ mod tests {
         let safe = text.find("GIT_CONFIG_VALUE_$osti_guard_slot=").unwrap();
         let refused = text.find("no agent GitHub identity").unwrap();
         assert!(safe < refused, "{text}");
-        assert!(!text.contains("find-generic-password"), "{text}");
+        assert!(!text.contains(&identity.done_line()), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_repeat_start_adds_no_second_block() {
+    fn a_token_that_is_not_one_line_of_text_is_refused() {
+        let dir = scratch("odd-token");
+        for body in ["printf 'a\\nb\\n'", "printf 'a\\033b'", "printf ''"] {
+            let security = stand_in(&dir, body);
+            let pairs = [
+                (SERVICE_VAR, "svc"),
+                (ACCOUNT_VAR, "bot"),
+                (EMAIL_VAR, "b@x"),
+                (SECURITY_VAR, security.to_str().unwrap()),
+            ];
+            let Agent::Account(identity) = Agent::from_env(env(&pairs)).unwrap() else {
+                panic!("no identity");
+            };
+            let err = identity.read_token(Duration::from_secs(10)).err().unwrap();
+            assert!(err.contains("one line of token"), "{body}: {err}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_repeat_start_adds_no_second_block_and_the_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = scratch("repeat");
         let security = stand_in(&dir, "echo stand-in-token");
         let env_file = dir.join("env.sh");
+        // Claude Code makes the file world readable; the start closes it.
+        std::fs::write(&env_file, "").unwrap();
+        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let pairs = [
             (SERVICE_VAR, "svc"),
             (ACCOUNT_VAR, "bot"),
@@ -697,9 +834,107 @@ mod tests {
         ];
         session_start_within(env(&pairs), Duration::from_secs(10)).unwrap();
         let first = std::fs::read_to_string(&env_file).unwrap();
-        assert_eq!(first.matches("find-generic-password").count(), 1);
+        assert_eq!(first.matches("export GH_TOKEN='stand-in-token'").count(), 1);
+        let mode = std::fs::metadata(&env_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let folder = dir.join(GH_CONFIG);
+        let meta = std::fs::symlink_metadata(&folder).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        assert!(first.contains(&format!(
+            "export GH_CONFIG_DIR={}",
+            shell_quote(&folder.to_string_lossy())
+        )));
         session_start_within(env(&pairs), Duration::from_secs(10)).unwrap();
         assert_eq!(std::fs::read_to_string(&env_file).unwrap(), first);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_env_file_that_cannot_be_made_private_refuses_and_writes_no_token() {
+        // Every step before it works, the token among them; only making
+        // the file private fails, so this is the refusal that runs.
+        let dir = scratch("not-private");
+        let security = stand_in(&dir, "echo stand-in-token");
+        let env_file = dir.join("env.sh");
+        let pairs = [
+            (SERVICE_VAR, "svc"),
+            (ACCOUNT_VAR, "bot"),
+            (EMAIL_VAR, "b@x"),
+            (SECURITY_VAR, security.to_str().unwrap()),
+            ("CLAUDE_ENV_FILE", env_file.to_str().unwrap()),
+        ];
+        let tried = std::cell::Cell::new(false);
+        let err = session_start_with(env(&pairs), Duration::from_secs(10), |file| {
+            assert_eq!(file, env_file);
+            tried.set(true);
+            Err(std::io::Error::other("stand-in refusal"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(tried.get());
+        assert!(
+            err.contains("readable by its owner alone (stand-in refusal)")
+                && err.contains("token was not written")
+                && err.contains("refused"),
+            "{err}"
+        );
+        let text = std::fs::read_to_string(&env_file).unwrap();
+        let safe = text.find("GIT_CONFIG_VALUE_$osti_guard_slot=").unwrap();
+        let refused = text.find("no agent GitHub identity").unwrap();
+        assert!(safe < refused, "{text}");
+        assert!(text.contains("stand-in refusal"), "{text}");
+        assert!(!text.contains("stand-in-token"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn make_private_refuses_a_folder_and_a_folder_env_file_fails_the_start() {
+        // A folder where the env file should be: chmod works on it but it
+        // is not a plain file, so make_private refuses it.
+        let dir = scratch("not-a-file");
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(make_private(&folder).is_err());
+        let file = dir.join("env.sh");
+        std::fs::write(&file, "").unwrap();
+        make_private(&file).unwrap();
+        // A start whose env file is a folder fails at its first write,
+        // before the token is read, and writes the token nowhere.
+        let security = stand_in(&dir, "echo stand-in-token");
+        let env_dir = dir.join("env-dir");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        let pairs = [
+            (SERVICE_VAR, "svc"),
+            (ACCOUNT_VAR, "bot"),
+            (EMAIL_VAR, "b@x"),
+            (SECURITY_VAR, security.to_str().unwrap()),
+            ("CLAUDE_ENV_FILE", env_dir.to_str().unwrap()),
+        ];
+        assert!(session_start_within(env(&pairs), Duration::from_secs(10)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_gh_config_path_that_is_not_a_folder_refuses_and_writes_no_token() {
+        let dir = scratch("gh-config-file");
+        let security = stand_in(&dir, "echo stand-in-token");
+        let env_file = dir.join("env.sh");
+        std::fs::write(dir.join(GH_CONFIG), "").unwrap();
+        let pairs = [
+            (SERVICE_VAR, "svc"),
+            (ACCOUNT_VAR, "bot"),
+            (EMAIL_VAR, "b@x"),
+            (SECURITY_VAR, security.to_str().unwrap()),
+            ("CLAUDE_ENV_FILE", env_file.to_str().unwrap()),
+        ];
+        let err = session_start_within(env(&pairs), Duration::from_secs(10))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refused"), "{err}");
+        let text = std::fs::read_to_string(&env_file).unwrap();
+        assert!(text.contains("no agent GitHub identity"), "{text}");
+        assert!(!text.contains("stand-in-token"), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
