@@ -548,11 +548,33 @@ fn install_leaves_a_broken_settings_file_alone() -> TestResult {
     Ok(())
 }
 
-/// Every deny rule the install writes, in order: the `Edit` rules for the
-/// files that keep the guard in place, then the `Read` rules for the
-/// owner's credentials, a folder's contents as well as the folder, then
-/// the `Edit` rule for every session's env file.
+/// Every deny rule the install writes in a folder with no repository, in
+/// order: [`base_deny_rules`], then the `Edit` rules for the git files a
+/// `git init` there would make, as in a plain checkout.
 fn deny_rules() -> serde_json::Value {
+    let mut rules = base_deny_rules();
+    if let Some(list) = rules.as_array_mut() {
+        list.extend(
+            [
+                "Edit(/.git/config)",
+                "Edit(/.git/config.worktree)",
+                "Edit(/.git/hooks/**)",
+                "Edit(/.git/commondir)",
+                "Edit(/.git/worktrees/*/commondir)",
+                "Edit(/.git/worktrees/*/gitdir)",
+                "Edit(/.git/worktrees/*/config.worktree)",
+            ]
+            .map(serde_json::Value::from),
+        );
+    }
+    rules
+}
+
+/// The deny rules the install writes whatever the checkout, in order: the
+/// `Edit` rules for the files that keep the guard in place, then the
+/// `Read` rules for the owner's credentials, a folder's contents as well
+/// as the folder, then the `Edit` rule for every session's env file.
+fn base_deny_rules() -> serde_json::Value {
     serde_json::json!([
         "Edit(/.claude/settings.local.json)",
         "Edit(/.claude/ostinato-session)",
@@ -584,7 +606,17 @@ fn deny_rules() -> serde_json::Value {
     ])
 }
 
-/// The sandbox block an install writes into a file that had none.
+/// The `denyWrite` entries an install writes whatever the checkout.
+fn base_deny_write() -> serde_json::Value {
+    serde_json::json!([
+        "./.claude/settings.local.json",
+        "./.claude/ostinato-session",
+        "./.claude/settings.json"
+    ])
+}
+
+/// The sandbox block an install writes into a file that had none, in a
+/// folder with no repository.
 fn sandbox_block() -> serde_json::Value {
     serde_json::json!({
         "enabled": true,
@@ -603,7 +635,14 @@ fn sandbox_block() -> serde_json::Value {
             "denyWrite": [
                 "./.claude/settings.local.json",
                 "./.claude/ostinato-session",
-                "./.claude/settings.json"
+                "./.claude/settings.json",
+                "./.git/config",
+                "./.git/config.worktree",
+                "./.git/hooks",
+                "./.git/commondir",
+                "./.git/worktrees/*/commondir",
+                "./.git/worktrees/*/gitdir",
+                "./.git/worktrees/*/config.worktree"
             ]
         },
         "network": {
@@ -702,8 +741,8 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
     let common = common.to_string_lossy();
     let admin = format!("{common}/worktrees/wt");
     let settings = install_plain(&wt)?;
-    let mut want = sandbox_block()["filesystem"]["denyWrite"].clone();
-    let mut rules = deny_rules().as_array().ok_or("no rules")?.clone();
+    let mut want = base_deny_write();
+    let mut rules = base_deny_rules().as_array().ok_or("no rules")?.clone();
     if let Some(list) = want.as_array_mut() {
         list.push("./.git".into());
         rules.push("Edit(/.git)".into());
@@ -712,12 +751,18 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
             // Two slashes: an absolute path in a permission rule.
             rules.push(format!("Edit(/{admin}/{file})").into());
         }
-        for file in ["config", "config.worktree", "hooks"] {
+        for file in ["config", "config.worktree", "hooks", "commondir"] {
             list.push(format!("{common}/{file}").into());
         }
         rules.push(format!("Edit(/{common}/config)").into());
         rules.push(format!("Edit(/{common}/config.worktree)").into());
         rules.push(format!("Edit(/{common}/hooks/**)").into());
+        rules.push(format!("Edit(/{common}/commondir)").into());
+        // Every other worktree's admin files, by pattern.
+        for file in ["commondir", "gitdir", "config.worktree"] {
+            list.push(format!("{common}/worktrees/*/{file}").into());
+            rules.push(format!("Edit(/{common}/worktrees/*/{file})").into());
+        }
     }
     assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], want);
     // Each rule naming the common git dir is absolute: two slashes.
@@ -734,26 +779,49 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
     );
 
     // A plain checkout: its .git folder stays writable, for commits, but
-    // not its config or hooks.
+    // not the files that move config or run code, the same as a folder
+    // with no repository.
     let settings = install_plain(&main)?;
-    let mut want = sandbox_block()["filesystem"]["denyWrite"].clone();
-    let mut rules = deny_rules().as_array().ok_or("no rules")?.clone();
-    if let Some(list) = want.as_array_mut() {
-        for file in ["config", "config.worktree", "hooks"] {
-            list.push(format!("./.git/{file}").into());
-        }
-    }
-    rules.push("Edit(/.git/config)".into());
-    rules.push("Edit(/.git/config.worktree)".into());
-    rules.push("Edit(/.git/hooks/**)".into());
-    assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], want);
     assert_eq!(
-        settings["permissions"]["deny"],
-        serde_json::Value::Array(rules)
+        settings["sandbox"]["filesystem"]["denyWrite"],
+        sandbox_block()["filesystem"]["denyWrite"]
     );
+    assert_eq!(settings["permissions"]["deny"], deny_rules());
+
+    // A git folder with no commondir, as git init --separate-git-dir makes
+    // (and as a submodule has), is its own common git dir.
+    let separate = dir.join("separate");
+    let separate_git = dir.join("separate-git");
+    git(
+        &dir,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            &separate_git.to_string_lossy(),
+            &separate.to_string_lossy(),
+        ],
+    )?;
+    assert!(!separate_git.join("commondir").exists());
+    let settings = install_plain(&separate)?;
+    let git_dir = separate_git.canonicalize()?;
+    let git_dir = git_dir.to_string_lossy();
+    let denied = settings["sandbox"]["filesystem"]["denyWrite"]
+        .as_array()
+        .ok_or("no denyWrite")?;
+    for file in [
+        "commondir",
+        "gitdir",
+        "config",
+        "hooks",
+        "worktrees/*/gitdir",
+    ] {
+        let path = serde_json::Value::from(format!("{git_dir}/{file}"));
+        assert_eq!(denied.iter().filter(|p| **p == path).count(), 1, "{file}");
+    }
 
     // A .git file that names no folder fails the install, which writes
-    // nothing.
+    // nothing, and the message names the .git file once.
     let lost = dir.join("lost");
     std::fs::create_dir_all(&lost)?;
     std::fs::write(lost.join(".git"), "gitdir: ./nowhere\n")?;
@@ -764,11 +832,17 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
         &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
     )?;
     assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let dot_git = lost.join(".git").display().to_string();
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("could not be protected"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        stderr.contains(&format!(
+            "{dot_git} names {}/./nowhere, which could not be found (",
+            lost.display()
+        )),
+        "{stderr}"
     );
+    assert!(stderr.contains("could not be protected"), "{stderr}");
+    assert_eq!(stderr.matches(&dot_git).count(), 1, "{stderr}");
     assert!(!lost.join(".claude/settings.local.json").exists());
     std::fs::remove_dir_all(&dir)?;
     Ok(())
