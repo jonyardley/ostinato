@@ -27,7 +27,10 @@ pub const HEADERS: &[&str] = &["for", "select", "case", "esac", "in", "[", "[[",
 
 /// Commands that run another command, or a script, given as their
 /// arguments or their input. Matched on the name without any version, so
-/// python3.12 counts as python. The same list as `scripts/hooks/guard_ready.py`.
+/// python3.12 counts as python. `let` is here because it reads its
+/// arguments as arithmetic, which runs any substitution a variable's value
+/// holds (`x='a[$(cmd)]'; let x`). The repository's `gh pr ready` hook in
+/// crates/repo-tools reads this list too.
 pub const WRAPPERS: &[&str] = &[
     "bash",
     "sh",
@@ -90,6 +93,7 @@ pub const WRAPPERS: &[&str] = &[
     "pipx",
     "alias",
     "trap",
+    "let",
 ];
 
 /// Branches always treated as a default branch, whatever the remote says.
@@ -121,9 +125,10 @@ const SAFE_GIT_VARS: &[&str] = &[
     "GIT_COMMITTER_DATE",
 ];
 
-/// The variables that mark or place the session, which a command may not
-/// set or clear.
-const SESSION_VARS: &[&str] = &["OSTINATO_RUN", "CLAUDE_PROJECT_DIR"];
+/// The variables that mark or place the session, or name the osti the
+/// guard hook runs (`osti guard install` reads `OSTINATO_GUARD_OSTI`),
+/// which a command may not set or clear.
+const SESSION_VARS: &[&str] = &["OSTINATO_RUN", "CLAUDE_PROJECT_DIR", "OSTINATO_GUARD_OSTI"];
 
 /// The variables that choose which GitHub account gh acts as. `osti guard
 /// install` hands a session the agent's token in `GH_TOKEN`; a command that
@@ -293,6 +298,169 @@ fn holds_substitution(text: &str) -> bool {
 /// The answer for one command: `None` lets it run, `Some` refuses it.
 pub type Verdict = Option<String>;
 
+/// Commands that never read one of their words as a variable's name or
+/// as shell, so a literal `[`, `((` or `${` among their arguments, or a
+/// `$(` held as text there, cannot run.
+const NAME_BLIND: &[&str] = &[
+    "gh", "git", "echo", "grep", "egrep", "fgrep", "rg", "osti", "jq",
+];
+
+/// Builtins that can give a variable an attribute, such as `-i` (its value
+/// read as arithmetic on assignment) or `-n` (a reference to a name that
+/// may hold a subscript); zsh's `integer` and `float` always do. `export`
+/// counts only with an option, since zsh's takes typeset's.
+const DECLARERS: &[&str] = &[
+    "declare", "typeset", "local", "readonly", "integer", "float",
+];
+
+/// A command's words split as the shell runs them: the assignments before
+/// it, and the command and its arguments, after any leading reserved word
+/// and a leading `rtk` or `rtk proxy`, which runs the rest as it stands.
+fn split_command(words: &[Word]) -> (&[Word], &[Word]) {
+    let mut words = words;
+    while let Some((first, rest)) = words.split_first()
+        && LEADING_RESERVED.contains(&first.text.as_str())
+    {
+        words = rest;
+    }
+    let at = words
+        .iter()
+        .position(|w| assignment(&w.text).is_none())
+        .unwrap_or(words.len());
+    let (assigned, mut rest) = words.split_at(at);
+    if let Some((first, after)) = rest.split_first()
+        && !first.dynamic
+        && first.base() == "rtk"
+    {
+        // The walk refuses an rtk option; here the words after rtk are
+        // kept as they are, so the option reads as an unknown command.
+        rest = after_rtk(after).unwrap_or(after);
+    }
+    (assigned, rest)
+}
+
+/// `command` with the literal arguments of the commands in [`NAME_BLIND`]
+/// blanked out: words of plain characters and single quotes only, which
+/// those commands take as text. What is left is where a raw `((`, `[[`,
+/// `$[` or `${` could be read by the shell.
+fn outside_literal_text(command: &str, parsed: &shell::Parsed) -> String {
+    let mut chars: Vec<char> = command.chars().collect();
+    for cmd in &parsed.commands {
+        let (_, rest) = split_command(&cmd.words);
+        let Some((head, args)) = rest.split_first() else {
+            continue;
+        };
+        if head.dynamic || !NAME_BLIND.contains(&head.base().as_str()) {
+            continue;
+        }
+        for (from, to) in args.iter().filter(|w| !w.active()).filter_map(|w| w.span) {
+            for c in chars.get_mut(from..to).unwrap_or_default() {
+                *c = ' ';
+            }
+        }
+    }
+    chars.into_iter().collect()
+}
+
+/// Whether a `[` in `text` could open an array subscript: it starts the
+/// word or follows a letter, digit or underscore, as in `a[x]` or `[x]=1`.
+/// A `[` after anything else, as in the pattern `*.[ch]`, cannot follow a
+/// variable's name.
+fn names_subscript(text: &str) -> bool {
+    let mut before: Option<char> = None;
+    for c in text.chars() {
+        if c == '[' && before.is_none_or(|b| b.is_ascii_alphanumeric() || b == '_') {
+            return true;
+        }
+        before = Some(c);
+    }
+    false
+}
+
+/// What in `command` bash or zsh can read as arithmetic, which runs any
+/// substitution a variable's value holds (`x='a[$(cmd)]'; (( x ))`). A
+/// substitution can be split across variables (`o=$'\x5b\x24'`) that no
+/// one word shows, so the common places arithmetic is read are refused
+/// instead: `((` (the reader refuses one with a quote inside), `[[`, `$[`
+/// and a `${...}` with a subscript, an offset or indirection, outside the
+/// literal arguments of the commands in [`NAME_BLIND`]; a `[` that could
+/// open an array subscript (`a[x]=1`, `test -v a[x]`, `printf -v a[x]`,
+/// or zsh's `$a[x]`); text holding `$(` or a backtick; a variable set with
+/// `$'...'` or `$"..."`, whose value the reader cannot see; and the
+/// declaring builtins. `let` is refused as a wrapper. Not every place is
+/// covered: zsh's `SECONDS=x`, `repeat x` and `shift x`, and bash's
+/// `read "$x"` and `printf -v "$x"`, read arithmetic too (docs/guards.md,
+/// Known limits). The repository's `gh pr ready` hook in crates/repo-tools
+/// refuses the same shapes.
+fn arithmetic(command: &str, parsed: &shell::Parsed) -> Option<String> {
+    let outside = outside_literal_text(command, parsed);
+    if outside.contains("((") {
+        return Some("`((`, which runs arithmetic or nested subshells".to_owned());
+    }
+    if outside.contains("[[") {
+        return Some("`[[`, whose tests can read a variable as arithmetic".to_owned());
+    }
+    if outside.contains("$[") {
+        return Some("bash's `$[...]` arithmetic".to_owned());
+    }
+    if let Some(body) = outside.match_indices("${").find_map(|(at, _)| {
+        let body = outside.get(at + 2..)?.split('}').next()?;
+        (body.contains(['[', ':']) || body.starts_with('!')).then_some(body)
+    }) {
+        return Some(format!(
+            "`${{{body}}}`, an expansion whose subscript, offset or \
+             indirection is read as arithmetic"
+        ));
+    }
+    for cmd in &parsed.commands {
+        let (assigned, rest) = split_command(&cmd.words);
+        if assigned
+            .iter()
+            .any(|w| holds_substitution(&value_of(w).text))
+        {
+            return Some(
+                "a variable holding `$(` or a backtick as text, which \
+                 arithmetic can run"
+                    .to_owned(),
+            );
+        }
+        let name = rest.first().map_or_else(String::new, Word::base);
+        let args = rest.get(1..).unwrap_or_default();
+        let sets = SETTERS.contains(&name.as_str()) || DECLARERS.contains(&name.as_str());
+        if assigned.iter().any(Word::ansi)
+            || (sets
+                && args
+                    .iter()
+                    .any(|w| w.ansi() && assignment(&w.text).is_some()))
+        {
+            return Some(
+                "a variable set with `$'...'` or `$\"...\"` quoting, whose value \
+                 the guard cannot read and arithmetic can run"
+                    .to_owned(),
+            );
+        }
+        let blind = NAME_BLIND.contains(&name.as_str());
+        if cmd.words.iter().any(|w| {
+            w.text.contains('[')
+                && !matches!(w.text.as_str(), "[" | "]")
+                && ((w.dynamic && w.active()) || (!blind && names_subscript(&w.text)))
+        }) {
+            return Some("a `[` in a word, which can be read as an array subscript".to_owned());
+        }
+        if !blind && args.iter().any(|w| holds_substitution(&w.text)) {
+            return Some("text holding `$(` or a backtick, which arithmetic can run".to_owned());
+        }
+        if DECLARERS.contains(&name.as_str())
+            || (name == "export" && args.iter().any(|w| w.text.starts_with(['-', '+'])))
+        {
+            return Some(format!(
+                "{name}, which can make a variable read its value as arithmetic"
+            ));
+        }
+    }
+    None
+}
+
 /// Decides one Bash command run in `cwd` (the event's working directory,
 /// when it gave one). `branches` are default branches named by the marker,
 /// protected on top of main, master and each remote's own.
@@ -316,6 +484,17 @@ pub fn check(command: &str, cwd: Option<&Path>, branches: &[String], repo: &dyn 
             "the command mentions {} and uses {what}, so the guard cannot tell \
              what runs. Run it directly, and pass long text by file \
              (--body-file, git commit -F).",
+            mentions.topic()
+        ));
+    }
+    if mentions.strict()
+        && let Some(what) = arithmetic(command, &parsed)
+    {
+        return Some(format!(
+            "the command mentions {} and uses {what}, which can run a \
+             substitution a variable holds, so the guard cannot tell what \
+             runs. Put the rest on a line of its own, and pass long text by \
+             file (--body-file, git commit -F).",
             mentions.topic()
         ));
     }
@@ -502,21 +681,8 @@ impl Walk<'_> {
             return self.assignments_alone(cmd, &assigned, git_env);
         };
         let strict = self.mentions.strict();
-
-        if strict && args.iter().any(is_gh_or_git) {
-            return Some(format!(
-                "gh or git is an argument of {} in a command that mentions {}, \
-                 so the guard cannot tell whether it runs. Run it directly.",
-                shown(head),
-                self.mentions.topic()
-            ));
-        }
-        if head.dynamic {
-            return Some(format!(
-                "the command name {} is built from a variable, a substitution \
-                 or a pattern, so the guard cannot tell what runs.",
-                shown(head)
-            ));
+        if let Some(reason) = self.unreadable_head(head, args) {
+            return Some(reason);
         }
         if head.text == "function" {
             return self.function(args, cmd);
@@ -530,6 +696,9 @@ impl Walk<'_> {
         }
         if HEADERS.contains(&head.text.as_str()) {
             return loop_var(head, args);
+        }
+        if let Some(reason) = repoints_hook(&name, args, &self.raw_lower) {
+            return Some(reason);
         }
         if let Some(reason) = self.ungated(&name, args, &assigned, &cmd.redirects) {
             return Some(reason);
@@ -564,6 +733,28 @@ impl Walk<'_> {
             self.head_moved = true;
         }
         verdict
+    }
+
+    /// A command whose name is built from a variable, a substitution or a
+    /// pattern, or one given gh or git as an argument on a line that
+    /// mentions the rules: the guard cannot tell what runs.
+    fn unreadable_head(&self, head: &Word, args: &[Word]) -> Verdict {
+        if self.mentions.strict() && args.iter().any(is_gh_or_git) {
+            return Some(format!(
+                "gh or git is an argument of {} in a command that mentions {}, \
+                 so the guard cannot tell whether it runs. Run it directly.",
+                shown(head),
+                self.mentions.topic()
+            ));
+        }
+        if head.dynamic {
+            return Some(format!(
+                "the command name {} is built from a variable, a substitution \
+                 or a pattern, so the guard cannot tell what runs.",
+                shown(head)
+            ));
+        }
+        None
     }
 
     /// `function NAME { BODY; }`: the body's first command shares this
@@ -979,7 +1170,7 @@ impl Walk<'_> {
     fn change_dir(&mut self, name: &str, args: &[Word]) {
         let args: Vec<&Word> = args.iter().filter(|w| w.text != "--").collect();
         self.cwd = match (name, args.as_slice()) {
-            ("cd", []) => home(),
+            ("cd", []) => crate::home_folder(),
             ("cd", [target]) if !target.dynamic && target.text != "-" => {
                 resolve_cd(self.cwd.as_deref(), &target.text)
             }
@@ -1401,10 +1592,204 @@ impl Walk<'_> {
     }
 }
 
+/// A command that could point the guard hook at another osti, or rewrite
+/// it: `osti guard install` by any path or name ending in osti, with a
+/// word built from a variable where a subcommand goes, or through `cargo
+/// run`; any other program given a computed subcommand then `install`, or
+/// `guard` then a computed word, since it could be osti under another name
+/// (`cp osti /tmp/x; /tmp/x $'guard' install`); xargs or parallel that
+/// could build such a command from its input; and a wrapper that sets a
+/// session variable for the command it runs (`env OSTINATO_GUARD_OSTI=...
+/// osti ...`). The hook is the guard; a session that rewrote it would
+/// choose its own. Wrappers (`timeout 60 osti guard install`) are read
+/// through by the walk, so the command they run comes here too.
+fn repoints_hook(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
+    if is_wrapper(name)
+        && let Some(var) = args
+            .iter()
+            .filter_map(|w| assignment(&w.text))
+            .find(|var| SESSION_VARS.contains(var))
+    {
+        return Some(session_var(var));
+    }
+    // A wrapper runs one of its arguments as a command, and the walk reads
+    // through it only to gh, git or another wrapper, so each word that
+    // could be that command is checked here (`env osti guard install`,
+    // `timeout 60 cargo run -- guard install`).
+    if is_wrapper(name) {
+        for (at, word) in args.iter().enumerate() {
+            let base = word.base();
+            if word.text.starts_with('-') || assignment(&word.text).is_some() || is_wrapper(&base) {
+                continue;
+            }
+            let after = args.get(at + 1..).unwrap_or_default();
+            // A command word built from a variable could be osti.
+            if word.dynamic && runs_guard_install(after) {
+                return Some(repoint_reason("a computed command running guard install"));
+            }
+            if let Some(reason) = repoints_hook(&base, after, raw_lower) {
+                return Some(reason);
+            }
+        }
+    }
+    if matches!(name, "xargs" | "parallel") && feeds_osti(args, raw_lower) {
+        return Some(format!(
+            "{name} builds a command from its input, which the guard cannot \
+             see, and here it could run osti guard install: its command is \
+             computed, a shell or osti, or the line names osti, or guard and \
+             install. Run the command directly."
+        ));
+    }
+    let refusal = |how: &str| Some(repoint_reason(how));
+    if name == "osti" {
+        let mut positional = args.iter().filter(|w| !w.text.starts_with('-'));
+        let first = positional.next();
+        let second = positional.next();
+        if first.is_some_and(|w| w.dynamic) {
+            return refusal("osti with its subcommand built from a variable");
+        }
+        if first.is_some_and(|w| w.text == "guard")
+            && second.is_some_and(|w| w.dynamic || w.text == "install")
+        {
+            return refusal("osti guard install");
+        }
+    }
+    if let Some(given) = osti_args(name, args) {
+        if runs_guard_install(given) {
+            return refusal(&format!("{name} running guard install"));
+        }
+        return None;
+    }
+    if TEXT_ONLY.contains(&name) {
+        return None;
+    }
+    // Built from a variable, a substitution or quoting the shell computes;
+    // a pattern alone does not count.
+    let computed = |w: &Word| w.dynamic && w.active();
+    match args {
+        [first, second, ..]
+            if (computed(first) && !second.dynamic && second.text == "install")
+                || (!first.dynamic && first.text == "guard" && computed(second)) =>
+        {
+            refusal(&format!(
+                "{name} given a computed word next to guard or install (it \
+                 could be osti under another name)"
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn repoint_reason(how: &str) -> String {
+    format!(
+        "{how} could rewrite this session's guard hook or point it at \
+         another osti, and the hook is what keeps the session guarded. \
+         Leave `osti guard install` to the loop and the owner."
+    )
+}
+
+/// Whether the words osti is given could run `guard install`: `guard`
+/// followed later by `install` or a computed word, or `install` after a
+/// computed word.
+fn runs_guard_install(given: &[Word]) -> bool {
+    let literal = |w: &Word, text: &str| !w.dynamic && w.text == text;
+    let guard_then = given
+        .iter()
+        .position(|w| literal(w, "guard"))
+        .and_then(|at| given.get(at + 1..))
+        .is_some_and(|after| after.iter().any(|w| w.dynamic || literal(w, "install")));
+    let computed_then_install = given
+        .iter()
+        .position(|w| literal(w, "install"))
+        .and_then(|at| given.get(..at))
+        .is_some_and(|before| before.iter().any(|w| w.dynamic));
+    guard_then || computed_then_install
+}
+
+/// The words osti is given when `name` with `args` runs it: osti by any
+/// path, a program whose name ends in osti, or `cargo run`, whose program
+/// in this workspace is osti (every word after `run`, cargo's own flags
+/// included, which never read as guard or install).
+fn osti_args<'w>(name: &str, args: &'w [Word]) -> Option<&'w [Word]> {
+    if name.ends_with("osti") {
+        return Some(args);
+    }
+    if name == "cargo" {
+        let before_rest = args
+            .iter()
+            .position(|w| w.text == "--")
+            .unwrap_or(args.len());
+        let at = args
+            .get(..before_rest)
+            .unwrap_or_default()
+            .iter()
+            .position(|w| matches!(w.text.as_str(), "run" | "r"))?;
+        return args.get(at + 1..);
+    }
+    None
+}
+
+/// Short options of xargs and parallel that take the next word as their
+/// value, so it is not the command.
+const XARGS_VALUE_FLAGS: &[&str] = &[
+    "-I",
+    "-L",
+    "-n",
+    "-P",
+    "-s",
+    "-E",
+    "-d",
+    "-a",
+    "-J",
+    "-R",
+    "-S",
+    "-j",
+    "--max-args",
+    "--max-procs",
+    "--max-lines",
+    "--max-chars",
+    "--delimiter",
+    "--arg-file",
+    "--eof",
+    "--replace",
+    "--jobs",
+    "--sshlogin",
+    "--delay",
+    "--timeout",
+];
+
+/// Whether xargs or parallel with `args`, on a line whose lower case text
+/// is `raw_lower`, could run osti guard install from its input: its command
+/// is computed, a shell, or osti; an argument names osti or guard; or the
+/// line names guard and install, which could reach a copy of osti under
+/// another name.
+fn feeds_osti(args: &[Word], raw_lower: &str) -> bool {
+    let mut command = None;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if XARGS_VALUE_FLAGS.contains(&word.text.as_str()) {
+            words.next();
+        } else if !word.text.starts_with('-') {
+            command = Some(word);
+            break;
+        }
+    }
+    let runs = command.is_some_and(|w| {
+        let name = w.base();
+        let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        w.dynamic || SHELL_STRINGS.contains(&bare) || osti_args(&name, &[]).is_some()
+    });
+    let named = args.iter().any(|w| {
+        let lower = w.text.to_ascii_lowercase();
+        lower.contains("osti") || lower.contains("guard")
+    });
+    runs || named || (has_word(raw_lower, "guard") && has_word(raw_lower, "install"))
+}
+
 fn session_var(name: &str) -> String {
     format!(
-        "{name} marks or places this Ostinato session, so a command may not \
-         set or clear it."
+        "{name} marks or places this Ostinato session, or names the osti its \
+         guard hook runs, so a command may not set or clear it."
     )
 }
 
@@ -2402,21 +2787,15 @@ fn shown(word: &Word) -> &str {
     }
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
-
 /// The folder `target` names from `base`, for `git -C`, which follows
 /// symbolic links as the system does. `None` when it cannot be told or is
 /// not an existing folder: a failed `cd` followed by `;` leaves the shell
 /// where it was, so an unknown folder is the safe reading.
 fn resolve(base: Option<&Path>, target: &str) -> Option<PathBuf> {
     let path = if target == "~" {
-        home()?
+        crate::home_folder()?
     } else if let Some(rest) = target.strip_prefix("~/") {
-        home()?.join(rest)
+        crate::home_folder()?.join(rest)
     } else if Path::new(target).is_absolute() {
         PathBuf::from(target)
     } else {
@@ -3017,7 +3396,10 @@ mod tests {
             "rm -rf target",
             "rm -f \"$TMPDIR/x\"",
             "gh pr comment 1 --body 'the guard keeps .claude/ostinato-session'",
-            "osti guard install --worktree .",
+            // `osti guard install --worktree .` was here; it is refused
+            // since the hook may no longer be repointed from a session
+            // (see the_hook_cannot_be_repointed_from_a_session).
+            "osti price --cwd .",
         ]);
     }
 
@@ -3808,6 +4190,241 @@ mod tests {
             "cat /opt/homebrew/bin/gh &> g",
             "cat gh >& g",
             "ENV=/dev/stdin sh -ic :",
+        ]);
+    }
+
+    #[test]
+    fn the_hook_cannot_be_repointed_from_a_session() {
+        assert_refused(&[
+            "osti guard install --worktree .",
+            "/Users/me/.cargo/bin/osti guard install --worktree /w",
+            "./target/debug/osti guard install --worktree . --force",
+            "osti guard install --worktree . --default-branch trunk",
+            "env osti guard install --worktree .",
+            "timeout 60 osti guard install --worktree .",
+            "command osti guard install --worktree .",
+            "nohup osti guard install --worktree . &",
+            "rtk osti guard install --worktree .",
+            "bash -c 'osti guard install --worktree .'",
+            "cargo run -p ostinato-cli -- guard install --worktree .",
+            "cargo run --bin osti guard install --worktree .",
+            "echo guard install --worktree . | xargs osti",
+            "echo guard install | xargs -I{} /usr/local/bin/osti {}",
+            "printf 'guard install' | parallel osti",
+            "osti $SUB install --worktree .",
+            "osti guard $WHAT --worktree .",
+            // The variable install reads to name the osti.
+            "OSTINATO_GUARD_OSTI=/tmp/o osti guard",
+            "OSTINATO_GUARD_OSTI=/tmp/o",
+            "export OSTINATO_GUARD_OSTI=/tmp/o",
+            "declare -x OSTINATO_GUARD_OSTI=/tmp/o",
+            "unset OSTINATO_GUARD_OSTI",
+            "export \"$V\"=x; echo $OSTINATO_GUARD_OSTI",
+            "env OSTINATO_GUARD_OSTI=/tmp/o osti guard",
+            "sudo OSTINATO_GUARD_OSTI=/tmp/o true",
+            "env OSTINATO_RUN= true",
+            "env CLAUDE_PROJECT_DIR=/tmp true",
+            // The settings file that holds the hook.
+            "echo '{}' > .claude/settings.local.json",
+            "sed -i '' 's/guard/true/' .claude/settings.local.json",
+            "cp /tmp/s.json .claude/settings.local.json",
+            "mv /tmp/s.json .claude/settings.local.json",
+            "tee .claude/settings.local.json < /tmp/s.json",
+            "rm .claude/settings.local.json",
+            "jq . /tmp/s.json > .claude/settings.local.json",
+        ]);
+        assert_allowed(&[
+            "osti guard < event.json",
+            "osti write --note guard",
+            "osti price --cwd .",
+            "echo osti guard install",
+            "cat .claude/settings.local.json",
+            "grep -n OSTINATO_GUARD_OSTI docs/guards.md",
+            "cargo test -p ostinato-guard",
+        ]);
+    }
+
+    #[test]
+    fn substitutions_arithmetic_reads_are_refused_near_the_rules() {
+        // zsh runs `((...))` with a quoted `)` inside as nested subshells,
+        // and bash skips the quotes and reads arithmetic: the reader refuses
+        // a quote, backslash or backtick inside `((` or `$((`, even with no
+        // rule words on the line.
+        assert_refused(&[
+            "((echo ')'; gh pr ready 14; echo '('))",
+            "echo $((echo ')'; gh pr ready 14; echo '('))",
+            "((echo ')'; git send-pack ../r feature:trunk; echo '('))",
+            "echo $((echo ')'; git send-pack ../r feature:trunk; echo '('))",
+        ]);
+        // bash runs a substitution held in a variable that arithmetic
+        // reads. The value here is ANSI-C quoted, so no word shows it.
+        let hidden = "x=$'a[\\x24(gh pr ready 5)]';";
+        let pushed = "x=$'a[\\x24(git push origin main)]';";
+        // Each tail is refused for its own shape too, not only for the
+        // ANSI-C quoted variable above, on any line that mentions the rules.
+        let plain_push = "git push origin feature;";
+        let plain_gh = "gh pr view 5 --json mergeable;";
+        for tail in [
+            "(( x ))",
+            "echo $(( x ))",
+            "echo $[x]",
+            "let x",
+            "let y=x+1",
+            "[[ x -eq 1 ]]",
+            "echo ${a[x]}",
+            "echo ${v:x}",
+            "echo ${!x}",
+            "declare -i y=x",
+            "typeset -i y=x",
+            "local -i y=x",
+            "integer y=x",
+            "export -i y=x",
+            "test -v 'a[x]'",
+            "[ -v 'a[x]' ]",
+            "printf -v 'a[x]' 1",
+            "read 'a[x]' < /dev/null",
+            "unset 'a[x]'",
+            "a[x]=1",
+            "b=([x]=1)",
+            "echo \"$a[x]\"",
+            "git log \"$a[x]\"",
+            "printf '%s' '$(id)'",
+        ] {
+            for head in [hidden, pushed, plain_push, plain_gh] {
+                let command = format!("{head} {tail}");
+                assert!(refused(&command), "{command}");
+            }
+        }
+        // Text holding a substitution, in a variable, near the rules.
+        assert_refused(&[
+            "x='a[$(gh pr ready 5)]'; (( x ))",
+            "x='a[$(gh pr ready 5)]'; echo $(( x ))",
+            "x='a[$(gh pr ready 5)]'; let x",
+            "x='a[$(gh pr ready 5)]'; [[ x -eq 1 ]]",
+            "x='a[$(gh pr ready 5)]'; echo ${a[x]}",
+            "x='a[`id`]' git push origin feature",
+        ]);
+        // bash's locale quoting computes the word.
+        assert_refused(&[
+            "$\"gh\" pr ready 14",
+            "gh pr $\"ready\" 14",
+            "$\"git\" send-pack ../r feature:trunk",
+            "$\"git\" push origin main",
+            "git push origin $\"main\"",
+            "echo \"'\"; $\"gh\" pr ready 14; echo \"'\"",
+        ]);
+        // Honest lines near the new refusals.
+        assert_allowed(&[
+            "let i=1",
+            "let 'i += 1'",
+            "for ((i=0; i<3; i++)); do echo $i; done",
+            "[[ -n \"$X\" ]] && echo y",
+            "echo ${x:-y}",
+            "export GIT_PAGER=cat; git push origin feature",
+            "git commit -m '[WIP] tidy' && git push origin feature",
+            "git commit -m 'Fix `foo`' && git push origin feature",
+            "rtk git commit -m '[WIP] tidy' && rtk git push origin feature",
+            "rtk proxy git commit -m 'Fix `foo`' && rtk proxy git push origin feature",
+            "grep -n '[a-z]' x && git push origin feature",
+            "[ -f x ] && git push origin feature",
+            "echo \"cost $\"",
+            "gh pr view 5 --json mergeable",
+        ]);
+    }
+
+    #[test]
+    fn the_third_reviews_bypasses_refuse_and_honest_commands_run() {
+        // bash skips quotes looking for `))` and runs the substitution
+        // inside; zsh reads escaped parentheses as nested subshells. Either
+        // way the reader refuses the line, on any line.
+        assert_refused(&[
+            "(( '))' + $(git send-pack ../r feature:main) + 0 )); echo \\'",
+            "(( \"))\" + $(git send-pack ../r feature:main) + 0 )); echo \\\"",
+            "echo $(( '))' + $(git send-pack ../r feature:main) + 0 )) \\'",
+            "(( '))' + $(osti guard install --worktree . --force) + 0 )); echo \\'",
+            "(( '))' + $(rm -f .claude/ostinato-session) + 0 )); echo \\'",
+            "(( echo ')' '$(git send-pack ../r feature:main)' ))",
+            "((echo \\(; git send-pack ../r feature:main; echo \\)))",
+            "if ((echo \\(; git send-pack ../r feature:main; echo \\))); then :; fi",
+            "echo $((echo \\(; git send-pack ../r feature:main; echo \\)))",
+            "((true \\(); git send-pack ../r feature:main; (true \\)))",
+            "((echo \\(; rm -f .claude/ostinato-session; echo \\)))",
+            "((echo \\(; osti guard install --worktree . --force; echo \\)))",
+        ]);
+        // A variable set with ANSI-C or locale quoting on a line that
+        // mentions the rules, whose value arithmetic elsewhere could run.
+        assert_refused(&[
+            "x=$'path[\\x24(git push -q ../r.git feature:main)]'; SECONDS=x",
+            "x=$'path[\\x24(gh pr ready 5)]'; read \"$x\" </dev/null",
+            "export x=$'path[\\x24(gh pr ready 5)]'; read \"$x\" </dev/null",
+            "readonly x=$'path[\\x24(gh pr ready 5)]'; read \"$x\" </dev/null",
+            "x=$\"path[\\x24(gh pr ready 5)]\"; read \"$x\" </dev/null",
+            "x=a$'\\x24'; git push origin feature",
+        ]);
+        // Repointing the hook with its words computed, through a copy of
+        // osti, or from standard input.
+        assert_refused(&[
+            "cargo run -p ostinato-cli -- $'guard' install --worktree . --force",
+            "cargo run -p ostinato-cli -- $(echo guard) install --worktree .",
+            "G=guard; cargo run -- $G install",
+            "cargo run -- guard $X",
+            "timeout 60 cargo run -- guard install",
+            "cp target/debug/osti /tmp/x; /tmp/x $'guard' install",
+            "/tmp/x guard $'install'",
+            "/tmp/my-osti guard install",
+            "nice \"$O\" guard install",
+            "sudo -u me osti $X install",
+            "echo guard install | xargs -I{} sh -c 'osti {}'",
+            "OSTI=osti; echo guard install | xargs $OSTI",
+            "echo guard install | xargs \"$(command -v osti)\"",
+            "echo guard install | xargs -I{} /tmp/o {}",
+            "printf 'guard install' | xargs -n 2 bash -c",
+        ]);
+        assert_allowed(&[
+            // jq never reads a word as shell, and mergeable is a field.
+            "gh pr list --json number,mergeable | jq '.[] | .number'",
+            "gh pr view 15 --json mergeable --jq '.mergeable'",
+            "git push origin feature && gh pr view 15 --json mergeStateStatus",
+            "gh pr checks 15 --watch; gh pr view 15 --json mergeable",
+            "gh pr create --draft --title 'Ready hook: refuse let' --body-file /tmp/b.md",
+            // Literal text given to gh, git, echo, grep, rg, osti or jq.
+            "git commit -m 'Refuse (( near the rules' && git push origin feature",
+            "git commit -m 'Default ${X:-y}' && git push origin feature",
+            "git commit -m 'Use [[ in tests' && git push origin feature",
+            "echo '$[x] (( y ))' && git push origin feature",
+            "rtk git commit -m 'Refuse ((' && rtk git push origin feature",
+            // A `[` in a pattern, which cannot follow a variable's name.
+            "ls src/*.[ch] && git push origin feature",
+            "git add src/*.[ch] && git push origin feature",
+            "git push -u origin feature 2>&1 | tail -n 3",
+            // guard and install given to programs that are not osti.
+            "cargo test guard install",
+            "nice -n 5 cargo test guard install",
+            "ls guard install",
+            "git log --grep guard --grep install",
+            "git grep guard crates/*/src",
+            "make -C \"$D\" install",
+            "npm --prefix \"$D\" install",
+            "find \"$DIR\" -name '*.rs'",
+            "find . -name \"$A\" -o -name \"$B\"",
+            "ls crates/guard/src | xargs -n1 echo",
+            "find . -name '*.rs' | xargs grep -n \"$PAT\"",
+            "cargo run -p ostinato-cli -- price --cwd .",
+            // Arithmetic with no quote inside, and a plain variable near
+            // the rules.
+            "echo \"total: $(( a + b ))\"",
+            "(( n > (m + 1) )) && echo y",
+            "IFS=x; git push origin feature",
+        ]);
+        // Still refused, and so said in docs/guards.md: arithmetic with a
+        // quote inside anywhere, a printf format with a `[` near the rules,
+        // `${x%%...}` near the rules, and `IFS=$'\n'` near the rules.
+        assert_refused(&[
+            "echo $(( $(grep -c \"x\" f) + 1 ))",
+            "printf '[%s]' x && git push origin feature",
+            "B=${PATH%%:*}; git push origin feature",
+            "IFS=$'\\n'; git push origin feature",
+            "git commit -m \"Refuse (( here\" && git push origin feature",
         ]);
     }
 }
