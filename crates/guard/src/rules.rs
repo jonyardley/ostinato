@@ -357,10 +357,18 @@ fn split_command(words: &[Word]) -> (&[Word], &[Word]) {
 
 /// `command` with the literal arguments of the commands in [`NAME_BLIND`]
 /// blanked out: words of plain characters and single quotes only, which
-/// those commands take as text. What is left is where a raw `((`, `[[`,
-/// `$[` or `${` could be read by the shell.
+/// those commands take as text; and the text the shell never expands, a
+/// quoted heredoc's body and a `\$`. What is left is where a raw `((`,
+/// `[[`, `$[` or `${` could be read by the shell. A string a shell runs
+/// (`bash -c`, `eval`) is read again on its own, so a `\$` that the outer
+/// shell turns into `$` is still seen there.
 fn outside_literal_text(command: &str, parsed: &shell::Parsed) -> String {
     let mut chars: Vec<char> = command.chars().collect();
+    for &(from, to) in &parsed.literal {
+        for c in chars.get_mut(from..to).unwrap_or_default() {
+            *c = ' ';
+        }
+    }
     for cmd in &parsed.commands {
         let (_, rest) = split_command(&cmd.words);
         let Some((head, args)) = rest.split_first() else {
@@ -4373,6 +4381,28 @@ mod tests {
             "echo ${(P)N}",
             "echo ${(L)N:-a=b}",
             "echo 'zsh ${(P)N::=} assigns'",
+        ]);
+    }
+
+    #[test]
+    fn text_the_shell_never_expands_may_name_an_expansion() {
+        // A quoted heredoc's body and a `\$` are never expanded.
+        assert_allowed(&[
+            "git commit -F - <<'EOF'\nRefuse ${GH_TOKEN:=x} now\nEOF",
+            "cat > notes.md <<'EOF'\n: ${GH_TOKEN::=}\nEOF",
+            "cat > notes.md <<\"EOF\"\nN=x; : ${(P)N::=}\nEOF",
+            "git commit -m \"Refuse \\${GH_TOKEN:=x}\"",
+            "echo \\${GH_TOKEN:=x}",
+        ]);
+        assert_refused(&[
+            "cat <<EOF\n${GH_TOKEN:=x}\nEOF",
+            "bash <<'EOF'\n: ${GH_TOKEN:=x}\nEOF",
+            "bash -c \"\\${GH_TOKEN:=x}\"",
+            "eval echo \\${GH_TOKEN:=x}",
+            "echo '\\'${GH_TOKEN:=x}",
+            "echo \"\\\\${GH_TOKEN:=x}\"",
+            "echo \\\\${GH_TOKEN:=x}",
+            "cat <<'EOF'\nx\nEOF\n: ${GH_TOKEN:=x}",
         ]);
     }
 

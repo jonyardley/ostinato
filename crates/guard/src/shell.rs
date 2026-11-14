@@ -128,6 +128,10 @@ pub struct Simple {
 pub struct Parsed {
     pub commands: Vec<Simple>,
     pub indirect: Vec<&'static str>,
+    /// Text in the command the shell never expands, as character offsets:
+    /// the body of a quoted heredoc, and a backslash with the `$` it
+    /// escapes. Only text read from the command itself is kept.
+    pub(crate) literal: Vec<(usize, usize)>,
 }
 
 /// The command is not shell the reader can follow.
@@ -575,6 +579,7 @@ impl<'a> Reader<'a> {
         match c {
             '\\' => {
                 let next = self.peek(1);
+                self.escaped_dollar(parsed, next);
                 self.i += 2;
                 if let Some(next) = next.filter(|n| *n != '\n') {
                     word.text.push(next);
@@ -610,6 +615,14 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// Keeps a backslash at the reader's place, and the `$` after it, as
+    /// text the shell never expands, when `next` is that `$`.
+    fn escaped_dollar(&self, parsed: &mut Parsed, next: Option<char>) {
+        if next == Some('$') && self.spanned {
+            parsed.literal.push((self.i, self.i + 2));
+        }
+    }
+
     fn double_quoted(&mut self, parsed: &mut Parsed, word: &mut Word) -> Result<(), Syntax> {
         loop {
             let Some(c) = self.peek(0) else {
@@ -621,6 +634,7 @@ impl<'a> Reader<'a> {
                     return Ok(());
                 }
                 '\\' => {
+                    self.escaped_dollar(parsed, self.peek(1));
                     match self.peek(1) {
                         Some(next @ ('$' | '`' | '"' | '\\')) => word.text.push(next),
                         Some('\n') | None => {}
@@ -818,6 +832,8 @@ impl<'a> Reader<'a> {
     fn read_heredocs(&mut self, parsed: &mut Parsed) {
         for doc in std::mem::take(&mut self.heredocs) {
             let mut body = String::new();
+            let from = self.i;
+            let mut to = self.i;
             while self.i < self.src.len() {
                 let end = (self.i..self.src.len())
                     .find(|&at| self.src.get(at) == Some(&'\n'))
@@ -834,6 +850,10 @@ impl<'a> Reader<'a> {
                 }
                 body.push_str(&line);
                 body.push('\n');
+                to = self.i;
+            }
+            if doc.quoted && self.spanned {
+                parsed.literal.push((from, to));
             }
             if !doc.quoted && (body.contains("$(") || body.contains('`')) {
                 parsed.indirect.push("a heredoc that runs a substitution");

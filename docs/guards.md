@@ -466,10 +466,12 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
   quotes removed). zsh's `(P)` flag with an assignment (`${(P)N::=}`,
   `${(P)N:=x}`), which sets whichever variable N names, is refused
   outright, since that name can come from anywhere (`read N < f`). The
-  expansion check skips the
-  single quoted text of the text only commands, which the shell never
-  expands, so a commit message may name `${GH_TOKEN:=x}`; a string a shell
-  runs (`bash -c`, `eval`) is checked as its own command line.
+  expansion check skips text the shell never expands: the single quoted
+  text of the text only commands, the body of a quoted heredoc (`<<'EOF'`)
+  and a `\$`, so a commit message may name `${GH_TOKEN:=x}`, by `-m`, by
+  `-F -` with a quoted heredoc, or as `"\${GH_TOKEN:=x}"`. A string a shell
+  runs (`bash -c`, `eval`) is checked as its own command line, so a `\$`
+  there still counts, and an unquoted heredoc's body is read as before.
 - zsh's `-m` patterns on `unset`, `typeset` and the like, which can match
   one of them.
 - A setter whose variable's name is built from a variable (`unset "$N"`,
