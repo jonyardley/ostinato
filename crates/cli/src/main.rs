@@ -255,7 +255,8 @@ pub enum GuardAction {
         /// Name this osti in the hook even when it runs from a cargo build
         /// folder, rather than looking for an installed one on the PATH.
         /// `cargo clean` then leaves the hook refusing every command until
-        /// the install is run again.
+        /// the install is run again. `OSTINATO_GUARD_OSTI`, when set, still
+        /// names the osti instead.
         #[arg(long)]
         force: bool,
     },

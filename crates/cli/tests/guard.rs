@@ -920,6 +920,24 @@ fn install_with_force_names_this_osti_from_a_build_folder() -> TestResult {
     let worktree_arg = worktree.to_string_lossy().into_owned();
     let empty = dir.join("empty-bin");
     std::fs::create_dir_all(&empty)?;
+    let settings = worktree.join(".claude/settings.local.json");
+
+    // Without --force, an osti in a build folder with none on the PATH
+    // fails and says --force is a way out. Only when the test's osti does
+    // sit in a build folder.
+    let this = Path::new(env!("CARGO_BIN_EXE_osti"));
+    if this.components().any(|part| part.as_os_str() == "target") {
+        let out = osti(
+            &["guard", "install", "--worktree", &worktree_arg],
+            "",
+            &dir,
+            &[("PATH", &empty.to_string_lossy())],
+        )?;
+        assert_ne!(code(&out), Some(0));
+        assert!(String::from_utf8(out.stderr)?.contains("--force"));
+        assert!(!settings.exists());
+    }
+
     let out = osti(
         &["guard", "install", "--worktree", &worktree_arg, "--force"],
         "",
