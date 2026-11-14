@@ -53,6 +53,16 @@ pub const CREDENTIALS: [(&str, bool); 15] = [
 /// while `cargo deny` fetches its advisories.
 pub const ALLOW_WRITE: [&str; 3] = ["~/.cargo/advisory-dbs", "~/.cargo/registry", "~/.cargo/git"];
 
+/// The folders inside [`ALLOW_WRITE`] that hold the crate sources cargo
+/// has unpacked, which every build on the machine compiles. A sandboxed
+/// command that changed a crate's `build.rs` there would have the owner's
+/// next build of that crate, outside the sandbox, run it. Claude Code
+/// lets a `denyWrite` entry carve a folder out of an `allowWrite` one.
+/// The registry's index and cache and the git database stay writable, so
+/// a build can still fetch; a crate not already unpacked cannot be built
+/// in the session, so it is fetched beforehand (docs/guards.md).
+pub const CARGO_SOURCES: [&str; 2] = ["~/.cargo/registry/src", "~/.cargo/git/checkouts"];
+
 /// The hosts a sandboxed command may reach: GitHub, for gh, git and the
 /// advisory database, and the crates hosts, for cargo. Not rustup's: a
 /// sandboxed command may not write `~/.rustup`, whose toolchains run
@@ -549,13 +559,14 @@ fn git_dir_paths(paths: &mut Vec<(String, bool)>, git_dir: &str, existing: &Exis
 /// The sandbox paths a sandboxed command may not write: the files the
 /// install protects, relative to the worktree (a leading `./` anchors a
 /// sandbox path in the local settings at the session's working folder);
-/// then the checkout's git files (a leading `/` is the root of the disk
-/// in a sandbox path, a folder covers all it holds, and a `*` matches any
-/// one folder name).
+/// then cargo's unpacked sources, [`CARGO_SOURCES`]; then the checkout's
+/// git files (a leading `/` is the root of the disk in a sandbox path, a
+/// folder covers all it holds, and a `*` matches any one folder name).
 pub fn deny_write(checkout: &Checkout) -> impl Iterator<Item = String> {
     crate::install::PROTECTED
         .iter()
         .map(|path| format!("./{path}"))
+        .chain(CARGO_SOURCES.iter().map(|path| (*path).to_owned()))
         .chain(git_paths(checkout).into_iter().map(|(path, _)| path))
 }
 
@@ -581,7 +592,8 @@ pub fn git_edit_rules(checkout: &Checkout) -> impl Iterator<Item = String> {
 /// `Read` rule for each of [`CREDENTIALS`], and for a folder a second one
 /// for what it holds, so Read, and Grep and Glob, which Claude Code checks
 /// against `Read` rules, cannot read them; then an `Edit` rule keeping the
-/// file tools off every session's env file.
+/// file tools off every session's env file, and one for what each of
+/// [`CARGO_SOURCES`] holds.
 pub fn file_tool_deny_rules() -> impl Iterator<Item = String> {
     CREDENTIALS
         .iter()
@@ -592,7 +604,11 @@ pub fn file_tool_deny_rules() -> impl Iterator<Item = String> {
             }
             rules
         })
-        .chain(std::iter::once(format!("Edit({SESSION_ENV}/**)")))
+        .chain(
+            std::iter::once(SESSION_ENV)
+                .chain(CARGO_SOURCES)
+                .map(|path| format!("Edit({path}/**)")),
+        )
 }
 
 /// Puts the sandbox block into `settings`: each of [`SWITCHES`] and the
@@ -713,6 +729,10 @@ pub(crate) mod tests {
                         "./.claude/settings.local.json",
                         "./.claude/ostinato-session",
                         "./.claude/settings.json",
+                        // Cargo's unpacked sources, carved out of the
+                        // allowWrite folders above.
+                        "~/.cargo/registry/src",
+                        "~/.cargo/git/checkouts",
                         // No repository yet: the entries a plain checkout
                         // with no linked worktrees gets.
                         "./.git/config",
@@ -859,17 +879,88 @@ pub(crate) mod tests {
         assert!(!rules.contains(&"Read(~/.netrc/**)".to_owned()));
         assert!(rules.contains(&"Read(~/.cargo/credentials.toml)".to_owned()));
         let folders = CREDENTIALS.iter().filter(|(_, folder)| *folder).count();
-        assert_eq!(rules.len(), CREDENTIALS.len() + folders + 1);
+        assert_eq!(rules.len(), CREDENTIALS.len() + folders + 3);
         // The file tools may not change any session's env file, which
-        // holds the token and runs before each command.
-        assert_eq!(rules.last().unwrap(), "Edit(~/.claude/session-env/**)");
+        // holds the token and runs before each command, nor cargo's
+        // unpacked sources, which the owner's builds compile.
+        assert_eq!(
+            rules[rules.len() - 3..],
+            [
+                "Edit(~/.claude/session-env/**)",
+                "Edit(~/.cargo/registry/src/**)",
+                "Edit(~/.cargo/git/checkouts/**)"
+            ]
+        );
         // Grep and Glob rules are accepted but never match, so none is
         // written.
         assert!(
-            rules[..rules.len() - 1]
+            rules[..rules.len() - 3]
                 .iter()
                 .all(|rule| rule.starts_with("Read(~/"))
         );
+    }
+
+    #[test]
+    fn cargos_unpacked_sources_are_carved_out_of_its_writable_folders() {
+        // Each denied folder sits inside a writable one, so builds still
+        // fetch into the rest of it.
+        for denied in CARGO_SOURCES {
+            assert!(
+                ALLOW_WRITE
+                    .iter()
+                    .any(|allowed| denied.starts_with(&format!("{allowed}/"))),
+                "{denied}"
+            );
+        }
+        let mut settings = j(json!({}));
+        add_sandbox(&mut settings, &Checkout::NoRepository).unwrap();
+        let denied = deny_write_of(&settings);
+        assert!(denied.contains(&"~/.cargo/registry/src".to_owned()));
+        assert!(denied.contains(&"~/.cargo/git/checkouts".to_owned()));
+        // The index, the downloaded crates and the git database stay
+        // writable, and so do the writable folders themselves.
+        for open in [
+            "~/.cargo/registry/index",
+            "~/.cargo/registry/cache",
+            "~/.cargo/git/db",
+            "~/.cargo/registry",
+            "~/.cargo/git",
+            "~/.cargo/advisory-dbs",
+        ] {
+            assert!(
+                !denied
+                    .iter()
+                    .any(|path| path == open || open.starts_with(&format!("{path}/"))),
+                "{open}"
+            );
+        }
+        let allowed = &sandbox_of(&settings)["filesystem"]["allowWrite"];
+        assert_eq!(*allowed, json!(ALLOW_WRITE));
+    }
+
+    #[test]
+    fn cargo_entries_keep_a_projects_deny_write_and_are_added_once() {
+        let mut settings = j(json!({ "sandbox": { "filesystem": {
+            "denyWrite": ["~/.config/own", "~/.cargo/git/checkouts"]
+        } } }));
+        add_sandbox(&mut settings, &Checkout::NoRepository).unwrap();
+        add_sandbox(&mut settings, &Checkout::NoRepository).unwrap();
+        let denied = deny_write_of(&settings);
+        // The project's own entries stay first, in their order.
+        assert_eq!(denied[..2], ["~/.config/own", "~/.cargo/git/checkouts"]);
+        for path in CARGO_SOURCES {
+            assert_eq!(
+                denied.iter().filter(|have| *have == path).count(),
+                1,
+                "{path}"
+            );
+        }
+        // The one the project lacked follows the install's own files.
+        let src = denied.iter().position(|p| p == "~/.cargo/registry/src");
+        let marker = denied
+            .iter()
+            .position(|p| p == "./.claude/ostinato-session");
+        assert!(src > marker, "{denied:?}");
     }
 
     /// A fresh scratch folder for one test, by its real path. The caller
@@ -939,6 +1030,8 @@ pub(crate) mod tests {
             "./.claude/settings.local.json".to_owned(),
             "./.claude/ostinato-session".to_owned(),
             "./.claude/settings.json".to_owned(),
+            "~/.cargo/registry/src".to_owned(),
+            "~/.cargo/git/checkouts".to_owned(),
             "./.git".to_owned(),
             format!("{admin_text}/commondir"),
             format!("{admin_text}/gitdir"),

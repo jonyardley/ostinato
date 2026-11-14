@@ -581,7 +581,8 @@ fn deny_rules() -> serde_json::Value {
 /// The deny rules the install writes whatever the checkout, in order: the
 /// `Edit` rules for the files that keep the guard in place, then the
 /// `Read` rules for the owner's credentials, a folder's contents as well
-/// as the folder, then the `Edit` rule for every session's env file.
+/// as the folder, then the `Edit` rules for every session's env file and
+/// cargo's unpacked sources.
 fn base_deny_rules() -> serde_json::Value {
     serde_json::json!([
         "Edit(/.claude/settings.local.json)",
@@ -610,7 +611,9 @@ fn base_deny_rules() -> serde_json::Value {
         "Read(~/.cargo/credentials)",
         "Read(~/.claude.json)",
         "Read(~/.claude/settings.json)",
-        "Edit(~/.claude/session-env/**)"
+        "Edit(~/.claude/session-env/**)",
+        "Edit(~/.cargo/registry/src/**)",
+        "Edit(~/.cargo/git/checkouts/**)"
     ])
 }
 
@@ -619,7 +622,9 @@ fn base_deny_write() -> serde_json::Value {
     serde_json::json!([
         "./.claude/settings.local.json",
         "./.claude/ostinato-session",
-        "./.claude/settings.json"
+        "./.claude/settings.json",
+        "~/.cargo/registry/src",
+        "~/.cargo/git/checkouts"
     ])
 }
 
@@ -644,6 +649,8 @@ fn sandbox_block() -> serde_json::Value {
                 "./.claude/settings.local.json",
                 "./.claude/ostinato-session",
                 "./.claude/settings.json",
+                "~/.cargo/registry/src",
+                "~/.cargo/git/checkouts",
                 "./.git/config",
                 "./.git/config.worktree",
                 "./.git/hooks",
