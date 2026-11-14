@@ -140,12 +140,15 @@ In order:
 4. Outside an Ostinato session, every well formed event is allowed, and
    the command is not read at all.
 5. In one, other tools are allowed, and a Bash command is read by a small
-   shell reader (it began as a port of the one in
-   `scripts/hooks/guard_ready.py`, and now also follows `case` and limits
-   depth, which that one does not) and checked against the rules below. A command the reader cannot follow,
-   such as one with an unclosed quote, is refused, and so is one longer
-   than 1 MiB or with substitutions, subshells or backticks nested more
-   than 200 deep.
+   shell reader in crates/guard (the repository's own `gh pr ready` hook
+   in crates/repo-tools reads commands with the same one) and checked
+   against the rules below. A command the reader cannot follow, such as
+   one with an unclosed quote, is refused, and so is one longer than 1
+   MiB or with substitutions, subshells or backticks nested more than 200
+   deep. The reader reads `((...))` as zsh does when a quoted `)` sits
+   inside it (`((echo ')'; cmd; echo '('))` is nested subshells, and
+   `cmd` is a command), and bash's locale quoting (`$"..."`) as a word
+   the shell computes.
 
 ## What an Ostinato session may not run
 
@@ -357,6 +360,21 @@ functions, a gh flag other than `-R` or `--repo` before gh's subcommand
 before git's subcommand. A heredoc whose end word is built from a variable
 cannot be read, so it is refused in any command.
 
+In such a command, every place bash or zsh reads arithmetic is refused
+too, since arithmetic runs a substitution a variable's value holds (`x='a[$(gh
+pr ready 5)]'; (( x ))`), and the value can be split across variables or
+spelt with `$'\x24'` so that no one word shows it: `((` anywhere, `$((`
+and `for ((` included; `[[`; `$[`; a `${...}` with a subscript, an offset
+or indirection (`${a[x]}`, `${v:x}`, `${!x}`, and so `${x:-y}` as well);
+a `[` in a word (`a[x]=1`, `test -v 'a[x]'`, `printf -v 'a[x]'`, zsh's
+`$a[x]`), except a literal one among the arguments of gh, git, `echo`,
+`grep`, `rg` or osti, which never read a word as a variable's name;
+text holding `$(` or a backtick, in a variable or among the arguments
+of any other command; `declare`, `typeset`, `local`, `readonly`, zsh's
+`integer` and `float`, and `export` with an option. `let`, which reads
+its arguments as arithmetic, is a wrapper. These are the same shapes the
+repository's `gh pr ready` hook refuses.
+
 Keeping the guard in place:
 
 - Anything but a reader (`cat`, `ls`, `grep`, `head` and the like, and git
@@ -380,9 +398,21 @@ Keeping the guard in place:
   `refs/remotes/`; `git branch -r` with a delete, move or copy; and any
   other command, a reader aside, naming `refs/remotes` or `packed-refs`.
 - Setting or clearing `OSTINATO_RUN` or `CLAUDE_PROJECT_DIR`, with
-  `export`, `unset` and the like or as an assignment. This changes nothing
-  the hook sees (its environment comes from Claude Code), but no honest
-  session does it.
+  `export`, `unset` and the like, as an assignment, or through a wrapper
+  (`env OSTINATO_RUN= ...`). This changes nothing the hook sees (its
+  environment comes from Claude Code), but no honest session does it.
+- Pointing the hook at another osti, or rewriting it: `osti guard
+  install` by any path (`./target/debug/osti guard install`), through a
+  wrapper (`env`, `timeout`, `bash -c`) or another runner (`cargo run --
+  guard install`: any command but a printer whose arguments hold `guard`
+  and later `install`), or with its subcommand built from a variable
+  (`osti $X install`); and setting or clearing `OSTINATO_GUARD_OSTI`, the
+  variable the install reads to name the osti, the same ways as the
+  session variables above. Writing `.claude/settings.local.json`, which
+  holds the hook, is refused by the `.claude` rule at the top of this
+  list. Whether Claude Code reads a changed settings file in a session
+  already running has not been checked; the guard refuses the change
+  either way.
 
 Refusals an honest session will meet, and how to get past them:
 
@@ -442,6 +472,16 @@ Added by the second review:
 - `cat`, `head` or `dd` on the gh or git program by path: use `which`,
   `ls -l` or `file`.
 
+Added by the follow-ups in issue 13:
+
+- On a line that mentions gh with ready or merge, or git with push: `[[
+  ... ]]`, `for ((...))`, `$(( ))`, `${x:-y}`, `printf '[%s]'`, a quoted
+  word holding `$(` given to anything but gh, git, `echo`, `grep`, `rg`
+  or osti, and `declare` or `local`. Put the push or the gh command on a
+  line of its own, and use `[ ... ]` for tests.
+- `osti guard install` and `OSTINATO_GUARD_OSTI` in a session: the loop
+  and the owner install the hook.
+
 Look alikes that run: `gh pr create --draft`, `gh pr view --json
 mergeable`, `gh pr comment` with "ready" or "gh pr merge" in the text, a
 GET of `pulls/<n>/merge` (with `--jq` before or after the path), an issue
@@ -450,9 +490,13 @@ comment through `gh api`, `git push origin feature/main-menu`,
 `GIT_EDITOR=true git rebase --continue`, `git -c user.name=x commit`,
 `git config user.email x`, `git commit -m` with "git push origin main" in
 the message, `grep` for the same words, a `case` statement, `git clean
--fd -e .claude`, `[ -f x ]`, `[[ -n "$X" ]]`, `while [ ! -f done ]`,
-`rtk git push origin feature`, `f() { ...; }`, `xs=(a b)`, `for ((i=0;
-i<3; i++))`, and heredoc bodies that only hold them as text.
+-fd -e .claude`, `[ -f x ]`, `while [ ! -f done ]`, `rtk git push origin
+feature`, `f() { ...; }`, `xs=(a b)`, `let i=1`, `export GIT_PAGER=cat;
+git push origin feature`, `git commit -m '[WIP] tidy' && git push origin
+feature`, `[ -f x ] && git push origin feature`, `osti guard <
+event.json`, heredoc bodies that only hold them as text, and, on a line
+that does not mention the rules, `[[ -n "$X" ]]` and `for ((i=0; i<3;
+i++))`.
 crates/guard/src/rules.rs has the full lists as tests.
 
 ## Installing it
@@ -474,16 +518,59 @@ the osti running the install, unless that one sits in a cargo build folder
 (a `target` folder, as `cargo run` gives), which `cargo clean` empties and
 would leave the hook refusing every command; then the first osti on the
 PATH outside a build folder, as `just install` puts there. With none, the
-install fails and says so. A `--force` flag would need a change to the
-argument parsing, which is the foundation's.
+install fails and says so.
+
+    osti guard install --worktree PATH --force
+
+names the osti running the install even when it sits in a build folder,
+rather than looking on the PATH. `cargo clean` then leaves the hook
+refusing every command until the install is run again. `--force` changes
+only that choice: `OSTINATO_GUARD_OSTI`, when set, still wins over it.
+
+    osti guard install --worktree PATH --default-branch trunk
+
+also adds a `default_branch=trunk` line to the worktree's own marker,
+`PATH/.claude/ostinato-session`, creating it (and so marking the
+worktree as an Ostinato session) when it is not there. The flag may be
+given more than once, and a name the marker already holds is not added
+again. An existing marker is kept byte for byte, bytes that are not
+UTF-8 included; a name must be one word, with no spaces or line breaks.
+When the worktree has no marker of its own but a folder above it has
+one, the new marker starts from that one's `default_branch` lines, and
+only those (its other lines may hold anything): the guard reads only the
+nearest marker, so a new one that left them out would stop protecting
+the branches they name. The marker above is looked for in the folders
+the guard's own search walks, and the lines are read and added by the
+guard's own code, so the two agree. The install is stricter than the
+guard in one place: where the guard passes over a folder above the
+worktree that it cannot check, the install fails, since a marker there
+might name a branch to keep. Everything is checked before anything is
+written, and the hook is written before the marker. A `.claude` folder
+or marker that is a symbolic link or the wrong kind of file, here or
+above, is refused, never followed, and so is anything but a plain file
+in the way of the partial file the marker is written to; the new marker
+is written beside the old one and renamed over it, keeping its
+permissions.
+
+Ostinato's own .gitignore ignores both files a session must not commit:
+`.claude/settings.local.json` and the marker, `.claude/ostinato-session`.
+A project that runs Ostinato sessions should ignore both too.
 
 ## Known limits
 
-- The hook covers Bash only. A GitHub MCP tool, or any other tool that
-  merges, marks ready or pushes, is outside it, and so is the Edit or
-  Write tool changing the marker, `.git/config` or a script. The push
-  rule reads git's push settings at push time, so an edited
-  `.git/config` is still caught there.
+- The hook covers Bash only: `osti guard install` writes it with the
+  matcher `Bash`. A GitHub MCP tool, or any other tool that merges, marks
+  ready or pushes, is outside it. So is Claude Code's Monitor tool, which
+  runs a shell command in the background, and the Edit or Write tool
+  changing the marker, `.claude/settings.local.json` (and so the hook
+  itself), `.git/config` or a script. The push rule reads git's push
+  settings at push time, so an edited `.git/config` is still caught
+  there. Widening the matcher would change what the install writes, and
+  is left for its own change.
+- The hook runs osti by its full path, and nothing stops a session
+  replacing the program at that path (`just install`, `cargo install`
+  over an osti the hook names, or a copy into place), which would run in
+  the hook from the next command on.
 - A comment, label or review that a merge bot or workflow acts on (an
   automerge label, a bot command in a comment) can merge out of sight;
   the guard allows comments and labels.
@@ -522,8 +609,13 @@ argument parsing, which is the foundation's.
 - New gh commands added after gh 2.104 are refused until the list in
   crates/guard/src/rules.rs is brought up to date.
 - `.claude/settings.local.json` and the marker are files in the worktree.
-  Ostinato's own .gitignore ignores the settings file but not the marker;
-  a project should ignore both, so a session cannot commit them.
+  Ostinato's own .gitignore ignores both; a project that does not could
+  have a session commit them.
+- On a line that mentions the rules, the arithmetic shapes above are
+  refused; on one that does not, they run. A substitution split across
+  variables so that neither gh with ready or merge nor git with push
+  shows anywhere on the line, then read by arithmetic, is not seen. The
+  repository's `gh pr ready` hook has the same limit.
 - An environment variable set at launch reached a freshly started
   background service in the check above; that it reaches one already
   running was not shown. The marker file does not depend on it.
