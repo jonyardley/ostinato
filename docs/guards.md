@@ -1526,6 +1526,12 @@ after.
   Code refuses writes under `worktrees` anyway, so this costs them
   nothing. Inferred from the probes above, not run. Run them outside the
   session.
+- `git submodule add`, `update --init`, `sync` and `deinit` fail inside
+  the session, in a plain checkout and in a linked worktree: each writes
+  a submodule git folder's `config`, which the `modules` patterns deny
+  even in a folder made in the session. A loop that needs submodules
+  initialises them before the install runs, which also gets them named.
+  Inferred from the probes above, not run.
 - In a folder with no repository, the session cannot make one at the
   worktree's root: `git init`, and `cargo init`, which runs it, fail
   there. `git init` and a `.git` file planted by a shell command both

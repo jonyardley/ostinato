@@ -702,7 +702,7 @@ pub(crate) mod tests {
                         "./.claude/ostinato-session",
                         "./.claude/settings.json",
                         // No repository yet: the entries a plain checkout
-                        // gets, so a git init here is covered.
+                        // with no linked worktrees gets.
                         "./.git/config",
                         "./.git/config.worktree",
                         "./.git/hooks",
