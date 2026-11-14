@@ -95,9 +95,12 @@ version in the workspace Cargo.toml is still the foundation's: ask for it.
    run yet" and the like count as placeholders); CI's PR description job
    checks the same on every event once it leaves draft. In a command that
    mentions gh and ready or merge, the hook also refuses anything that
-   hides what runs: `$(...)`, backticks, subshells, `((`, `[[`, `$[` and
-   array subscripts, text holding `$(`, `bash -c`, `eval`, `let`, `xargs`
-   and other wrappers, and variables where gh's subcommand goes. It reads Monitor commands as
+   hides what runs: `$(...)`, backticks, subshells, every place bash
+   reads arithmetic (`((`, `[[`, `$[`, array subscripts, `${v:x}`,
+   `${!y}`, `declare` and its kin), text holding `$(`, `bash -c`, `eval`,
+   `let`, `xargs` and other wrappers, and variables where gh's subcommand
+   goes. A wrapper with a computed argument, or a pattern word, in a
+   command that mentions only ready or merge is refused too. It reads Monitor commands as
    it reads Bash ones. Pass long text by file (`git commit -F`,
    `--body-file`) instead.
 5. The owner merges. Agents never do.

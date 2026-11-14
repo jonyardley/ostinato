@@ -26,8 +26,9 @@
 //! command mentions gh and ready or merge, anything that could hide what
 //! runs is refused rather than guessed at: command substitution,
 //! backticks, subshells, process substitution, a heredoc that expands,
-//! `((`, `[[`, `$[` and array subscripts (arithmetic can run a
-//! substitution a variable holds),
+//! every place bash reads arithmetic (`((`, `[[`, `$[`, array subscripts,
+//! `${v:x}`, `${!y}`, `declare` and its kin), which can run a
+//! substitution a variable holds,
 //! bash's `$"..."` quoting, text holding `$(` or a backtick, a wrapper
 //! such as `bash -c`, `eval`, `let`, `xargs`, `env` or `sudo`, gh given as
 //! an argument to anything, a shell function, and a command name built
@@ -458,8 +459,7 @@ const PATTERN_CHARS: &[char] = &['*', '?', '[', '{'];
 /// the [`squashed`] text, and the words the reader finds, whose text
 /// leaves expansions out, so `g$()h` reads as gh. ANSI-C quoting (`$'`)
 /// can spell anything, so a command with one counts as mentioning ready,
-/// and so does a command name that is a pattern, such as
-/// `/opt/homebrew/bin/g?`.
+/// and so does a pattern word, such as `rea?y`.
 fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, Refusal> {
     let plain: String = command
         .replace("\\\n", "")
@@ -488,16 +488,15 @@ fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, R
         gh = gh || mentions_gh(&word.text);
         strict = strict || mentions_ready_or_merge(&word.text.to_lowercase());
     }
-    // A command name that is a pattern can name gh, and what follows it
-    // can then spell ready the same way, as in `/opt/homebrew/bin/g? pr
-    // rea?y`. Only command names count, so `for f in *.rs` is no mention.
+    // A pattern word can spell ready, as `rea?y` does, so any one counts as
+    // a mention. That refuses some honest lines, such as a `for` loop over
+    // `*.rs` that runs a command named by a variable; the hook leans strict.
     strict = strict
-        || parsed.commands.iter().any(|cmd| {
-            let (at, _) = head_of(&cmd.words);
-            cmd.words
-                .get(at)
-                .is_some_and(|w| w.dynamic && w.text.contains(PATTERN_CHARS))
-        });
+        || parsed
+            .commands
+            .iter()
+            .flat_map(|cmd| &cmd.words)
+            .any(|w| w.dynamic && w.text.contains(PATTERN_CHARS));
     if !(gh || (strict && (expands || patterns))) {
         return Ok(None);
     }
@@ -561,22 +560,60 @@ fn hidden(command: &str, parsed: &ostinato_guard::Parsed) -> Result<(), Refusal>
         return refuse("text holding `$(` or a backtick, which arithmetic can run");
     }
     // A substitution can be split across variables, as in `x='a[$';
-    // y='(cmd)]'`, which no one word shows; an array subscript or bash's
-    // old `$[...]` arithmetic then joins and runs it. Refusing every `$` in
-    // text would refuse `awk '{print $1}'`, so the subscript is refused.
-    if command.contains("$[") || has_subscript(command) {
-        return refuse("an array subscript or `$[`, which arithmetic reads");
+    // y='(cmd)]'`, which no one word shows, and joined later, so where it
+    // could run is refused instead: every place bash evaluates arithmetic
+    // other than `((` and `[[` above. Tried on bash 3.2 and 5.3, these run
+    // a substitution a variable's value holds: `$[...]`; an array subscript
+    // in a word, as in `a[x]=1`, `printf -v a[x]`, `test -v a[x]` and
+    // `b=([x]=1)`; and in an expansion, `${a[x]}`, a substring offset
+    // `${v:x}` and indirection `${!y}`. `declare -i` and its kin evaluate
+    // on assignment, and `let` is refused as a wrapper. Refusing every `$`
+    // in text instead would not do: the split text is single quoted, and
+    // can be built without a literal `$`.
+    if command.contains("$[") {
+        return refuse("bash's `$[...]` arithmetic");
+    }
+    if let Some(body) = arithmetic_expansion(command) {
+        return refuse(&format!(
+            "`${{{body}}}`, an expansion whose subscript, offset or indirection is read as \
+             arithmetic"
+        ));
+    }
+    if parsed
+        .commands
+        .iter()
+        .flat_map(|cmd| &cmd.words)
+        .any(|w| w.text.contains('[') && !matches!(w.text.as_str(), "[" | "]"))
+    {
+        return refuse("a `[` in a word, which bash can read as an array subscript");
+    }
+    if let Some(name) = parsed.commands.iter().find_map(|cmd| {
+        let (at, _) = head_of(&cmd.words);
+        cmd.words
+            .get(at)
+            .map(Word::base)
+            .filter(|name| DECLARERS.contains(&name.as_str()))
+    }) {
+        return refuse(&format!(
+            "{name}, which can make a variable read its value as arithmetic"
+        ));
     }
     Ok(())
 }
 
-/// Whether a `${...}` in `command` holds a `[`, as an array subscript does.
-fn has_subscript(command: &str) -> bool {
-    command.match_indices("${").any(|(at, _)| {
-        command
-            .get(at + 2..)
-            .and_then(|rest| rest.split('}').next())
-            .is_some_and(|body| body.contains('['))
+/// Builtins that can give a variable an attribute, such as `-i` (its
+/// value read as arithmetic on assignment) or `-n` (a reference to a name
+/// that may hold a subscript).
+const DECLARERS: &[&str] = &["declare", "typeset", "local", "readonly", "export"];
+
+/// The body of the first `${...}` in `command` that bash reads partly as
+/// arithmetic: one holding `[` (a subscript) or `:` (a substring offset,
+/// or a default value, refused with it), or starting with `!`
+/// (indirection).
+fn arithmetic_expansion(command: &str) -> Option<&str> {
+    command.match_indices("${").find_map(|(at, _)| {
+        let body = command.get(at + 2..)?.split('}').next()?;
+        (body.contains(['[', ':']) || body.starts_with('!')).then_some(body)
     })
 }
 
@@ -702,15 +739,16 @@ fn simple(
                 head.text
             )));
         }
-        // A pattern argument can name gh, as `xargs /opt/homebrew/bin/g?`
-        // does.
-        if strict
-            && args
-                .iter()
-                .any(|w| w.dynamic && w.text.contains(PATTERN_CHARS))
-        {
+        // A computed argument can name gh, as `xargs /opt/homebrew/bin/g?`
+        // or `xargs $TOOL` does.
+        if strict && let Some(arg) = args.iter().find(|w| w.dynamic) {
+            let what = if arg.text.contains(PATTERN_CHARS) {
+                "a pattern"
+            } else {
+                "a variable or a substitution"
+            };
             return Err(Refusal::new(format!(
-                "the command runs something through {} with a pattern for an argument and \
+                "the command runs something through {} with {what} for an argument and \
                  mentions ready or merge, so the hook cannot tell what runs. Spell the \
                  command out.",
                 head.text
@@ -1588,8 +1626,36 @@ mod tests {
             "x='a[$'; y='(gh pr ready 5)]'; echo ${a[$x$y]}",
             "p='a[$'; q='(gh pr ready 5)]'; x=$p$q; echo ${a[x]}",
             "p='a[$'; q='(gh pr ready 5)]'; x=$p$q; echo $[x]",
+            "p='a[$'; q='(gh pr ready 5)]'; x=$p$q; a[x]=1",
+            "p='a[$'; q='(gh pr ready 5)]'; x=$p$q; printf -v 'a[x]' 1",
+            "p='a[$'; q='(gh pr ready 5)]'; x=$p$q; test -v 'a[x]'",
         ] {
-            assert!(reason(command).contains("subscript"), "{command}");
+            let why = reason(command);
+            assert!(
+                why.contains("subscript") || why.contains("arithmetic"),
+                "{command}: {why}"
+            );
+        }
+        // With no `[` in any word, as when ANSI-C quoting spells it, every
+        // other place bash evaluates arithmetic is refused by its own rule.
+        let split = "p=a; o=$'\\x5b\\x24'; q='(gh pr ready 5)]'; x=$p$o$q;";
+        for (tail, says) in [
+            ("echo $[x]", "`$[...]`"),
+            ("echo ${v:x}", "`${v:x}`"),
+            ("set -- a; echo ${1:x}", "`${1:x}`"),
+            ("y=a; echo ${!y}", "`${!y}`"),
+            ("echo ${a[x]}", "`${a[x]}`"),
+            ("declare -i z=x", "declare"),
+            ("typeset -i z=x", "typeset"),
+            ("local -i z=x", "local"),
+            ("export -n z", "export"),
+            ("let x", "let"),
+            ("(( x ))", "`((`"),
+            ("[[ x -eq 1 ]]", "`[[`"),
+        ] {
+            let command = format!("{split} {tail}");
+            let why = reason(&command);
+            assert!(why.contains(says), "{command}: {why}");
         }
         // Without gh and ready or merge, arithmetic and `[[` pass.
         let host = Fake::new(&empty_review());
@@ -1617,6 +1683,10 @@ mod tests {
             "/opt/homebrew/bin/g? pr rea?y 14",
             "echo 14 | xargs /opt/homebrew/bin/g? pr ready",
             "x=$(echo 'g'h); $x pr re$()ady 5",
+            // A wrapper with a computed argument, which can be gh.
+            "T=$(printf '\\x67h'); echo pr ready 14 | xargs $T",
+            // A pattern anywhere can spell ready, not only in the name.
+            "T=$(printf '\\x67h'); $T pr rea?y 14",
         ] {
             reason(command);
         }
@@ -1633,13 +1703,26 @@ mod tests {
             "case $x in a) echo a;; esac",
             "gh pr view $(git branch --show-current) --json files --jq '.files[].path'",
             "gh pr list --state merged | awk '{print $1}'",
-            "find \"$d\" -name '*.rs' | xargs grep -l merge",
-            "for f in *.rs; do \"$TOOL\" \"$f\"; done",
             "for f in *.md; do grep -l ready \"$f\"; done",
             "git log --merges --format='%h %s' | head",
             "echo \"merged ${COUNT} PRs\"",
+            "gh pr view 14 --json mergeable --jq .mergeable",
+            "for f in crates/*/Cargo.toml; do echo $f; done",
         ] {
             assert!(passed(command, &host), "{command}");
+        }
+        // Accepted false refusals: honest lines refused because the hook
+        // leans strict. The first runs a wrapper with a computed argument
+        // in a line that mentions merge; the second has a pattern word,
+        // which counts as mentioning ready, and a computed command name.
+        // The third mentions gh and ready and has a `[` in a word, which
+        // bash could read as an array subscript.
+        for command in [
+            "find \"$d\" -name '*.rs' | xargs grep -l merge",
+            "for f in *.rs; do \"$TOOL\" \"$f\"; done",
+            "gh pr checks 14 --json name,bucket --jq '.[] | .name' | grep -i ready",
+        ] {
+            assert!(!passed(command, &host), "{command}");
         }
     }
 
