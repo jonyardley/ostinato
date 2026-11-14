@@ -128,7 +128,7 @@ impl Sandbox {
     }
 
     fn lines(&self) -> Result<Vec<Line>, Box<dyn Error>> {
-        Ok(read(&self.record())?)
+        Ok(read(&self.record())?.lines)
     }
 
     /// What the fake gh was asked, or nothing when it never ran.
@@ -338,7 +338,7 @@ fn the_record_is_named_for_the_project_under_ostinato_home() -> TestResult {
         ],
     )?;
     assert_quiet_success(&out);
-    let lines = read(&sandbox.root.join("records/example__notes-app.jsonl"))?;
+    let lines = read(&sandbox.root.join("records/example__notes-app.jsonl"))?.lines;
     assert_eq!(lines.len(), 1);
     assert!(lines.iter().all(|line| line.run == "r-9"));
     Ok(())
@@ -352,7 +352,7 @@ fn without_ostinato_home_records_go_under_home() -> TestResult {
     let path = sandbox
         .root
         .join("home/.local/state/ostinato/records/jonyardley__intrada.jsonl");
-    assert_eq!(read(&path)?.len(), 1);
+    assert_eq!(read(&path)?.lines.len(), 1);
     Ok(())
 }
 

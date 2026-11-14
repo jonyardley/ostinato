@@ -1,5 +1,6 @@
-//! The hand written records in fixtures/records: every one parses, and the
-//! six weekly measures can be computed from them.
+//! The hand written records in fixtures/records: every one parses, the six
+//! weekly measures can be computed from them, runs that never ended are
+//! closed, and a malformed line is skipped with a warning.
 //!
 //! The measures are worked out here, in the test, only to show the record
 //! holds what they need; the weekly report (lane F) owns the real ones.
@@ -10,17 +11,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::PathBuf;
 
-use ostinato_record::{Event, Line, Outcome, check, read, utc_seconds};
+use ostinato_record::{Event, Line, Outcome, RunEnd, check, read, utc_seconds};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// Every fixture, by file name.
-const FIXTURES: [&str; 4] = [
+/// Every fixture that checks clean, by file name.
+const FIXTURES: [&str; 5] = [
+    "crashed-run.jsonl",
     "intrada-2806.jsonl",
     "parked-then-picked.jsonl",
     "standing-team.jsonl",
     "torn-last-line.jsonl",
 ];
+
+/// Fixtures that break the format on purpose, by file name.
+const BROKEN: [&str; 1] = ["malformed-line.jsonl"];
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -190,10 +195,16 @@ fn every_fixture_parses_and_checks_clean() -> TestResult {
     let on_disk: BTreeSet<String> = std::fs::read_dir(fixture(""))?
         .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_, _>>()?;
-    let listed: BTreeSet<String> = FIXTURES.iter().map(|name| (*name).to_owned()).collect();
+    let listed: BTreeSet<String> = FIXTURES
+        .iter()
+        .chain(&BROKEN)
+        .map(|name| (*name).to_owned())
+        .collect();
     assert_eq!(on_disk, listed, "every fixture is listed here");
     for name in FIXTURES {
-        let lines = read(&fixture(name))?;
+        let record = read(&fixture(name))?;
+        assert_eq!(record.malformed, [], "{name}");
+        let lines = record.lines;
         assert!(lines.len() >= 3, "{name}");
         let report = check(&fixture(name))?;
         assert!(report.is_clean(), "{name}: {report:?}");
@@ -206,7 +217,7 @@ fn every_fixture_parses_and_checks_clean() -> TestResult {
 fn the_torn_fixture_ends_in_a_torn_line() -> TestResult {
     let report = check(&fixture("torn-last-line.jsonl"))?;
     assert_eq!(report.torn, [4]);
-    assert_eq!(read(&fixture("torn-last-line.jsonl"))?.len(), 3);
+    assert_eq!(read(&fixture("torn-last-line.jsonl"))?.lines.len(), 3);
     Ok(())
 }
 
@@ -220,7 +231,7 @@ fn the_standing_team_keeps_its_own_fields_and_skips_its_own_event() -> TestResul
             .iter()
             .all(|(line, why)| *line == 2 && why.contains("board_synced"))
     );
-    let lines = read(&fixture("standing-team.jsonl"))?;
+    let lines = read(&fixture("standing-team.jsonl"))?.lines;
     let seats: BTreeSet<&str> = lines
         .iter()
         .filter_map(|line| line.extra.get("seat").and_then(|seat| seat.as_str()))
@@ -244,7 +255,7 @@ fn the_standing_team_keeps_its_own_fields_and_skips_its_own_event() -> TestResul
 
 #[test]
 fn measures_for_intrada_2806() -> TestResult {
-    let lines = read(&fixture("intrada-2806.jsonl"))?;
+    let lines = read(&fixture("intrada-2806.jsonl"))?.lines;
     assert_eq!(
         measures(&lines, &[])?,
         Measures {
@@ -265,7 +276,7 @@ fn measures_for_intrada_2806() -> TestResult {
 
 #[test]
 fn measures_for_a_parked_attempt_picked_again() -> TestResult {
-    let lines = read(&fixture("parked-then-picked.jsonl"))?;
+    let lines = read(&fixture("parked-then-picked.jsonl"))?.lines;
     let merges = [
         ("notes-app#50", "2026-11-11T12:00:00Z"),
         ("notes-app#51", "2026-11-11T15:00:00Z"),
@@ -290,7 +301,7 @@ fn measures_for_a_parked_attempt_picked_again() -> TestResult {
 
 #[test]
 fn measures_for_a_standing_team() -> TestResult {
-    let lines = read(&fixture("standing-team.jsonl"))?;
+    let lines = read(&fixture("standing-team.jsonl"))?.lines;
     let merges = [
         ("inbox-demo#110", "2026-11-11T11:00:00Z"),
         ("inbox-demo#111", "2026-11-11T12:30:00Z"),
@@ -315,7 +326,7 @@ fn measures_for_a_standing_team() -> TestResult {
 
 #[test]
 fn measures_for_a_torn_record() -> TestResult {
-    let lines = read(&fixture("torn-last-line.jsonl"))?;
+    let lines = read(&fixture("torn-last-line.jsonl"))?.lines;
     assert_eq!(
         measures(&lines, &[])?,
         Measures {
@@ -332,7 +343,7 @@ fn measures_for_a_torn_record() -> TestResult {
 
 #[test]
 fn shared_sessions_are_counted_once_in_total_spend() -> TestResult {
-    let lines = read(&fixture("standing-team.jsonl"))?;
+    let lines = read(&fixture("standing-team.jsonl"))?.lines;
     let mut attribution = Attribution::default();
     let mut attempts = Vec::new();
     let mut summed_cost_usd = 0.0;
@@ -382,4 +393,113 @@ fn a_lower_figure_is_given_nothing_and_becomes_the_base() {
     assert_eq!(attribution.attempt(None, &costs(4.0)), 0.0);
     assert_eq!(attribution.attempt(None, &costs(4.5)), 0.5);
     assert_eq!(attribution.total(), 4.5);
+}
+
+#[test]
+fn measures_for_a_crashed_run_count_the_new_park_reasons() -> TestResult {
+    let lines = read(&fixture("crashed-run.jsonl"))?.lines;
+    assert_eq!(
+        measures(&lines, &[])?,
+        Measures {
+            draft_rate: (0, 8),
+            park_reasons: reasons(&[
+                ("dialog_open", 1),
+                ("failed_rounds", 1),
+                ("input_needed", 1),
+                ("no_process", 1),
+                ("no_worktree", 1),
+                ("sandbox_request", 1),
+                ("usage_limit", 1),
+                ("worker_request", 1),
+            ]),
+            cost_per_merged_change_cents: None,
+            // Only recipes#7 is picked again after a park: from 09:00:40
+            // on the 12th to 10:25:20 on the 13th.
+            waiting_on_owner: 24 * 3600 + 3600 + 24 * 60 + 40,
+            rework_after_draft: 0,
+            // Only the run that wrote run_ended has a length here.
+            run_lengths: runs(&[("r-1113", 3600 + 20 * 60 + 10)]),
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_crashed_run_is_closed_by_the_next_and_the_newest_runs_on() -> TestResult {
+    let runs = read(&fixture("crashed-run.jsonl"))?.runs();
+    let found: Vec<(&str, usize, &str, &RunEnd)> = runs
+        .iter()
+        .map(|run| (run.run.as_str(), run.line, run.last_at.as_str(), &run.end))
+        .collect();
+    let [crashed, ended, running] = found.as_slice() else {
+        return Err(format!("three runs, not {found:?}").into());
+    };
+    assert_eq!(
+        (crashed.0, crashed.1, crashed.2),
+        ("r-1112", 1, "2026-11-12T09:12:30Z")
+    );
+    assert!(
+        matches!(crashed.3, RunEnd::Closed { line: 7, by, at } if by == "r-1113" && at == "2026-11-12T14:00:00Z"),
+        "{crashed:?}"
+    );
+    assert_eq!((ended.0, ended.1), ("r-1113", 7));
+    assert!(
+        matches!(
+            ended.3,
+            RunEnd::Ended {
+                line: 17,
+                attempts: Some(3),
+                ..
+            }
+        ),
+        "{ended:?}"
+    );
+    assert_eq!((running.0, running.1), ("r-1114", 18));
+    assert_eq!(running.3, &RunEnd::Running);
+    assert_eq!(check(&fixture("crashed-run.jsonl"))?.runs, runs);
+    Ok(())
+}
+
+#[test]
+fn every_run_in_the_other_fixtures_ended_but_the_torn_one() -> TestResult {
+    for name in FIXTURES.iter().chain(&BROKEN) {
+        let runs = read(&fixture(name))?.runs();
+        assert!(!runs.is_empty(), "{name}");
+        let open = runs
+            .iter()
+            .filter(|run| !matches!(run.end, RunEnd::Ended { .. }))
+            .count();
+        let expected = match *name {
+            "crashed-run.jsonl" => 2,
+            "torn-last-line.jsonl" => 1,
+            _ => 0,
+        };
+        assert_eq!(open, expected, "{name}: {runs:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_malformed_line_is_skipped_with_a_warning_and_the_rest_is_read() -> TestResult {
+    let record = read(&fixture("malformed-line.jsonl"))?;
+    assert_eq!(record.malformed, [(3, "missing stage".to_owned())]);
+    let events: Vec<&str> = record.lines.iter().map(|line| line.event.name()).collect();
+    assert_eq!(
+        events,
+        [
+            "run_started",
+            "picked",
+            "draft",
+            "attempt_ended",
+            "run_ended"
+        ]
+    );
+    assert!(matches!(
+        record.runs().as_slice(),
+        [run] if matches!(run.end, RunEnd::Ended { line: 6, .. })
+    ));
+    let report = check(&fixture("malformed-line.jsonl"))?;
+    assert_eq!(report.problems, record.malformed);
+    assert_eq!(report.lines, 5);
+    Ok(())
 }

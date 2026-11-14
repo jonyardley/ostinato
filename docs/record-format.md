@@ -36,11 +36,12 @@ extra fields, but a reader must not rely on the order.
 
 ## Runs, attempts and sessions
 
-A run is one go of a loop, from `run_started` to `run_ended`. Within a run,
-the loop makes attempts at items; an attempt starts at `picked` and ends at
-`attempt_ended`, and the same item may be attempted again, in the same run
-or a later one, with the next attempt number. An attempt runs one or more
-Claude Code sessions, named by their session ids.
+A run is one go of a loop, from `run_started` to `run_ended`, or, when it
+never writes one, to the project's next `run_started` (see "Runs that never
+end"). Within a run, the loop makes attempts at items; an attempt starts at
+`picked` and ends at `attempt_ended`, and the same item may be attempted
+again, in the same run or a later one, with the next attempt number. An
+attempt runs one or more Claude Code sessions, named by their session ids.
 
 That covers both shapes of loop:
 
@@ -120,10 +121,37 @@ The attempt stopped with a question for the owner.
 | --- | --- | --- |
 | `item` | key | The item |
 | `url` | text, optional | Its link |
-| `reason` | code | Why, as a short code of lower case letters, digits, underscores and dashes, so the weekly report can count them. Codes in use: `permission_prompt`, `needs_decision`, `silence`, `time_cap`, `spend_cap`, `sensitive_diff`, `no_draft` |
+| `reason` | code | Why, as a short code of lower case letters, digits, underscores and dashes, so the weekly report can count them. The codes in use are below |
 | `question` | text, not empty | The question for the owner |
 | `attempt` | whole number from 1, optional | Which attempt |
 | `sessions` | list of text, optional | The sessions behind it |
+
+Codes are free text, so a loop may write one this list does not hold, but
+the weekly report reads this list, so a loop adds its codes here. Codes in
+use:
+
+| Code | The attempt parked because |
+| --- | --- |
+| `permission_prompt` | a session asked for a permission nobody was there to give |
+| `needs_decision` | a session has a question, or a plan choice the owner has not made |
+| `silence` | a session wrote nothing for longer than the run's silence cap |
+| `time_cap` | a session reached the run's wall clock cap |
+| `spend_cap` | the loop reached its spend cap, for a loop that parks the item there. Intrada's loop ends the run at the cap instead (see below) |
+| `sensitive_diff` | the diff touches a sensitive path |
+| `no_draft` | a session's turn ended with no draft and no park note |
+| `no_process` | the item shows as being worked on, but no process is behind it |
+| `no_worktree` | the worktree for the attempt could not be made |
+| `failed_rounds` | a second review, QA or CI round failed |
+| `usage_limit` | a session hit the plan's usage limit, for a loop that parks the item there. Intrada's loop ends the run instead (see below) |
+| `input_needed` | a session is waiting for input |
+| `sandbox_request` | a session is waiting on a request to go outside its sandbox |
+| `worker_request` | a session is waiting on a request from one of its workers |
+| `dialog_open` | a session is waiting on a dialog left open |
+
+A loop that ends the run at a cap or a limit, rather than parking, writes
+no `parked` line for it. It may say why on `run_ended` with an extra field,
+such as `--field stopped=usage_limit`, using the same codes; `reason` itself
+is a field the format names, so `osti write` refuses it there.
 
 ### attempt_ended
 
@@ -178,6 +206,50 @@ The run ended.
 | --- | --- | --- |
 | `attempts` | whole number, optional | How many attempts the run made |
 
+## Runs that never end
+
+A run that crashes, is killed, or stops when the machine sleeps or reboots
+never writes `run_ended`. Readers close it themselves; nothing is written
+for it, and `osti write run-started` does not add a `run_ended` for the run
+before.
+
+- **A later start closes it.** A later `run_started` for the same project,
+  compared ignoring case, closes every earlier run of that project that has
+  no `run_ended`. Readers treat such a run as ended, outcome unknown: how
+  many attempts it made is unknown, and an attempt it picked that has no
+  `attempt_ended` ended too, outcome unknown.
+- **When it ended** is unknown. A reader that needs a time uses its last
+  line's, the last thing it is known to have done; that is usually before
+  the `run_started` that closed it.
+- **Which lines are its own.** A run's lines are those with its name, from
+  its `run_started` to the next `run_started` with the same name. A name
+  used again starts a new run, so a loop that reuses `r-1422` the next day
+  does not reopen the old one.
+- **A late end.** A `run_ended` ends the latest run of its name that started
+  before it, even when a later run has already closed that run: a run that
+  ends late was not lost, and its outcome is known after all. A `run_ended`
+  with no such run is ignored.
+- **The newest run** of a project with no `run_ended` is still running, or
+  stopped with no run after it yet. The record alone cannot tell which, so
+  readers show it as running.
+- **One run at a time.** These rules assume a project has one run going at
+  a time; a standing team is one long run, not several. When two runs of a
+  project overlap, the later one's `run_started` closes the earlier one,
+  which then shows as closed, outcome unknown, while it is still going,
+  until it writes its `run_ended`.
+- **Lines readers leave out.** Runs are worked out from the lines readers
+  keep, so a line they leave out can change them: a malformed or torn
+  `run_ended` leaves its run open, to be closed by the next `run_started`
+  as if it had crashed, and a malformed `run_started` leaves out a run and
+  may leave an earlier one open. A line of a newer version of the format
+  may be either too.
+
+`osti check` lists each run a later run closed as never ended, and the
+newest open run as still running. When a malformed or torn line comes after
+a run's `run_started`, the run's note says it may be wrong and names that
+line. None of these fails the check: lines are only ever appended, so a
+crashed run could never be put right.
+
 ## Extra fields
 
 A line may carry fields this page does not name. Readers keep them and pass
@@ -198,8 +270,8 @@ them on; they are never an error. `osti write` adds one with
 
 ## Reading rules
 
-A reader reads on past a line it cannot use wherever this page says so,
-and `osti check` reports every line either way:
+A reader reads on past every line it cannot use, and `osti check` reports
+every line either way:
 
 | A line that | Readers | `osti check` |
 | --- | --- | --- |
@@ -209,7 +281,7 @@ and `osti check` reports every line either way:
 | has an outcome this version does not know | keep it, with the outcome as text | passes it |
 | names a session twice in a list | keep it | a problem, exit 1 |
 | has `session_costs` naming a session not in `sessions`, or, alongside `cost_usd`, not pricing every session or not adding up to it | keep it | a problem, exit 1 |
-| breaks this page in any other way | stop with an error naming the line | a problem, exit 1 |
+| breaks this page in any other way | skip it, with a warning naming the line | a problem, exit 1 |
 
 - **Unknown events** are skipped by readers, not errors, so a newer loop can
   write an event an older reader does not know.
@@ -235,9 +307,12 @@ and `osti check` reports every line either way:
   does not; a reader keeps such a line, with its fields as they are.
 - **Anything else that does not match this page**, such as a known event
   missing a field, a field of the wrong type, a line that is not JSON or
-  not UTF-8, or an empty line, stops a reader with an error naming the
-  line, since a reader that went on could misreport the run. `osti check`
-  reports each one with its line number.
+  not UTF-8, or an empty line, is skipped by readers with a warning naming
+  the line and what is wrong, so one bad line never blanks the rest of the
+  record. The warning is not optional: the skipped line may have held an
+  attempt's end or a cost, so what the reader shows may be missing it, and
+  it says so rather than look whole. `osti check` reports each one with its
+  line number, as a problem.
 
 ## Writing rules
 
@@ -298,5 +373,7 @@ One issue from ready to a draft pull request, with an illustrative cost:
 ```
 
 fixtures/records holds whole records written by hand: this run in full, a
-parked attempt that is picked again, a record with a torn last line, and a
-standing team.
+parked attempt that is picked again, a record with a torn last line, a
+standing team, a run that crashed and was closed by the next with the newest
+still running (every park code added for Intrada's loop appears in it), and
+a record with one malformed line in the middle.
