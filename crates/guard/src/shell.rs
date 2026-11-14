@@ -29,6 +29,11 @@ pub struct Word {
     /// the reader read it from the command itself (not from inside
     /// backticks, which it reads from a copy).
     pub(crate) span: Option<(usize, usize)>,
+    /// How much of `text` stood before the first part the shell computes,
+    /// in bytes, when part of it is: `"$P"COUNT=` has none, `COUNT="$P"`
+    /// all of `COUNT=`. Zero when where cannot be told, as for a brace
+    /// list or a pattern.
+    pub(crate) dynamic_from: Option<usize>,
 }
 
 /// What stood in a word besides plain characters and single quotes.
@@ -55,6 +60,24 @@ impl Word {
     /// word, whose text the reader leaves out.
     pub(crate) fn ansi(&self) -> bool {
         self.quoting == Quoting::Ansi
+    }
+
+    /// Marks the word computed from here on, keeping where the first
+    /// computed part stood.
+    fn mark_dynamic(&mut self) {
+        self.dynamic = true;
+        self.dynamic_from.get_or_insert(self.text.len());
+    }
+
+    /// Whether the name a computed assignment word sets is built too: a
+    /// computed part stands before its first `=`, or there is no `=`, as
+    /// in `"$P"COUNT=` but not `COUNT="$P"`.
+    pub(crate) fn name_built(&self) -> bool {
+        self.dynamic
+            && self
+                .text
+                .find('=')
+                .is_none_or(|eq| self.dynamic_from.is_none_or(|from| from <= eq))
     }
 
     /// The last part of the word as a path, lowercased: `/usr/bin/gh` is
@@ -105,6 +128,10 @@ pub struct Simple {
 pub struct Parsed {
     pub commands: Vec<Simple>,
     pub indirect: Vec<&'static str>,
+    /// Text in the command the shell never expands, as character offsets:
+    /// the body of a quoted heredoc, and a backslash with the `$` it
+    /// escapes. Only text read from the command itself is kept.
+    pub(crate) literal: Vec<(usize, usize)>,
 }
 
 /// The command is not shell the reader can follow.
@@ -552,6 +579,7 @@ impl<'a> Reader<'a> {
         match c {
             '\\' => {
                 let next = self.peek(1);
+                self.escaped_dollar(parsed, next);
                 self.i += 2;
                 if let Some(next) = next.filter(|n| *n != '\n') {
                     word.text.push(next);
@@ -574,7 +602,7 @@ impl<'a> Reader<'a> {
             _ => {
                 if matches!(c, '*' | '?') || (c == '=' && word.text.is_empty()) {
                     // A pattern, or zsh's =cmd, which expands to a path.
-                    word.dynamic = true;
+                    word.mark_dynamic();
                 }
                 if c == '[' {
                     word.bracket = true;
@@ -585,6 +613,14 @@ impl<'a> Reader<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Keeps a backslash at the reader's place, and the `$` after it, as
+    /// text the shell never expands, when `next` is that `$`.
+    fn escaped_dollar(&self, parsed: &mut Parsed, next: Option<char>) {
+        if next == Some('$') && self.spanned {
+            parsed.literal.push((self.i, self.i + 2));
+        }
     }
 
     fn double_quoted(&mut self, parsed: &mut Parsed, word: &mut Word) -> Result<(), Syntax> {
@@ -598,6 +634,7 @@ impl<'a> Reader<'a> {
                     return Ok(());
                 }
                 '\\' => {
+                    self.escaped_dollar(parsed, self.peek(1));
                     match self.peek(1) {
                         Some(next @ ('$' | '`' | '"' | '\\')) => word.text.push(next),
                         Some('\n') | None => {}
@@ -621,7 +658,7 @@ impl<'a> Reader<'a> {
     fn dollar(&mut self, parsed: &mut Parsed, word: &mut Word, quoted: bool) -> Result<(), Syntax> {
         match self.peek(1) {
             Some('(') => {
-                word.dynamic = true;
+                word.mark_dynamic();
                 if self.peek(2) == Some('(')
                     && let Some(end) = self.arith_end(self.i + 3)?
                 {
@@ -636,7 +673,7 @@ impl<'a> Reader<'a> {
                 // A parameter expansion. A substitution inside it, as in
                 // ${x:-$(cmd)}, is read like any other, so its commands are
                 // checked too.
-                word.dynamic = true;
+                word.mark_dynamic();
                 self.i += 2;
                 if self.runs_value() {
                     return Err(Syntax::new(
@@ -672,7 +709,7 @@ impl<'a> Reader<'a> {
             }
             Some('\'') if !quoted => {
                 // ANSI-C quoting can spell anything.
-                word.dynamic = true;
+                word.mark_dynamic();
                 word.quoting = Quoting::Ansi;
                 self.i += 2;
                 loop {
@@ -688,7 +725,7 @@ impl<'a> Reader<'a> {
             Some('"') if !quoted => {
                 // bash's locale quoting, `$"..."`, translates its text, so
                 // the shell may run something other than what is written.
-                word.dynamic = true;
+                word.mark_dynamic();
                 word.quoting = Quoting::Ansi;
                 self.i += 2;
                 self.double_quoted(parsed, word)
@@ -698,7 +735,7 @@ impl<'a> Reader<'a> {
                  glob qualifiers can run code. Write the pattern out instead",
             )),
             Some(next) if is_name_char(next) || "@*#?$!-".contains(next) => {
-                word.dynamic = true;
+                word.mark_dynamic();
                 self.i += 2;
                 if is_name_char(next) && !next.is_ascii_digit() {
                     while self.peek(0).is_some_and(is_name_char) {
@@ -716,7 +753,7 @@ impl<'a> Reader<'a> {
     }
 
     fn backtick(&mut self, parsed: &mut Parsed, word: &mut Word) -> Result<(), Syntax> {
-        word.dynamic = true;
+        word.mark_dynamic();
         parsed.indirect.push("backticks");
         self.i += 1;
         let mut inner = String::new();
@@ -795,6 +832,8 @@ impl<'a> Reader<'a> {
     fn read_heredocs(&mut self, parsed: &mut Parsed) {
         for doc in std::mem::take(&mut self.heredocs) {
             let mut body = String::new();
+            let from = self.i;
+            let mut to = self.i;
             while self.i < self.src.len() {
                 let end = (self.i..self.src.len())
                     .find(|&at| self.src.get(at) == Some(&'\n'))
@@ -811,6 +850,10 @@ impl<'a> Reader<'a> {
                 }
                 body.push_str(&line);
                 body.push('\n');
+                to = self.i;
+            }
+            if doc.quoted && self.spanned {
+                parsed.literal.push((from, to));
             }
             if !doc.quoted && (body.contains("$(") || body.contains('`')) {
                 parsed.indirect.push("a heredoc that runs a substitution");
@@ -850,11 +893,13 @@ fn end_word(cmd: &mut Simple, word: &mut Option<Word>) {
     if let Some(mut done) = word.take() {
         if has_brace_list(&done.unquoted) {
             done.dynamic = true;
+            done.dynamic_from = Some(0);
         }
         // `[` and `[[` are the test commands; a `[` anywhere else may be a
         // pattern.
         if done.bracket && !matches!(done.unquoted.as_str(), "[" | "[[") {
             done.dynamic = true;
+            done.dynamic_from = Some(0);
         }
         cmd.words.push(done);
     }

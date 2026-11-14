@@ -140,6 +140,22 @@ const IDENTITY_VARS: &[&str] = &[
     "GITHUB_ENTERPRISE_TOKEN",
 ];
 
+/// The variables that hold the agent's git identity: `osti guard install`
+/// puts git's credential helpers in `GIT_CONFIG_*` slots, and a command
+/// that cleared or changed one (`unset GIT_CONFIG_COUNT`) would leave git
+/// asking the owner's own login. `GIT_CONFIG_KEY_<n>` and
+/// `GIT_CONFIG_VALUE_<n>` match by the prefixes in [`GIT_IDENTITY_SLOTS`].
+/// The install also turns git's SSH off in `GIT_SSH_COMMAND`, which takes
+/// precedence over `GIT_SSH` and `core.sshCommand`, so the owner's SSH key
+/// is never used.
+const GIT_IDENTITY_VARS: &[&str] = &[
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_SSH_COMMAND",
+];
+
+const GIT_IDENTITY_SLOTS: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+
 /// zsh's precommand modifiers, which run the rest of the line as a
 /// command, so it is read as one.
 const ZSH_MODIFIERS: &[&str] = &["noglob", "nocorrect", "-"];
@@ -341,10 +357,18 @@ fn split_command(words: &[Word]) -> (&[Word], &[Word]) {
 
 /// `command` with the literal arguments of the commands in [`NAME_BLIND`]
 /// blanked out: words of plain characters and single quotes only, which
-/// those commands take as text. What is left is where a raw `((`, `[[`,
-/// `$[` or `${` could be read by the shell.
+/// those commands take as text; and the text the shell never expands, a
+/// quoted heredoc's body and a `\$`. What is left is where a raw `((`,
+/// `[[`, `$[` or `${` could be read by the shell. A string a shell runs
+/// (`bash -c`, `eval`) is read again on its own, so a `\$` that the outer
+/// shell turns into `$` is still seen there.
 fn outside_literal_text(command: &str, parsed: &shell::Parsed) -> String {
     let mut chars: Vec<char> = command.chars().collect();
+    for &(from, to) in &parsed.literal {
+        for c in chars.get_mut(from..to).unwrap_or_default() {
+            *c = ' ';
+        }
+    }
     for cmd in &parsed.commands {
         let (_, rest) = split_command(&cmd.words);
         let Some((head, args)) = rest.split_first() else {
@@ -516,7 +540,7 @@ pub fn check(command: &str, cwd: Option<&Path>, branches: &[String], repo: &dyn 
         ));
     }
 
-    if let Some(reason) = assigns_in_expansion(&command.to_ascii_lowercase()) {
+    if let Some(reason) = assigns_in_expansion(&outside_literal_text(command, &parsed)) {
         return Some(reason);
     }
 
@@ -687,6 +711,16 @@ impl Walk<'_> {
         if head.text == "function" {
             return self.function(args, cmd);
         }
+        // `NAME() { BODY; }`: the reader takes `()` as an empty subshell,
+        // so the body's first command follows `{` among this one's words.
+        // A command given a lone `{` as its first argument has the rest
+        // checked the same way, and then goes on to every rule below
+        // itself, since it may be no function definition at all.
+        if args.first().is_some_and(|w| !w.dynamic && w.text == "{")
+            && let Some(reason) = self.function(words, cmd)
+        {
+            return Some(reason);
+        }
         let name = head.base();
         if ZSH_MODIFIERS.contains(&name.as_str()) {
             return self.inner(cmd, args.to_vec());
@@ -706,13 +740,14 @@ impl Walk<'_> {
         if let Some(reason) = self.runs_inside(&name, args, &assigned, cmd) {
             return Some(reason);
         }
-        // gh or git among the arguments of a command that is not a wrapper
-        // the guard knows, such as a name an alias or a runner gives: what
-        // follows is read as a command of its own.
+        // gh, git, env or the Keychain program among the arguments of a
+        // command that is not a wrapper the guard knows, such as a name an
+        // alias or a runner gives (`xcrun security ...`, `arch -arm64 env
+        // -u ...`): what follows is read as a command of its own.
         if !is_wrapper(&name)
             && !is_gh_or_git(head)
             && !TEXT_ONLY.contains(&name.as_str())
-            && let Some(at) = args.iter().position(is_gh_or_git)
+            && let Some(at) = first_run(args, false, RUNNERS.contains(&name.as_str()))
             && let Some(reason) = self.inner(cmd, args.get(at..).unwrap_or_default().to_vec())
         {
             return Some(reason);
@@ -757,8 +792,9 @@ impl Walk<'_> {
         None
     }
 
-    /// `function NAME { BODY; }`: the body's first command shares this
-    /// one's words, so it is checked as a command of its own.
+    /// `function NAME { BODY; }` or `NAME() { BODY; }`, given the words
+    /// from NAME on: the body's first command shares this one's words, so
+    /// it is checked as a command of its own.
     fn function(&mut self, args: &[Word], cmd: &Simple) -> Verdict {
         if self.mentions.strict() {
             return Some(format!(
@@ -897,16 +933,12 @@ impl Walk<'_> {
                 return Some(reason);
             }
         }
-        if let Some(at) = args
-            .iter()
-            .position(|w| is_gh_or_git(w) || is_wrapper(&w.base()))
-        {
-            if matches!(bare, "xargs" | "parallel") && args.get(at).is_some_and(is_gh_or_git) {
-                return Some(format!(
-                    "{name} builds the rest of a gh or git command from its \
-                     input, which the guard cannot see. Run the command \
-                     directly."
-                ));
+        if let Some(reason) = feeds_env_or_keychain(bare, name, args) {
+            return Some(reason);
+        }
+        if let Some(at) = first_run(args, true, true) {
+            if let Some(reason) = builds_from_input(bare, name, args, at) {
+                return Some(reason);
             }
             let mut start = at;
             while start > 0
@@ -1000,6 +1032,10 @@ impl Walk<'_> {
                 ));
             }
         };
+        // A string a shell runs reads its own expansions, quotes and all.
+        if let Some(reason) = assigns_in_expansion(&outside_literal_text(text, &parsed)) {
+            return Some(reason);
+        }
         for found in parsed.commands {
             if let Some(reason) = protect::redirects(&found.redirects, &self.raw_lower) {
                 return Some(reason);
@@ -1764,21 +1800,13 @@ const XARGS_VALUE_FLAGS: &[&str] = &[
 /// line names guard and install, which could reach a copy of osti under
 /// another name.
 fn feeds_osti(args: &[Word], raw_lower: &str) -> bool {
-    let mut command = None;
-    let mut words = args.iter();
-    while let Some(word) = words.next() {
-        if XARGS_VALUE_FLAGS.contains(&word.text.as_str()) {
-            words.next();
-        } else if !word.text.starts_with('-') {
-            command = Some(word);
-            break;
-        }
-    }
-    let runs = command.is_some_and(|w| {
-        let name = w.base();
-        let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-        w.dynamic || SHELL_STRINGS.contains(&bare) || osti_args(&name, &[]).is_some()
-    });
+    let runs = xargs_command(args)
+        .and_then(|at| args.get(at))
+        .is_some_and(|w| {
+            let name = w.base();
+            let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+            w.dynamic || SHELL_STRINGS.contains(&bare) || osti_args(&name, &[]).is_some()
+        });
     let named = args.iter().any(|w| {
         let lower = w.text.to_ascii_lowercase();
         lower.contains("osti") || lower.contains("guard")
@@ -1799,7 +1827,66 @@ fn guarded_var(name: &str) -> Verdict {
     if SESSION_VARS.contains(&name) {
         return Some(session_var(name));
     }
+    if git_identity_var(name) {
+        return Some(format!(
+            "{name} holds the git settings that make git sign in as the agent \
+             account, so a command may not set or clear it: without them git \
+             falls back to the owner's own login."
+        ));
+    }
     IDENTITY_VARS.contains(&name).then(|| identity_var(name))
+}
+
+fn git_identity_var(name: &str) -> bool {
+    GIT_IDENTITY_VARS.contains(&name) || GIT_IDENTITY_SLOTS.iter().any(|p| name.starts_with(p))
+}
+
+/// The variables a command may not set or clear, by their whole names;
+/// the `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` slots match by the
+/// prefixes in [`GIT_IDENTITY_SLOTS`].
+fn guarded_names() -> impl Iterator<Item = &'static str> {
+    SESSION_VARS
+        .iter()
+        .chain(IDENTITY_VARS)
+        .chain(GIT_IDENTITY_VARS)
+        .copied()
+}
+
+/// Whether a command may not set or clear the variable `name`.
+fn is_guarded(name: &str) -> bool {
+    guarded_names().any(|g| g == name) || git_identity_var(name)
+}
+
+/// The names in `text`, runs of letters, digits and underscores, with
+/// where each starts.
+fn names_at(text: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    let mut start = None;
+    for (at, c) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        let part = c.is_ascii_alphanumeric() || c == '_';
+        match (part, start) {
+            (true, None) => start = Some(at),
+            (false, Some(from)) => {
+                found.extend(text.get(from..at).map(|name| (from, name)));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The first variable a command may not set or clear that `text` names as
+/// a whole word, as in `R=GH_TOKEN` or `x=GH_TOKEN=0`. Case counts; pass
+/// uppercased text to match in any case.
+fn guarded_in(text: &str) -> Option<&str> {
+    names_at(text)
+        .into_iter()
+        .map(|(_, name)| name)
+        .find(|name| is_guarded(name))
 }
 
 fn identity_var(name: &str) -> String {
@@ -1810,57 +1897,175 @@ fn identity_var(name: &str) -> String {
     )
 }
 
-/// `env` run with a variable cleared that marks the session or chooses
-/// gh's account (`-u GH_TOKEN`, `--unset=GH_TOKEN`, `-uGH_TOKEN`), or with
-/// the whole environment cleared (`-i`, `--ignore-environment`, a lone
-/// `-`), which drops the agent's token and leaves gh acting as the owner.
+/// env's long options, GNU's and macOS's, and whether each takes a value
+/// in the next word when written without `=`. The signal options take one
+/// only after `=`. GNU's env takes any unique abbreviation (`--uns`).
+const ENV_LONG: &[(&str, bool)] = &[
+    ("argv0", true),
+    ("chdir", true),
+    ("split-string", true),
+    ("unset", true),
+    ("ignore-environment", false),
+    ("null", false),
+    ("debug", false),
+    ("default-signal", false),
+    ("ignore-signal", false),
+    ("block-signal", false),
+    ("list-signal-handling", false),
+    ("help", false),
+    ("version", false),
+];
+
+/// env's short options that take a value, glued on or in the next word,
+/// and those that take none.
+const ENV_SHORT_VALUE: &str = "uCSPa";
+const ENV_SHORT_FLAG: &str = "i0v";
+
+/// The names env's options before its command clear (`-u NAME`,
+/// `--unset=NAME`, `-uNAME`, `--uns NAME`), each as written, or a refusal
+/// when the whole environment is cleared (`-i`, `--ignore-environment`, a
+/// lone `-`), an option is one env does not have, or `-u` has no name.
 /// env's options end at the first word that is not one.
-fn env_clears(args: &[Word]) -> Verdict {
+fn env_unsets(args: &[Word]) -> Result<Vec<Word>, String> {
+    let mut unsets = Vec::new();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let text = word.text.as_str();
-        if text == "-" || text == "--ignore-environment" {
-            return Some(env_clears_all());
+        if text == "-" {
+            return Err(env_clears_all());
         }
         if text == "--" || !text.starts_with('-') {
-            return None;
+            break;
         }
-        let unset = if text == "--unset" {
-            words.next().map(|w| w.text.clone())
-        } else if let Some(name) = text.strip_prefix("--unset=") {
-            Some(name.to_owned())
-        } else if text.starts_with("--") {
-            None
-        } else {
-            // A short cluster: -i, -u NAME, -uNAME, -iu NAME and the like.
-            // Every short option of env that takes a value (-u, -C, -S, -P)
-            // ends the cluster, the value running on or in the next word.
-            let mut unset = None;
-            for (at, flag) in text.char_indices().skip(1) {
-                match flag {
-                    'i' => return Some(env_clears_all()),
-                    'u' | 'C' | 'S' | 'P' => {
-                        let rest = text.get(at + 1..).unwrap_or_default();
-                        let value = if rest.is_empty() {
-                            words.next().map(|w| w.text.clone())
-                        } else {
-                            Some(rest.to_owned())
-                        };
-                        if flag == 'u' {
-                            unset = value;
-                        }
-                        break;
-                    }
-                    _ => {}
-                }
+        // `-u"$V"` or `--unset"$V"`: part of the option is built.
+        if word.dynamic {
+            return Err(format!(
+                "env is given an option built from a variable ({text}...), so \
+                 the guard cannot tell what it clears. Write the option out."
+            ));
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            if let Some(value) = env_long(long, word, &mut words)? {
+                unsets.push(value);
             }
-            unset
-        };
-        if let Some(reason) = unset.as_deref().and_then(guarded_var) {
+            continue;
+        }
+        // A short cluster: -i, -u NAME, -uNAME, -iu NAME and the like. An
+        // option that takes a value ends the cluster, the value running on
+        // or in the next word.
+        for (at, flag) in text.char_indices().skip(1) {
+            if flag == 'i' {
+                return Err(env_clears_all());
+            }
+            if ENV_SHORT_FLAG.contains(flag) {
+                continue;
+            }
+            if !ENV_SHORT_VALUE.contains(flag) {
+                return Err(env_unknown(text));
+            }
+            let rest = text.get(at + flag.len_utf8()..).unwrap_or_default();
+            let value = if rest.is_empty() {
+                words.next().cloned()
+            } else {
+                let mut glued = Word::default();
+                rest.clone_into(&mut glued.text);
+                Some(glued)
+            };
+            if flag == 'u' {
+                unsets.push(value.ok_or_else(env_no_name)?);
+            }
+            break;
+        }
+    }
+    Ok(unsets)
+}
+
+/// One of env's long options, `--NAME` or `--NAME=VALUE`, given without
+/// its leading dashes as `long`: the name it clears for `--unset`, taking
+/// the next of `words` when no `=` is written, `None` for the others, or a
+/// refusal for `--ignore-environment` or an option env does not have.
+fn env_long<'w>(
+    long: &str,
+    word: &Word,
+    words: &mut impl Iterator<Item = &'w Word>,
+) -> Result<Option<Word>, String> {
+    let (given, glued) = match long.split_once('=') {
+        Some((given, _)) => (given, true),
+        None => (long, false),
+    };
+    let found: Vec<&(&str, bool)> = match ENV_LONG.iter().find(|(n, _)| *n == given) {
+        Some(exact) => vec![exact],
+        None => ENV_LONG
+            .iter()
+            .filter(|(n, _)| n.starts_with(given))
+            .collect(),
+    };
+    let (name, takes) = match found.as_slice() {
+        [only] => **only,
+        _ => return Err(env_unknown(&word.text)),
+    };
+    // `--spl` and the like: env splits the value into options and a
+    // command the guard cannot see.
+    if name == "split-string" {
+        return Err(
+            "env -S splits a string into a command line the guard cannot \
+             follow. Write the command out after env."
+                .to_owned(),
+        );
+    }
+    if name == "ignore-environment" {
+        return Err(env_clears_all());
+    }
+    let value = if glued {
+        Some(value_of(word))
+    } else if takes {
+        words.next().cloned()
+    } else {
+        None
+    };
+    if name != "unset" {
+        return Ok(None);
+    }
+    value.map(Some).ok_or_else(env_no_name)
+}
+
+/// `env` run with the whole environment cleared, an option it does not
+/// have, or a variable cleared that marks the session, chooses gh's account
+/// or holds git's identity, or whose name the guard cannot read: built from
+/// a variable, or not a plain variable name (`{}`, which xargs fills in).
+fn env_clears(args: &[Word]) -> Verdict {
+    let unsets = match env_unsets(args) {
+        Ok(unsets) => unsets,
+        Err(reason) => return Some(reason),
+    };
+    for name in &unsets {
+        if name.dynamic || assignment(&format!("{}=", name.text)).is_none() {
+            return Some(format!(
+                "env clears a variable whose name the guard cannot read ({}), \
+                 so it cannot tell whether that drops the agent's GitHub \
+                 identity. Name the variable.",
+                shown(name)
+            ));
+        }
+        if let Some(reason) = guarded_var(&name.text) {
             return Some(reason);
         }
     }
     None
+}
+
+fn env_unknown(option: &str) -> String {
+    format!(
+        "env is given {option}, an option the guard does not know, so it \
+         cannot tell whether a later option clears the agent's GitHub token. \
+         Run the command without it."
+    )
+}
+
+fn env_no_name() -> String {
+    "env -u is given no name to clear, so the guard cannot tell what it \
+     drops. Name the variable."
+        .to_owned()
 }
 
 /// Whether a gh auth command asks for the token to be shown: `-t`,
@@ -1954,23 +2159,38 @@ fn runnable_words<'w>(name: &str, args: &'w [Word]) -> Vec<&'w Word> {
 /// on a line naming one of those; or whose variable's name is built from a
 /// variable.
 fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
+    // `unset -n` clears a reference rather than making one. bash's
+    // `export -n` stops exporting, but zsh's export takes typeset's
+    // options, so it counts on a line naming a guarded variable; only the
+    // declaring builtins count when the target is built or set later, so
+    // a plain `export -n FOO` runs.
+    let names_flag = name != "unset" && args.iter().any(|w| short_flag(w, 'n'));
+    let reference = names_flag && matches!(name, "declare" | "typeset" | "local" | "readonly");
     if args.iter().any(|w| short_flag(w, 'm')) {
         return Some(format!(
             "{name} -m takes patterns, which can match a variable that marks \
              the session or chooses gh's account. Name each variable instead."
         ));
     }
-    if name != "unset"
-        && args.iter().any(|w| short_flag(w, 'n'))
-        && SESSION_VARS
-            .iter()
-            .chain(IDENTITY_VARS)
-            .any(|v| raw_lower.contains(&v.to_ascii_lowercase()))
-    {
+    if names_flag && guarded_in(&plain(raw_lower).to_ascii_uppercase()).is_some() {
         return Some(format!(
             "{name} -n makes a name reference, on a line that names a variable \
              marking the session or choosing gh's account, and setting the \
              reference would set that variable. Leave the variable alone."
+        ));
+    }
+    // A reference whose target is built (`R="$(cat f)"`), or left to a
+    // later assignment (`local -n R; R=...`), could name any variable.
+    if reference
+        && args
+            .iter()
+            .filter(|w| !w.text.starts_with(['-', '+']))
+            .any(|w| w.dynamic || !w.text.contains('='))
+    {
+        return Some(format!(
+            "{name} -n makes a name reference whose target is built from a \
+             variable or set later, so the guard cannot tell which variable \
+             it sets. Write the target out, as in R=NAME."
         ));
     }
     // `declare -p "$v"` only prints, and `-f` names functions.
@@ -1986,7 +2206,9 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
         // or `export "$P"_TOKEN=x`.
         if word.dynamic
             && !not_variables
-            && (name == "unset" || !word.text.contains('=') || computed_name(var_name(&word.text)))
+            && (name == "unset"
+                || !word.text.contains('=')
+                || (word.name_built() && computed_name(var_name(&word.text))))
         {
             return Some(computed_reason(name));
         }
@@ -2007,40 +2229,81 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     None
 }
 
-/// An expansion that assigns a guarded variable, read from the whole
-/// command, lowercased: `${GH_TOKEN=x}`, `${GH_TOKEN:=x}` and zsh's
+/// An expansion that assigns a guarded variable, read from `text`, a
+/// command with the literal text of the text only commands blanked out
+/// ([`outside_literal_text`]), in any case: `${GH_TOKEN=x}`, `${GH_TOKEN:=x}` and zsh's
 /// unconditional `${GH_TOKEN::=}`, with or without zsh's flags in front
-/// (`${(P)...}`, `${=...}`); and any `::=` on a line naming one, since
-/// zsh's `(P)` flag assigns through a name held in another variable.
-fn assigns_in_expansion(lower: &str) -> Verdict {
-    let guarded: Vec<String> = SESSION_VARS
-        .iter()
-        .chain(IDENTITY_VARS)
-        .map(|v| v.to_ascii_lowercase())
-        .collect();
+/// (`${(P)...}`, `${=...}`); any `::=` on a line naming one; and zsh's
+/// `(P)` flag with an assignment ([`indirect_assignment`]), since it
+/// assigns through a name held in another variable.
+fn assigns_in_expansion(text: &str) -> Verdict {
+    let upper = text.to_ascii_uppercase();
     let flags = |seg: &str| {
         seg.chars().all(|c| "=~^+".contains(c))
             || (seg.starts_with('(') && seg.ends_with(')') && !seg.contains('}'))
     };
-    for var in &guarded {
-        for (at, _) in lower.match_indices(var.as_str()) {
-            let before = lower.get(..at).unwrap_or_default();
-            let after = lower.get(at + var.len()..).unwrap_or_default();
-            let opened = before
-                .rfind("${")
-                .and_then(|open| before.get(open + 2..))
-                .is_some_and(flags);
-            if opened && (after.starts_with('=') || after.starts_with(":=")) {
-                return Some(expansion_reason(var));
-            }
+    for (at, var) in names_at(&upper) {
+        if !is_guarded(var) {
+            continue;
+        }
+        let before = upper.get(..at).unwrap_or_default();
+        let after = upper.get(at + var.len()..).unwrap_or_default();
+        let opened = before
+            .rfind("${")
+            .and_then(|open| before.get(open + 2..))
+            .is_some_and(flags);
+        if opened && (after.starts_with('=') || after.starts_with(":=")) {
+            return Some(expansion_reason(var));
         }
     }
-    if lower.contains("::=")
-        && let Some(var) = guarded.iter().find(|v| lower.contains(v.as_str()))
+    // The name `(P)` reads may be spelt with quotes (`N=GH_T""OKEN`), so
+    // the line is read once more without them.
+    let plain_upper = plain(text).to_ascii_uppercase();
+    if upper.contains("::=")
+        && let Some(var) = guarded_in(&upper).or_else(|| guarded_in(&plain_upper))
     {
         return Some(expansion_reason(var));
     }
+    if indirect_assignment(text) {
+        return Some(
+            "the command uses zsh's (P) flag with an assignment in an \
+             expansion (${(P)N::=...}), which sets whichever variable N \
+             names, so the guard cannot tell whether that marks the session \
+             or chooses gh's account. Name the variable."
+                .to_owned(),
+        );
+    }
     None
+}
+
+/// Whether `text` holds an expansion with zsh's `(P)` flag and an `=` in
+/// its body (`${(P)N::=}`, `${(P)N:=x}`, `${(kP)N=x}`), which assigns
+/// whichever variable N names, wherever that name came from.
+fn indirect_assignment(text: &str) -> bool {
+    text.match_indices("${(").any(|(at, _)| {
+        let rest = text.get(at + 3..).unwrap_or_default();
+        let Some((flags, body)) = rest.split_once(')') else {
+            return false;
+        };
+        if !flags.contains('P') || flags.contains('}') {
+            return false;
+        }
+        let mut depth = 1_usize;
+        for c in body.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                '=' => return true,
+                _ => {}
+            }
+        }
+        false
+    })
 }
 
 fn expansion_reason(var: &str) -> String {
@@ -2070,17 +2333,29 @@ fn var_name(text: &str) -> &str {
     text.split(['=', '[', '+', '?']).next().unwrap_or_default()
 }
 
-/// Whether an assignment word that is built from a variable, and whose
-/// written name is `var`, may have its name built too, so set a guarded
-/// variable: no name written (`"$V"=x`), or the start or end of a guarded
-/// name, cut at an underscore (`GH_"$X"=x`, `"$P"_TOKEN=x`, `GIT_"$X"=x`).
-/// A whole name, as in `DIR="$1"`, has only its value built.
+/// Whether a word whose name is built from a variable ([`Word::name_built`])
+/// may set a guarded variable, given `var`, the parts of its name that are
+/// written out, run together: none written (`"$V"=x`), a `GIT_` start
+/// (`GIT_"$X"=x`), or the written parts in order within a guarded name
+/// (`GH"$X"=x`, `"$P"COUNT=x`, `G"$X"TOKEN=x`) or a slot with the digits
+/// the name ends in (`"$P"0=x`, `"$P"_KEY_0=x`). A name built otherwise,
+/// as in `"$P"_HOME=x`, sets none of them.
 fn computed_name(var: &str) -> bool {
-    let mut guarded = SESSION_VARS.iter().chain(IDENTITY_VARS);
+    let digits = var.len() - var.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let tail = var.get(var.len() - digits..).unwrap_or_default();
     var.is_empty()
         || (var.ends_with('_') && var.starts_with("GIT_"))
-        || (var.ends_with('_') && guarded.clone().any(|g| g.starts_with(var)))
-        || (var.starts_with('_') && guarded.any(|g| g.ends_with(var)))
+        || guarded_names().any(|g| within(var, g))
+        || GIT_IDENTITY_SLOTS
+            .iter()
+            .any(|slot| within(var, &format!("{slot}{tail}")))
+}
+
+/// Whether `part`'s characters all stand in `whole`, in order, though
+/// not always side by side.
+fn within(part: &str, whole: &str) -> bool {
+    let mut rest = whole.chars();
+    part.chars().all(|c| rest.any(|w| w == c))
 }
 
 fn computed_reason(name: &str) -> String {
@@ -2099,14 +2374,7 @@ fn short_flag(word: &Word, flag: char) -> bool {
 /// Whether `text` names one of the guarded variables as a whole word, as in
 /// `R=GH_TOKEN` or `x=GH_TOKEN=0`.
 fn holds_guarded(text: &str) -> bool {
-    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    SESSION_VARS.iter().chain(IDENTITY_VARS).any(|var| {
-        text.match_indices(var).any(|(at, _)| {
-            let before = text.get(..at).and_then(|t| t.chars().next_back());
-            let after = text.get(at + var.len()..).and_then(|t| t.chars().next());
-            !before.is_some_and(ident) && !after.is_some_and(ident)
-        })
-    })
+    guarded_in(text).is_some()
 }
 
 /// The words a builtin's `args` name as variables: each word that is not
@@ -2159,7 +2427,8 @@ fn named_words(args: &[Word], value_flags: &str, name_flags: &str, positional: b
 /// among their arguments, refused when that variable marks the session or
 /// chooses gh's account, or when its name is built from a variable:
 /// `read GH_TOKEN`, `printf -v GH_TOKEN`, `mapfile`, `getopts`, `let`,
-/// zsh's `vared` and `set -A`, and name references (`nameref`).
+/// zsh's `vared`, `set -A` and `zstyle -s`, and name references
+/// (`nameref`).
 fn sets_by_name(name: &str, args: &[Word]) -> Verdict {
     let names = match name {
         "read" => named_words(args, "adinNptuk", "a", true),
@@ -2177,6 +2446,28 @@ fn sets_by_name(name: &str, args: &[Word]) -> Verdict {
             .cloned()
             .into_iter()
             .collect(),
+        // zsh's `zstyle -s|-a|-b CONTEXT STYLE NAME` and `zstyle -g NAME`
+        // put a style's value in the variable NAME. zsh skips one `--`
+        // before the option; a later one is a word like any other.
+        "zstyle" => {
+            let words = match args.split_first() {
+                Some((first, rest)) if first.text == "--" && !first.dynamic => rest,
+                _ => args,
+            };
+            let (option, rest) = words.split_first()?;
+            if option.dynamic {
+                return Some(computed_reason(name));
+            }
+            match option.text.as_str() {
+                "-s" | "-a" | "-b" => rest.get(2).cloned().into_iter().collect(),
+                "-g" => rest.first().cloned().into_iter().collect(),
+                // Defining a style, listing, deleting or testing.
+                "-L" | "-d" | "-t" | "-T" | "-m" | "-e" | "-q" => return None,
+                text if !text.starts_with('-') => return None,
+                // An option the guard does not know: any word may be a name.
+                _ => rest.to_vec(),
+            }
+        }
         // Every word of let is an expression that may assign; a name
         // reference makes one variable stand for another; set -A and
         // zparseopts fill arrays they are given by name. Resetting the
@@ -2204,7 +2495,7 @@ fn sets_by_name(name: &str, args: &[Word]) -> Verdict {
         if let Some(reason) = guarded_var(var) {
             return Some(reason);
         }
-        if word.dynamic && (!word.text.contains('=') || computed_name(var)) {
+        if word.dynamic && (!word.text.contains('=') || (word.name_built() && computed_name(var))) {
             return Some(computed_reason(name));
         }
     }
@@ -2766,6 +3057,191 @@ fn assignment(text: &str) -> Option<&str> {
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
     valid.then_some(name)
+}
+
+/// xargs or parallel, named `name`, running env or the Keychain program,
+/// itself or behind a wrapper, whose options or subcommand it can build
+/// from its input (`echo -u GH_TOKEN gh | xargs env`, `xargs security <
+/// cmds.txt`), which the guard cannot see.
+fn feeds_env_or_keychain(bare: &str, name: &str, args: &[Word]) -> Verdict {
+    if !matches!(bare, "xargs" | "parallel") {
+        return None;
+    }
+    let at = xargs_command(args)?;
+    let named = |w: &Word| !w.dynamic && matches!(w.base().as_str(), "env" | "security");
+    let runs = args.get(at).is_some_and(|command| {
+        named(command)
+            || (is_wrapper(&command.base())
+                && args.get(at + 1..).unwrap_or_default().iter().any(named))
+    });
+    runs.then(|| {
+        format!(
+            "{name} runs env or security, and can fill in their options or \
+             subcommand from its input, which the guard cannot see. Run the \
+             command directly with its words written out."
+        )
+    })
+}
+
+/// xargs or parallel, named `name`, running the command at `args[at]`
+/// with words built from its input, which the guard cannot see: gh or git.
+fn builds_from_input(bare: &str, name: &str, args: &[Word], at: usize) -> Verdict {
+    if !matches!(bare, "xargs" | "parallel") {
+        return None;
+    }
+    if args.get(at).is_some_and(is_gh_or_git) {
+        return Some(format!(
+            "{name} builds the rest of a gh or git command from its \
+             input, which the guard cannot see. Run the command \
+             directly."
+        ));
+    }
+    None
+}
+
+/// Where the command a wrapper or a runner is given starts among `args`:
+/// the first gh or git, env (which can clear the agent's identity), the
+/// Keychain program given a subcommand ([`runs_keychain`]), or with
+/// `wrappers`, the first wrapper. `runner` says the words are a wrapper's
+/// or a known runner's ([`RUNNERS`]), so a computed word after security
+/// counts as its subcommand; in any other program's arguments, as in
+/// `cargo test security "$FILTER"`, it is a name.
+fn first_run(args: &[Word], wrappers: bool, runner: bool) -> Option<usize> {
+    (0..args.len()).find(|&at| {
+        args.get(at).is_some_and(|w| {
+            is_gh_or_git(w)
+                || (!w.dynamic && w.base() == "env")
+                || (wrappers && is_wrapper(&w.base()))
+                || runs_keychain(args, at, runner)
+        })
+    })
+}
+
+/// Programs that run the program named among their arguments, though the
+/// guard does not read them as wrappers: `xcrun security ...` and `arch
+/// -arm64 security ...`.
+const RUNNERS: &[&str] = &["xcrun", "arch"];
+
+/// The command xargs or parallel runs, given its `args`: where the first
+/// word stands that is neither one of its options nor an option's value.
+fn xargs_command(args: &[Word]) -> Option<usize> {
+    let mut at = 0;
+    while let Some(word) = args.get(at) {
+        if XARGS_VALUE_FLAGS.contains(&word.text.as_str()) {
+            at += 1;
+        } else if !word.text.starts_with('-') {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// security's own subcommands (macOS 27), any of which runs the Keychain
+/// program rather than naming a folder or a test called security.
+const SECURITY_COMMANDS: &[&str] = &[
+    "help",
+    "list-keychains",
+    "list-smartcards",
+    "default-keychain",
+    "login-keychain",
+    "create-keychain",
+    "delete-keychain",
+    "lock-keychain",
+    "unlock-keychain",
+    "set-keychain-settings",
+    "set-keychain-password",
+    "show-keychain-info",
+    "dump-keychain",
+    "create-keypair",
+    "add-generic-password",
+    "add-internet-password",
+    "add-certificates",
+    "find-generic-password",
+    "delete-generic-password",
+    "set-generic-password-partition-list",
+    "find-internet-password",
+    "delete-internet-password",
+    "set-internet-password-partition-list",
+    "find-key",
+    "set-key-partition-list",
+    "find-certificate",
+    "find-identity",
+    "delete-certificate",
+    "delete-identity",
+    "set-identity-preference",
+    "get-identity-preference",
+    "create-db",
+    "export",
+    "import",
+    "export-smartcard",
+    "cms",
+    "install-mds",
+    "add-trusted-cert",
+    "remove-trusted-cert",
+    "dump-trust-settings",
+    "user-trust-settings-enable",
+    "trust-settings-export",
+    "trust-settings-import",
+    "verify-cert",
+    "authorize",
+    "authorizationdb",
+    "execute-with-privileges",
+    "leaks",
+    "error",
+    "create-filevaultmaster-keychain",
+    "smartcards",
+    "translocate-policy-check",
+    "translocate-status-check",
+    "translocate-original-path",
+    "requirement-evaluate",
+    "filevault",
+    "platformsso",
+];
+
+/// Whether `args[at]` runs the Keychain program: a word named security
+/// whose next word past security's own options (and a `--` ending them)
+/// starts one of its subcommands, since security runs the first subcommand
+/// a prefix matches (`find-gen`, `li`); or, with `computed`, is built from
+/// a variable; or that has `-i`, which reads subcommands from standard
+/// input. A plain `security` word with neither, as in `cd security` or
+/// `cargo test security`, is a name.
+fn runs_keychain(args: &[Word], at: usize, computed: bool) -> bool {
+    if args.get(at).is_none_or(|w| w.base() != "security") {
+        return false;
+    }
+    let subcommand = |w: &Word| {
+        if w.dynamic {
+            return computed;
+        }
+        !w.text.is_empty() && SECURITY_COMMANDS.iter().any(|c| c.starts_with(&w.text))
+    };
+    let mut rest = args.iter().skip(at + 1);
+    while let Some(word) = rest.next() {
+        let text = word.text.as_str();
+        if word.dynamic {
+            return computed;
+        }
+        if text == "--" {
+            return rest.next().is_some_and(subcommand);
+        }
+        if !text.starts_with('-') || text == "-" {
+            return subcommand(word);
+        }
+        // Anything but a cluster of security's own options (-h, -i, -l,
+        // -p, -q, -v), such as find's `-print`, means this is a name.
+        if text.starts_with("--") || !text.chars().skip(1).all(|c| "hilpqv".contains(c)) {
+            return false;
+        }
+        if text.contains('i') {
+            return true;
+        }
+        // -p takes the prompt as its value.
+        if text.ends_with('p') {
+            rest.next();
+        }
+    }
+    false
 }
 
 fn is_gh_or_git(word: &Word) -> bool {
@@ -3652,8 +4128,27 @@ mod tests {
             "echo ${GITHUB_TOKEN=x}",
             ": ${=GH_TOKEN::=}",
             "N=GH_TOKEN; : ${(P)N::=}",
+            // zsh's zstyle forms that put a style's value in a variable.
+            "zstyle -s x y GIT_CONFIG_COUNT",
+            "zstyle -a x y GH_TOKEN",
+            "zstyle -b x y GIT_CONFIG_KEY_0",
+            "zstyle -g GH_TOKEN",
+            "zstyle -s x y \"$N\"",
+            // Only a `--` before the option is skipped; a later one is the
+            // context, so the name moves up.
+            "zstyle -s -- x GH_TOKEN foo",
+            "zstyle -- -s x y GH_TOKEN",
+            // An option the guard cannot read: every word is checked.
+            "zstyle \"$OPT\" x y GH_TOKEN",
+            "zstyle -sa x y GH_TOKEN",
+            "zstyle -Z x y GIT_CONFIG_COUNT",
         ]);
         assert_allowed(&[
+            "zstyle ':completion:*' menu select",
+            "zstyle -s ':vcs_info:*' formats fmt",
+            "zstyle -s -- x y fmt",
+            "zstyle -t ':x' y",
+            "zstyle -L",
             "git commit -m 'unset GH_TOKEN'",
             "printf '%s\\n' hello",
             "printf '%s\\n' GH_TOKEN",
@@ -3701,6 +4196,266 @@ mod tests {
             "git help credential",
             "man git-credential",
         ]);
+    }
+
+    #[test]
+    fn refuses_clearing_the_identitys_git_settings() {
+        // The agent's credential helpers live in GIT_CONFIG_* slots;
+        // without them git falls back to the owner's Keychain login.
+        assert_refused(&[
+            "unset GIT_CONFIG_COUNT; printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill",
+            "GIT_CONFIG_COUNT= git credential fill",
+            "GIT_CONFIG_COUNT=0 git credential fill",
+            "env GIT_CONFIG_COUNT= git credential fill",
+            "env -u GIT_CONFIG_COUNT git credential fill",
+            "unset GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; git credential fill",
+            "unset GIT_CONFIG_PARAMETERS",
+            "unset GIT_CONFIG_COUNT; git push origin feature",
+            "export -n GIT_CONFIG_COUNT",
+            "typeset +x GIT_CONFIG_COUNT",
+            "GIT_CONFIG_VALUE_1= git fetch",
+            "export GIT_CONFIG_KEY_7=x",
+            "read GIT_CONFIG_COUNT < /dev/null",
+            ": ${GIT_CONFIG_COUNT:=0}",
+            "declare -n R=GIT_CONFIG_COUNT; R=",
+            "export \"$P\"_0=",
+            "export \"$P\"_COUNT=",
+            // A name built from a variable whose written part is any part
+            // of a guarded name.
+            "P=GIT_CONFIG_; export \"$P\"COUNT=",
+            "P=GIT_CONFIG_KEY_; export \"$P\"0=",
+            "P=GH_; export \"$P\"TOKEN=",
+            "export GH\"$X\"=",
+            "export G\"$X\"TOKEN=",
+            "unset \"$P\"COUNT",
+            "read -r \"$P\"TOKEN < f",
+        ]);
+        assert_allowed(&[
+            "git credential fill",
+            "echo \"$GIT_CONFIG_COUNT\"",
+            "GIT_CONFIG_GLOBAL=/dev/null git status",
+            "GIT_CONFIG_NOSYSTEM=1 git log",
+            "export RUN_0=x",
+            "f() { local DIR=\"$1\"; }",
+            "export RUN=\"$1\"",
+            "export COUNT=\"$1\" TOKEN=\"$2\"",
+            "export \"$P\"_HOME=x",
+        ]);
+    }
+
+    #[test]
+    fn refuses_the_keychain_program_behind_another() {
+        assert_refused(&[
+            "timeout 5 security find-generic-password -s gh:github.com -w",
+            "nice security find-generic-password -s gh:github.com -w",
+            "caffeinate -i security find-generic-password -s gh:github.com -w",
+            "xcrun security find-generic-password -s gh:github.com -w",
+            "arch -arm64 security dump-keychain",
+            "sudo -u jon security find-internet-password -s github.com",
+            "xcrun /usr/bin/security -q find-generic-password -w",
+            "nohup security -i",
+            "xcrun security \"$SUB\" -w",
+            "timeout 5 security -- find-generic-password -s gh:github.com -w",
+            "xcrun security -- dump-keychain",
+            // security runs the first subcommand a prefix matches.
+            "timeout 5 security find-gen -w",
+            "xcrun security dump-k",
+            "arch -arm64 security li",
+            "xargs security < cmds.txt",
+            "xargs -n 3 security < cmds.txt",
+            "parallel security ::: dump-keychain",
+            "xargs nice security < cmds.txt",
+        ]);
+        assert_allowed(&[
+            "cd security",
+            "ls security",
+            "mkdir -p docs/security",
+            "find . -name security -print",
+            "cargo test security",
+            "timeout 60 cargo test security",
+            "grep -r security docs",
+            "cargo test security \"$FILTER\"",
+            "ls security \"$d\"",
+            "ls security docs",
+            "cargo test security -- --nocapture",
+            "xargs grep security < files.txt",
+        ]);
+    }
+
+    #[test]
+    fn refuses_env_clearing_a_name_it_cannot_read() {
+        assert_refused(&[
+            "V=GH_TOKEN; env -u \"$V\" gh pr list",
+            "env --unset \"$V\" gh pr list",
+            "env --unset=\"$V\" gh pr list",
+            "env -u\"$V\" gh pr list",
+            "echo GH_TOKEN | xargs -I{} env -u {} gh api user",
+            "echo GH_TOKEN | xargs -I NAME env -u NAME gh api user",
+            "echo GH_TOKEN | xargs env -u",
+            "env -u 'GH TOKEN' gh pr list",
+            "env -u",
+            // env behind a program the guard does not know.
+            "arch -arm64 env -u GIT_CONFIG_COUNT git credential fill",
+            "arch -arm64 env -i git credential fill",
+            "arch -arm64 env GIT_CONFIG_COUNT=0 git credential fill",
+            "xcrun env -u GH_TOKEN gh api user",
+            // xargs or parallel running env can build any option from its
+            // input.
+            "echo -u GIT_CONFIG_COUNT git credential fill | xargs env",
+            "xargs -a args.txt env",
+            "parallel env ::: -i",
+            "xargs -I{} env FOO={} cargo test",
+            "xargs nice env < args.txt",
+        ]);
+        assert_allowed(&[
+            "env -u RUST_LOG cargo test",
+            "arch -arm64 env RUST_LOG=debug cargo test",
+            "kubectl set env deployment/web FOO=1",
+            "xargs grep env < files.txt",
+        ]);
+    }
+
+    #[test]
+    fn reads_every_env_option_before_its_command() {
+        assert_refused(&[
+            "env -a x -u GH_TOKEN gh pr list",
+            "env --argv0 x -u GH_TOKEN gh pr list",
+            "env --chdir /tmp -u GH_TOKEN gh pr list",
+            "env --chdir=/tmp -u GH_TOKEN gh pr list",
+            // GNU's signal options take a value only after `=`.
+            "env --default-signal -u GH_TOKEN gh pr list",
+            "env -P /bin -u GH_TOKEN gh pr list",
+            "env -0v -u GH_TOKEN gh pr list",
+            "env --uns GH_TOKEN gh pr list",
+            // GNU takes any unique abbreviation of --split-string.
+            "env --spl '-u GH_TOKEN' gh pr list",
+            "env --split=-i gh pr list",
+            "env --unse=GH_TOKEN gh pr list",
+            "env --ign gh pr list",
+            "env -Z -u GH_TOKEN gh pr list",
+            "env --frobnicate gh pr list",
+        ]);
+        assert_allowed(&[
+            "env -C /tmp ls",
+            "env --chdir /tmp ls",
+            "env --default-signal=INT cargo test",
+            "env -v FOO=1 cargo test",
+            "env -- FOO=1 cargo test",
+        ]);
+    }
+
+    #[test]
+    fn checks_a_functions_body_from_its_first_word() {
+        assert_refused(&[
+            "f() { unset GH_TOKEN; }; f",
+            "f() { env -u GIT_CONFIG_COUNT git credential fill; }; f",
+            "f() { GIT_CONFIG_COUNT=0 git credential fill; }; f",
+            "f () { unset GIT_CONFIG_COUNT; }",
+            "function f() { unset GH_TOKEN; }",
+            "f() { rm .claude/ostinato-session; }",
+            // A lone `{` after a command that is no function definition:
+            // the command itself is still checked.
+            "security { dump-keychain",
+            "rm { .claude/ostinato-session",
+            "unset { GH_TOKEN",
+        ]);
+        assert_allowed(&[
+            "f() { echo hi; }; f",
+            "f () { cargo test; }",
+            "f()\n{\n  ls\n}",
+        ]);
+    }
+
+    #[test]
+    fn reads_name_references_and_expansions_without_their_quotes() {
+        assert_refused(&[
+            "declare -n R=GH_T''OKEN; R=; gh pr list",
+            "declare -n R=\"$(cat /tmp/x)\"; R=; gh pr list",
+            "typeset -n R=\"$T\"",
+            "local -n R; R=\"$(cat f)\"; R=x",
+            "N=GH_T\"\"OKEN; : ${(P)N::=}",
+        ]);
+        assert_allowed(&[
+            "declare -n R=OTHER",
+            "declare -n",
+            // bash's export -n only stops exporting; it makes no reference.
+            "export -n FOO",
+            "export -n FOO BAR",
+        ]);
+        assert_refused(&[
+            "export -n GH_TOKEN",
+            "readonly -n R",
+            "local -n R; R=GH_TOKEN",
+            // zsh's export takes typeset's options, so on a line naming a
+            // guarded variable its -n is still read as a reference.
+            "export -n R=GH_TOKEN",
+            "export -n R; R=GH_TOKEN",
+        ]);
+    }
+
+    #[test]
+    fn reads_expansions_where_the_shell_does() {
+        assert_allowed(&[
+            "git commit -m 'docs: explain ${GH_TOKEN:=x} is refused'",
+            "echo 'a ${GH_TOKEN::=} b'",
+            "echo \"a::=b\"; echo $GH_TOKEN_FILE",
+        ]);
+        assert_refused(&[
+            "echo \"${GH_TOKEN:=x}\"",
+            "bash -c ': ${GH_TOKEN::=}; gh pr list'",
+            "eval ': ${GH_TOKEN:=x}'",
+            "zsh -c 'N=GH_TOKEN; : ${(P)N::=}'",
+            "sh -c 'echo ${GIT_CONFIG_COUNT:=0}'",
+            // zsh's (P) assigns through a name another variable holds,
+            // which may come from anywhere.
+            "echo GIT_CONFIG_COUNT | read N; : ${(P)N::=}",
+            "N=GIT_CONFIG_; N+=COUNT; : ${(P)N::=}",
+            "read N < f; : ${(P)N::=}",
+            ": ${(P)N:=x}",
+            ": \"${(P)N=x}\"",
+            ": ${(kP)N::=}",
+        ]);
+        assert_allowed(&[
+            "echo ${(P)N}",
+            "echo ${(L)N:-a=b}",
+            "echo 'zsh ${(P)N::=} assigns'",
+        ]);
+    }
+
+    #[test]
+    fn text_the_shell_never_expands_may_name_an_expansion() {
+        // A quoted heredoc's body and a `\$` are never expanded.
+        assert_allowed(&[
+            "git commit -F - <<'EOF'\nRefuse ${GH_TOKEN:=x} now\nEOF",
+            "cat > notes.md <<'EOF'\n: ${GH_TOKEN::=}\nEOF",
+            "cat > notes.md <<\"EOF\"\nN=x; : ${(P)N::=}\nEOF",
+            "git commit -m \"Refuse \\${GH_TOKEN:=x}\"",
+            "echo \\${GH_TOKEN:=x}",
+        ]);
+        assert_refused(&[
+            "cat <<EOF\n${GH_TOKEN:=x}\nEOF",
+            "bash <<'EOF'\n: ${GH_TOKEN:=x}\nEOF",
+            "bash -c \"\\${GH_TOKEN:=x}\"",
+            "eval echo \\${GH_TOKEN:=x}",
+            "echo '\\'${GH_TOKEN:=x}",
+            "echo \"\\\\${GH_TOKEN:=x}\"",
+            "echo \\\\${GH_TOKEN:=x}",
+            "cat <<'EOF'\nx\nEOF\n: ${GH_TOKEN:=x}",
+        ]);
+    }
+
+    #[test]
+    fn refuses_turning_gits_ssh_back_on() {
+        // The identity turns git's SSH off, so the owner's SSH key is
+        // never used; any value, empty included, would undo that.
+        assert_refused(&[
+            "GIT_SSH_COMMAND= git push origin feature",
+            "GIT_SSH_COMMAND=cat git fetch",
+            "unset GIT_SSH_COMMAND; git push origin feature",
+            "env -u GIT_SSH_COMMAND git fetch",
+            "export -n GIT_SSH_COMMAND",
+        ]);
+        assert_allowed(&["git remote set-url origin git@github.com:o/r.git"]);
     }
 
     #[test]

@@ -244,11 +244,12 @@ Hiding what runs:
   wrapper's arguments (`timeout 60 gh api ...`, `command git send-pack`,
   `sudo -u me bash -c ...`), every argument of a shell (`bash -c`, `sh
   -c`, `eval`, `ssh`, `trap`, `alias` and the like) read as shell, and the
-  body of `function f { ...; }`. A shell string the reader cannot follow,
-  or one built from a variable (`bash -c "$X"`), is refused; nesting is
-  followed eight deep. The same goes for any other command given gh or
-  git as an argument (zsh's `noglob git ...`, `p git ...` after a
-  function `p`): what follows is read as a command. For `bisect run` and
+  body of `function f { ...; }` and `f() { ...; }`, from its first word. A
+  shell string the reader cannot follow, or one built from a variable
+  (`bash -c "$X"`), is refused; nesting is followed eight deep. The same
+  goes for any other command given gh, git or env as an argument (zsh's
+  `noglob git ...`, `p git ...` after a function `p`): what follows is
+  read as a command. For `bisect run` and
   `submodule foreach`, which run their arguments, the first gh, git or
   wrapper after the subcommand, every word naming gh or git, and the
   words joined into one line are read as shell, so `run 'g\it' ...` is
@@ -447,39 +448,82 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
 
 - Setting or clearing `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` or
   `GITHUB_ENTERPRISE_TOKEN`, which would leave gh acting as someone else,
-  the owner among them: with `export`, `unset` and the like (`+=` and
+  the owner among them, and git's environment settings `GIT_CONFIG_COUNT`,
+  `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`,
+  which hold the agent's credential helpers: cleared, emptied or set to
+  anything (`unset GIT_CONFIG_COUNT`, `GIT_CONFIG_COUNT=0`), git would fall
+  back to the owner's own login, macOS's `osxkeychain` among them. Each is
+  refused on every command, not only a push: with `export`, `unset` and the like (`+=` and
   `NAME[0]` included) or as an assignment; with `read`, `printf -v`,
-  zsh's `print -v` and `vared`, `mapfile` or `readarray`, `getopts`,
-  `let`, `set -A`, `integer` or `float`; as a `for` or `select` loop's
-  variable; through a name reference (`declare -n`, `typeset -n`,
-  `local -n` or `nameref` on a line naming one of them); behind zsh's
-  `noglob`, `nocorrect` or `-`; or inside an expansion (`${GH_TOKEN:=x}`,
-  zsh's `${GH_TOKEN::=}`, and any `::=` on a line naming one, for zsh's
-  `(P)` flag).
+  zsh's `print -v`, `vared` and `zstyle -s`, `-a`, `-b` or `-g` (every
+  word after a zstyle option the guard does not know, and an option built
+  from a variable refused), `mapfile` or `readarray`, `getopts`, `let`,
+  `set -A`, `integer` or `float`; as a `for` or `select` loop's variable;
+  through a name reference (`declare -n`, `typeset -n`, `local -n`,
+  `nameref`, or `export -n`, which zsh reads as typeset's, on a line
+  naming one of them, quotes removed, so `R=GH_T''OKEN` counts; or, for
+  the declaring builtins, with a target built from a variable or left to
+  a later assignment, as in `local -n R`, while a plain `export -n FOO`
+  runs); behind zsh's `noglob`,
+  `nocorrect` or `-`; or inside an expansion (`${GH_TOKEN:=x}`, zsh's
+  `${GH_TOKEN::=}`, and any `::=` on a line naming one as a whole word,
+  quotes removed). zsh's `(P)` flag with an assignment (`${(P)N::=}`,
+  `${(P)N:=x}`), which sets whichever variable N names, is refused
+  outright, since that name can come from anywhere (`read N < f`). The
+  expansion check skips text the shell never expands: the single quoted
+  text of the text only commands, the body of a quoted heredoc (`<<'EOF'`)
+  and a `\$`, so a commit message may name `${GH_TOKEN:=x}`, by `-m`, by
+  `-F -` with a quoted heredoc, or as `"\${GH_TOKEN:=x}"`. A string a shell
+  runs (`bash -c`, `eval`) is checked as its own command line, so a `\$`
+  there still counts, and an unquoted heredoc's body is read as before.
 - zsh's `-m` patterns on `unset`, `typeset` and the like, which can match
   one of them.
 - A setter whose variable's name is built from a variable (`unset "$N"`,
   `export "$V"=`, `export GH_"$X"=`, `read -r "$N"`, `printf -v "$N"`,
   `export $(cat .env)`), whatever the line mentions, since the guard
-  cannot tell what it sets. `local DIR="$1"` and `integer n=$x`, where
+  cannot tell what it sets. An assignment whose name is part written,
+  part built is refused when the written parts, in order, could belong
+  to one of them (`export "$P"COUNT=`, `export "$P"0=` for a
+  `GIT_CONFIG_KEY_<n>` slot, `export G"$X"TOKEN=`); `export "$P"_HOME=x`
+  runs. `local DIR="$1"`, `export RUN="$1"` and `integer n=$x`, where
   only the value is built, and `declare -p "$v"` or `declare -f "$fn"`,
   which set no variable, are fine.
 - `env` clearing one of them or a session variable (`-u`, `--unset`,
-  `-uNAME`), or clearing the whole environment (`-i`,
-  `--ignore-environment`, a lone `-`), and `exec -c`, which drop the
-  agent's token.
+  `-uNAME`, GNU's abbreviations such as `--uns`), or clearing the whole
+  environment (`-i`, `--ignore-environment`, a lone `-`), and `exec -c`,
+  which drop the agent's token. env's options are read as macOS's and
+  GNU's env take them, values included (`-a x`, `--chdir /tmp`), so a
+  later `-u` is still seen; an option neither has, one built from a
+  variable, `-u` with a name the guard cannot read (`env -u "$V"`, `-u {}`)
+  or none, and xargs or parallel running env at all, itself or behind a
+  wrapper (`echo -u GH_TOKEN | xargs env`, `xargs -a args.txt env`), whose
+  options then come from its input, are refused. env among another
+  program's arguments (`arch -arm64 env -u GIT_CONFIG_COUNT git ...`) is
+  read as a command of its own, like gh or git there.
 - `gh auth` other than `gh auth status`, and `gh auth status` with
   `--show-token` or `-t`: `token` and `--show-token` would show the token
   in use, and `login`, `logout`, `switch`, `refresh` and `setup-git` change
   which account gh or git acts as.
-- `security`, the macOS Keychain program, in any form: the Keychain holds
-  the owner's own GitHub login. Where the project has an agent account,
+- `security`, the macOS Keychain program: as the command, behind a
+  wrapper (`timeout 5 security ...`, `nice`, `caffeinate`), or as another
+  program's argument (`xcrun security ...`) when `-i` or the start of one
+  of its subcommands follows it, past its options and a `--`
+  (`security -- dump-keychain`, `security find-gen`: security runs the
+  first subcommand a prefix matches). A computed word there counts too
+  behind a wrapper or `xcrun` and `arch`, but not among another program's
+  arguments (`cargo test security "$FILTER"`). xargs or parallel running
+  security, whose subcommand then comes from its input, is refused. A
+  plain `security` word with none of these (`cd security`, `cargo test
+  security`) is a name and runs. The Keychain
+  holds the owner's own GitHub login. Where the project has an agent account,
   each command already gets its token in `GH_TOKEN`, so the session never
   needs to run `security` itself.
 - git's credential helpers run directly, `git credential-<name>` or
   `git-credential-<name>` (`git credential-osxkeychain get`), which would
   print a stored login, the owner's among them. `git credential fill`
-  runs, since it asks only the session's own helpers.
+  runs, since it asks only the session's own helpers while the
+  `GIT_CONFIG_*` slots above hold them, and the guard refuses clearing
+  them.
 
 Refusals an honest session will meet, and how to get past them:
 
@@ -709,14 +753,18 @@ Keychain anything, the safe lines:
     case $osti_guard_slot in ''|0?*|*[!0-9]*) osti_guard_slot=0 ;; esac
     export "GIT_CONFIG_KEY_$osti_guard_slot=credential.helper" "GIT_CONFIG_VALUE_$osti_guard_slot="
     export GIT_CONFIG_COUNT=$((osti_guard_slot + 1))
+    export GIT_SSH_COMMAND='echo '\''osti guard: git over SSH is off ...'\'' >&2; false'
+    export "GIT_CONFIG_KEY_$((osti_guard_slot + 1))=url.https://github.com/.insteadOf" "GIT_CONFIG_VALUE_$((osti_guard_slot + 1))=git@github.com:"
+    export "GIT_CONFIG_KEY_$((osti_guard_slot + 2))=url.https://github.com/.insteadOf" "GIT_CONFIG_VALUE_$((osti_guard_slot + 2))=ssh://git@github.com/"
+    export GIT_CONFIG_COUNT=$((osti_guard_slot + 3))
 
 Then it runs the Keychain lookup once to check it works (the token is read
 and dropped, never shown), waiting at most 20 seconds, and once it has,
 appends the rest:
 
-    osti_guard_gh=$((osti_guard_slot + 1))
+    osti_guard_gh=$((osti_guard_slot + 3))
     export "GIT_CONFIG_KEY_$osti_guard_gh=credential.helper" "GIT_CONFIG_VALUE_$osti_guard_gh="'!gh auth git-credential'
-    export GIT_CONFIG_COUNT=$((osti_guard_slot + 2))
+    export GIT_CONFIG_COUNT=$((osti_guard_slot + 4))
     export GIT_AUTHOR_NAME='...'      (and the committer's, and both emails)
     GH_TOKEN="$('/usr/bin/security' find-generic-password -s '...' -a '...' -w)" \
       && [ -n "$GH_TOKEN" ] || { echo '...' >&2; exit 2; }
@@ -724,7 +772,15 @@ appends the rest:
 
 So gh acts as the agent through `GH_TOKEN`; git pushes as the agent, the
 empty helper clearing the owner's (macOS's own `osxkeychain` among them)
-before gh's is added; and commits are authored as the agent. Nothing is
+before gh's is added; and commits are authored as the agent. A remote
+with a GitHub SSH address (`git@github.com:o/r.git`, as Intrada's is, or
+`ssh://git@github.com/...`) is rewritten to HTTPS, so it too goes through
+gh's helper as the agent; git's SSH is turned off, since it would sign in
+with the owner's SSH key, so any other SSH address fails with a message
+saying so. `GIT_SSH_COMMAND` takes precedence over `GIT_SSH` and
+`core.sshCommand`, and the guard refuses setting or clearing it. A rule in
+the owner's `~/.gitconfig` that rewrites HTTPS to SSH still applies, and
+then fails on the same message rather than signing in as the owner. Nothing is
 printed to standard output, which Claude Code would add to the session's
 context.
 
@@ -759,8 +815,8 @@ back to the owner's login:
 - A setting is missing or unusable: osti writes lines that set a
   placeholder token and then refuse every command with the reason, and
   exits 2 so the notice shows.
-- The safe lines (the placeholder token and the cleared credential
-  helper) are written before the Keychain is asked, so whatever happens
+- The safe lines (the placeholder token, the cleared credential helper
+  and git's SSH turned off) are written before the Keychain is asked, so whatever happens
   after, gh and git fail rather than act as the owner.
 - The lookup fails at start, or gives no answer within 20 seconds (a
   Keychain prompt nobody answers in a background session): osti stops it
@@ -773,7 +829,8 @@ back to the owner's login:
 - The lookup fails later, say the token was removed mid-session: the
   lookup line refuses that command.
 - The file is cut short anywhere: the placeholder token and the cleared
-  helper come first, and gh's helper and the lookup last.
+  helper come first, git's SSH turned off next, and gh's helper and the
+  lookup last.
 
 ### The check behind this
 
@@ -830,8 +887,13 @@ timeout was not tried in a live session either.
   GH_TOKEN`, `read GH_TOKEN`, `security`, `git credential-osxkeychain
   get`), and a merge or ready is refused whatever account asks, but
   code the guard does not read (a script file, python, a gh config folder
-  copied elsewhere) can still get round the identity. Running loops as a
-  separate macOS user would close this; it is a later issue.
+  copied elsewhere) can still get round the identity. The same holds for
+  the identity's git half: code the guard does not read can clear the
+  `GIT_CONFIG_*` slots or `GIT_SSH_COMMAND`, run `security` itself, or use
+  the owner's SSH key through the `ssh` program, a host alias in
+  `~/.ssh/config` or another tool. Running loops as a separate macOS user,
+  issue #18, would close this, and with it the root of the review gaps
+  the guard now refuses by reading commands (issue #19).
 - When Claude Code gives the `SessionStart` hook no `CLAUDE_ENV_FILE`,
   there is nowhere to write, so the session starts as the owner with only
   a notice saying so. The check above found it set in a background

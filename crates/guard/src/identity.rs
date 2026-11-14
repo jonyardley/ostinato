@@ -253,13 +253,13 @@ impl Identity {
     /// lookup. Every one stays valid sh and zsh.
     fn rest_lines(&self) -> Vec<String> {
         vec![
-            format!("osti_guard_gh=$(({SLOT} + 1))"),
+            format!("osti_guard_gh=$(({SLOT} + 3))"),
             format!(
                 "export \"GIT_CONFIG_KEY_$osti_guard_gh=credential.helper\" \
                  \"GIT_CONFIG_VALUE_$osti_guard_gh=\"{}",
                 shell_quote("!gh auth git-credential")
             ),
-            format!("export GIT_CONFIG_COUNT=$(({SLOT} + 2))"),
+            format!("export GIT_CONFIG_COUNT=$(({SLOT} + 4))"),
             format!("export GIT_AUTHOR_NAME={}", shell_quote(&self.name)),
             format!("export GIT_COMMITTER_NAME={}", shell_quote(&self.name)),
             format!("export GIT_AUTHOR_EMAIL={}", shell_quote(&self.email)),
@@ -334,8 +334,11 @@ impl Identity {
 }
 
 /// The lines written before the start-up check, safe on their own: the
-/// placeholder token, and an empty credential helper, which clears every
-/// helper before it (macOS's own `osxkeychain` among them). The helper
+/// placeholder token; an empty credential helper, which clears every
+/// helper before it (macOS's own `osxkeychain` among them); git's SSH
+/// turned off, so the owner's SSH key is never used; and GitHub's SSH
+/// addresses rewritten to HTTPS, so a remote given that way still works,
+/// as the agent. The helper
 /// goes in the slot after any the launcher passed in `GIT_CONFIG_COUNT`,
 /// which is checked to be a plain number before any arithmetic (a leading
 /// zero, which sh reads as octal and git does not, counts as none), and
@@ -352,7 +355,29 @@ fn safe_lines() -> Vec<String> {
             "export \"GIT_CONFIG_KEY_${SLOT}=credential.helper\" \"GIT_CONFIG_VALUE_${SLOT}=\""
         ),
         format!("export GIT_CONFIG_COUNT=$(({SLOT} + 1))"),
+        format!(
+            "export GIT_SSH_COMMAND={}",
+            shell_quote(&format!("echo {} >&2; false", shell_quote(NO_SSH)))
+        ),
+        insteadof_line(1, "git@github.com:"),
+        insteadof_line(2, "ssh://git@github.com/"),
+        format!("export GIT_CONFIG_COUNT=$(({SLOT} + 3))"),
     ]
+}
+
+/// What git says when a session tries SSH, which would sign in with the
+/// owner's SSH key rather than the agent's token.
+const NO_SSH: &str = "osti guard: git over SSH is off in this Ostinato session, since it \
+                      would sign in with the owner key. Use an HTTPS remote.";
+
+/// The line putting a rewrite of the GitHub address `from` to HTTPS in the
+/// slot `offset` after the launcher's, so a remote or a URL given that way
+/// reaches GitHub through gh's helper, as the agent.
+fn insteadof_line(offset: u8, from: &str) -> String {
+    format!(
+        "export \"GIT_CONFIG_KEY_$(({SLOT} + {offset}))=url.https://github.com/.insteadOf\" \
+         \"GIT_CONFIG_VALUE_$(({SLOT} + {offset}))={from}\""
+    )
 }
 
 /// The lines that refuse every later shell command, saying `why`, for a
@@ -591,6 +616,30 @@ mod tests {
             !safe
                 .iter()
                 .any(|l| l.contains("find-generic-password") || l.contains("!gh"))
+        );
+        // GitHub SSH addresses go over HTTPS, and git's SSH is off, from
+        // the safe lines on, so a start that fails never leaves the
+        // owner's SSH key in reach.
+        let safe_at = |needle: &str| safe.iter().position(|l| l.contains(needle));
+        assert!(
+            safe_at("insteadOf\" \"GIT_CONFIG_VALUE_$((osti_guard_slot + 1))=git@github.com:")
+                .is_some()
+        );
+        assert!(safe_at("=ssh://git@github.com/").is_some());
+        assert!(safe_at("export GIT_SSH_COMMAND=").is_some());
+        assert!(
+            safe.iter()
+                .any(|l| l == "export GIT_CONFIG_COUNT=$((osti_guard_slot + 3))")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "osti_guard_gh=$((osti_guard_slot + 3))")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "export GIT_CONFIG_COUNT=$((osti_guard_slot + 4))")
         );
     }
 
