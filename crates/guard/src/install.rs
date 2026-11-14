@@ -262,6 +262,7 @@ fn is_identity_hook(hook: &Json) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::Existing;
     use serde_json::json;
 
     /// A settings value from `json!`, whose keys `serde_json` sorts, so
@@ -272,7 +273,7 @@ mod tests {
 
     /// The `Edit` rules for a plain checkout's git files, and a folder's
     /// with no repository yet.
-    const PLAIN_GIT_RULES: [&str; 11] = [
+    const PLAIN_GIT_RULES: [&str; 15] = [
         "Edit(/.git/config)",
         "Edit(/.git/config.worktree)",
         "Edit(/.git/hooks/**)",
@@ -284,6 +285,10 @@ mod tests {
         "Edit(/.git/modules/*/config.worktree)",
         "Edit(/.git/modules/*/hooks/**)",
         "Edit(/.git/modules/*/commondir)",
+        "Edit(/.git/worktrees/*/modules/*/config)",
+        "Edit(/.git/worktrees/*/modules/*/config.worktree)",
+        "Edit(/.git/worktrees/*/modules/*/hooks/**)",
+        "Edit(/.git/worktrees/*/modules/*/commondir)",
     ];
 
     #[test]
@@ -425,7 +430,11 @@ mod tests {
         let checkout = Checkout::Linked {
             admin: PathBuf::from("/repo/.git/worktrees/wt"),
             common: PathBuf::from("/repo/.git"),
-            admin_folders: vec!["other".to_owned()],
+            existing: Existing {
+                admin_folders: vec!["other".to_owned()],
+                modules: vec!["modules/s".to_owned()],
+            },
+            own_modules: vec!["modules/o".to_owned()],
         };
         let mut settings = j(json!({}));
         add_permissions(&mut settings, &checkout).unwrap();
@@ -439,6 +448,14 @@ mod tests {
                 "Edit(//repo/.git/worktrees/wt/commondir)",
                 "Edit(//repo/.git/worktrees/wt/gitdir)",
                 "Edit(//repo/.git/worktrees/wt/config.worktree)",
+                "Edit(//repo/.git/worktrees/wt/modules/*/config)",
+                "Edit(//repo/.git/worktrees/wt/modules/*/config.worktree)",
+                "Edit(//repo/.git/worktrees/wt/modules/*/hooks/**)",
+                "Edit(//repo/.git/worktrees/wt/modules/*/commondir)",
+                "Edit(//repo/.git/worktrees/wt/modules/o/config)",
+                "Edit(//repo/.git/worktrees/wt/modules/o/config.worktree)",
+                "Edit(//repo/.git/worktrees/wt/modules/o/hooks/**)",
+                "Edit(//repo/.git/worktrees/wt/modules/o/commondir)",
                 "Edit(//repo/.git/config)",
                 "Edit(//repo/.git/config.worktree)",
                 "Edit(//repo/.git/hooks/**)",
@@ -453,6 +470,14 @@ mod tests {
                 "Edit(//repo/.git/modules/*/config.worktree)",
                 "Edit(//repo/.git/modules/*/hooks/**)",
                 "Edit(//repo/.git/modules/*/commondir)",
+                "Edit(//repo/.git/worktrees/*/modules/*/config)",
+                "Edit(//repo/.git/worktrees/*/modules/*/config.worktree)",
+                "Edit(//repo/.git/worktrees/*/modules/*/hooks/**)",
+                "Edit(//repo/.git/worktrees/*/modules/*/commondir)",
+                "Edit(//repo/.git/modules/s/config)",
+                "Edit(//repo/.git/modules/s/config.worktree)",
+                "Edit(//repo/.git/modules/s/hooks/**)",
+                "Edit(//repo/.git/modules/s/commondir)",
             ]
             .map(str::to_owned),
         );
@@ -462,9 +487,7 @@ mod tests {
         );
         // A plain checkout with no linked worktrees, and a folder with no
         // repository yet: the same files, relative to the worktree.
-        let plain = Checkout::Plain {
-            admin_folders: Vec::new(),
-        };
+        let plain = Checkout::Plain(Existing::default());
         for checkout in [plain, Checkout::NoRepository] {
             let mut settings = j(json!({}));
             add_permissions(&mut settings, &checkout).unwrap();

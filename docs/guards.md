@@ -1100,10 +1100,25 @@ checkout with no linked worktrees:
     "./.git/worktrees/<name>/commondir", "./.git/worktrees/<name>/gitdir",
     "./.git/worktrees/<name>/config.worktree",
     "./.git/modules/*/config", "./.git/modules/*/config.worktree",
-    "./.git/modules/*/hooks", "./.git/modules/*/commondir"
+    "./.git/modules/*/hooks", "./.git/modules/*/commondir",
+    "./.git/worktrees/*/modules/*/config",
+    "./.git/worktrees/*/modules/*/config.worktree",
+    "./.git/worktrees/*/modules/*/hooks",
+    "./.git/worktrees/*/modules/*/commondir",
+    "./.git/<submodule>/config", "./.git/<submodule>/config.worktree",
+    "./.git/<submodule>/hooks", "./.git/<submodule>/commondir"
 
 with the three `<name>` entries once for each admin folder under
-`.git/worktrees` at install time, in name order.
+`.git/worktrees` at install time, in name order, and the four
+`<submodule>` entries once for each submodule git folder there at
+install time, at any depth, in path order: `modules/a`,
+`modules/a/modules/b` for a submodule of a submodule,
+`modules/vendor/lib` for a submodule named after its path `vendor/lib`,
+and `worktrees/<name>/modules/<path>` for one a linked worktree
+checked out. A submodule git folder is a folder under `modules` holding
+a `HEAD` file; any other folder there is looked through as part of a
+submodule's name, and a git folder is looked through only for its own
+`modules`.
 
 In a linked git worktree (one whose `.git` is a file, as `git worktree
 add` makes):
@@ -1125,21 +1140,34 @@ add` makes):
     "/<common git dir>/modules/*/config",
     "/<common git dir>/modules/*/config.worktree",
     "/<common git dir>/modules/*/hooks",
-    "/<common git dir>/modules/*/commondir"
+    "/<common git dir>/modules/*/commondir",
+    "/<common git dir>/worktrees/*/modules/*/config",
+    "/<common git dir>/worktrees/*/modules/*/config.worktree",
+    "/<common git dir>/worktrees/*/modules/*/hooks",
+    "/<common git dir>/worktrees/*/modules/*/commondir",
+    "/<common git dir>/<submodule>/config",
+    "/<common git dir>/<submodule>/config.worktree",
+    "/<common git dir>/<submodule>/hooks",
+    "/<common git dir>/<submodule>/commondir"
 
-with the admin folder read from the `.git` file, the common git dir from
-the admin folder's `commondir`, each written as its real, absolute path
-(a leading `/` is the root of the disk in a sandbox path, a folder
-covers all it holds, and a `*` matches any one folder name), and the
-three `<other>` entries once for each other admin folder there at
-install time, in name order. A `.git` file whose git folder has no
-`commondir`, as a submodule's has, or one `git init` or `git clone`
-with `--separate-git-dir` makes, names a git folder that is its own
-common git dir, as git reads it, provided that folder holds a `HEAD`
-file; of its admin files only `gitdir` then comes before its own git
-files, so each path is written once. In a submodule's checkout the
-superproject's own git folder gets no entries: it is outside the
-worktree, so a sandboxed command may not write it anyway, and
+with the same four entries for the worktree's own submodule git folders,
+`/<admin>/modules/*/<file>` and `/<admin>/<submodule>/<file>`, where
+`<admin>` is its admin folder, straight after that folder's three
+files, and with the admin folder read from the `.git` file, the common
+git dir from the admin folder's `commondir`, each written as its real,
+absolute path (a leading `/` is the root of the disk in a sandbox path,
+a folder covers all it holds, and a `*` matches any one folder name),
+and the three `<other>` entries once for each other admin folder there
+at install time, in name order, and the `<submodule>` entries as in a
+plain checkout, other admin folders' included but not the worktree's
+own, which come before. A `.git` file whose git folder has no
+`commondir`, as a submodule's has, or one `git init` or `git clone` with
+`--separate-git-dir` makes, names a git folder that is its own common
+git dir, as git reads it, provided that folder holds a `HEAD` file; of
+its admin files only `gitdir` then comes before its own git files, so
+each path is written once. In a submodule's checkout the superproject's
+own git folder gets no entries: it is outside the worktree, so a
+sandboxed command may not write it anyway, and
 `blockWritesOutsideWorkingDirectories` keeps the file tools off it.
 
 In `permissions.deny` the install writes, after the `Edit` rules for its
@@ -1184,46 +1212,52 @@ sets `"blockWritesOutsideWorkingDirectories": true`.
   what those give; they are written so the block holds on its own.
 - The git entries close a way out found in the second review. Claude
   Code lets a sandboxed command in a linked worktree write the main
-  repository's shared `.git` (it denies `hooks` and `config` there,
-  and, as the live check below found, other worktrees' admin folders
-  and new folders under `worktrees`, but not `commondir` or the rest). Without these entries a command could rewrite the worktree's
-  `.git` file, or `commondir` in its admin folder, to point git at a
-  config holding `core.fsmonitor`, and the owner's next `git status` in
-  that worktree, outside the sandbox, would run it. Git reads
-  `commondir` in any git folder, a plain `.git` and the common git dir
-  included, so a `commondir` planted there would do the same; it is
-  denied in both, and a deny on a path that does not exist yet stops
-  its being made. Another worktree's admin files are read by git in
-  that worktree, so they are denied for every admin folder by a pattern,
-  `worktrees/*/<file>`, which covers admin folders added after the
-  install too, and by name for each admin folder there at install time,
-  since the sandbox lets a folder a `*` matches be renamed aside but
-  refuses renaming one that holds a literal denied path (both shown
-  live on test entries, see "What it blocks"). A submodule's git folder,
-  `modules/<name>`, holds its own config, hooks and `commondir`, and the
-  owner's `git status` in the repository looks into each submodule and
-  reads them, so they are denied by a pattern, `modules/*/<file>`. The
-  named admin folder entries and the submodule entries were not tried
-  live; that they hold is inferred from those test entries. Claude Code's sandboxing page ("Protected paths" and
-  "Filesystem isolation") says it already denies writes to `config` and
-  `hooks` in the working folder's `.git`, and in a linked worktree's
-  shared `.git`; the install names them anyway, with `config.worktree`,
-  so the block holds on its own. The admin folder and the git folder as
-  a whole are not denied, nor `./.git` in a plain checkout: git writes
-  HEAD, the index, refs, objects and logs there on every commit. A
-  `.git` file that names no folder, a `commondir` that names none or
-  cannot be looked at, a `.git` that is a symbolic link or neither file
-  nor folder, a `.git` that cannot be looked at, and an admin or common
-  path holding a character a rule would read as a pattern or an escape
-  (`*?[]{}()\`), a folder named by the `.git` file that has no
-  `commondir` and no `HEAD` file (so is no git folder), and a
-  `worktrees` folder that cannot be listed or holds a symbolic link or an
-  admin folder whose name holds such a character, each fail the install,
-  since skipping the entries would leave the way open. The message names
-  the file or folder at fault, once: the `.git` file for a fault in it,
-  `commondir` for a fault there, the folder for the rest. The unit test
-  for an admin folder that cannot be searched assumes the tests do not
-  run as root, who could search it.
+  repository's shared `.git` (it denies `hooks` and `config` there, and,
+  as the live check below found, other worktrees' admin folders and new
+  folders under `worktrees`, but not `commondir` or the rest). Without
+  these entries a command could rewrite the worktree's `.git` file, or
+  `commondir` in its admin folder, to point git at a config holding
+  `core.fsmonitor`, and the owner's next `git status` in that worktree,
+  outside the sandbox, would run it. Git reads `commondir` in any git
+  folder, a plain `.git` and the common git dir included, so a
+  `commondir` planted there would do the same; it is denied in both, and
+  a deny on a path that does not exist yet stops its being made. Another
+  worktree's admin files are read by git in that worktree, so they are
+  denied for every admin folder by a pattern, `worktrees/*/<file>`,
+  which covers admin folders added after the install too, and by name
+  for each admin folder there at install time, since the sandbox lets a
+  folder a `*` matches be renamed aside but refuses renaming one that
+  holds a literal denied path (both shown live on test entries, see
+  "What it blocks"). A submodule's git folder, `modules/<name>`, holds
+  its own config, hooks and `commondir`, and the owner's `git status` in
+  the repository looks into each submodule and reads them, so they are
+  denied by a pattern, `modules/*/<file>`, in the repository's git
+  folder and in every admin folder, and by path for each submodule git
+  folder there at install time, at any depth, which also stops it or a
+  folder holding it being renamed aside. The named admin folder entries
+  and the submodule entries were not tried live; that they hold is
+  inferred from those test entries. Claude Code's sandboxing page
+  ("Protected paths" and "Filesystem isolation") says it already denies
+  writes to `config` and `hooks` in the working folder's `.git`, and in
+  a linked worktree's shared `.git`; the install names them anyway, with
+  `config.worktree`, so the block holds on its own. The admin folder and
+  the git folder as a whole are not denied, nor `./.git` in a plain
+  checkout: git writes HEAD, the index, refs, objects and logs there on
+  every commit. A `.git` file that names no folder, a `commondir` that
+  names none or cannot be looked at, a `.git` that is a symbolic link or
+  neither file nor folder, a `.git` that cannot be looked at, and an
+  admin or common path holding a character a rule would read as a
+  pattern or an escape (`*?[]{}()\`), a folder named by the `.git` file
+  that has no `commondir` and no `HEAD` file (so is no git folder), and
+  a `worktrees` or `modules` folder, or a folder looked through under
+  `modules`, that is a symbolic link, cannot be listed, or holds a
+  symbolic link or a folder whose name holds such a character, and a
+  folder more than 32 folders below a `modules` folder, each fail the
+  install, since skipping the entries would leave the way open. The
+  message names the file or folder at fault, once: the `.git` file for a
+  fault in it, `commondir` for a fault there, the folder for the rest.
+  The unit test for an admin folder that cannot be searched assumes the
+  tests do not run as root, who could search it.
 - `blockWritesOutsideWorkingDirectories` makes the Write, Edit and
   NotebookEdit tools, which run outside the sandbox, refuse any path
   outside the session's working folders in every permission mode,
@@ -1460,14 +1494,17 @@ after.
   named as well, which closes it for them. A linked worktree is not open
   to this: Claude Code already refuses its commands any write in other
   admin folders.
-- A submodule's git folder has only the pattern `modules/*/<file>`, so
-  it is open to the same move: renamed aside, its config rewritten, and
-  renamed back. The install names no submodule folder.
-- Nested submodules are not covered: a `*` matches one folder name, so
-  `modules/a/modules/b/config` is open, as is the admin folder of a
-  linked worktree of a submodule.
-- The named entries for an admin folder stay in the file after its
-  worktree is removed, as other entries an earlier install wrote do.
+- A submodule git folder made after the install has only the one level
+  patterns, `modules/*/<file>` and `worktrees/*/modules/*/<file>`, until
+  the install runs again. So one directly under `modules` can be
+  renamed aside, its config rewritten, and renamed back, as an admin
+  folder added later can; one deeper, a submodule of a submodule
+  (`modules/a/modules/b`) or one named after a path with a slash
+  (`modules/vendor/lib`), is not covered at all.
+- Admin folders of a submodule's own linked worktrees
+  (`modules/<name>/worktrees/<other>`) get no entries.
+- The named entries for an admin folder or a submodule stay in the file
+  after it is removed, as other entries an earlier install wrote do.
 - Renaming `.git` in a plain checkout (`mv .git .git.old`, then
   rewriting `.git.old/config` and renaming it back) was not checked
   live. A literal entry's folder could not be renamed in the live check

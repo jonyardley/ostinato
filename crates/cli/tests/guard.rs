@@ -567,6 +567,10 @@ fn deny_rules() -> serde_json::Value {
                 "Edit(/.git/modules/*/config.worktree)",
                 "Edit(/.git/modules/*/hooks/**)",
                 "Edit(/.git/modules/*/commondir)",
+                "Edit(/.git/worktrees/*/modules/*/config)",
+                "Edit(/.git/worktrees/*/modules/*/config.worktree)",
+                "Edit(/.git/worktrees/*/modules/*/hooks/**)",
+                "Edit(/.git/worktrees/*/modules/*/commondir)",
             ]
             .map(serde_json::Value::from),
         );
@@ -650,7 +654,11 @@ fn sandbox_block() -> serde_json::Value {
                 "./.git/modules/*/config",
                 "./.git/modules/*/config.worktree",
                 "./.git/modules/*/hooks",
-                "./.git/modules/*/commondir"
+                "./.git/modules/*/commondir",
+                "./.git/worktrees/*/modules/*/config",
+                "./.git/worktrees/*/modules/*/config.worktree",
+                "./.git/worktrees/*/modules/*/hooks",
+                "./.git/worktrees/*/modules/*/commondir"
             ]
         },
         "network": {
@@ -665,9 +673,14 @@ fn sandbox_block() -> serde_json::Value {
 
 /// The `denyWrite` entries an install writes for a repository's own git
 /// folder, `git_dir` (`./.git`, or an absolute path), with the admin
-/// folders under it named in `admin_folders`, and the matching `Edit`
-/// rules, in order.
-fn git_dir_entries(git_dir: &str, admin_folders: &[&str]) -> (Vec<String>, Vec<String>) {
+/// folders under it named in `admin_folders` and the submodule git folders
+/// in `modules` (relative to `git_dir`), and the matching `Edit` rules, in
+/// order.
+fn git_dir_entries(
+    git_dir: &str,
+    admin_folders: &[&str],
+    modules: &[&str],
+) -> (Vec<String>, Vec<String>) {
     let own = ["config", "config.worktree", "hooks", "commondir"];
     let mut paths: Vec<String> = own.iter().map(|f| format!("{git_dir}/{f}")).collect();
     for folder in std::iter::once("*").chain(admin_folders.iter().copied()) {
@@ -675,7 +688,10 @@ fn git_dir_entries(git_dir: &str, admin_folders: &[&str]) -> (Vec<String>, Vec<S
             paths.push(format!("{git_dir}/worktrees/{folder}/{file}"));
         }
     }
-    paths.extend(own.iter().map(|f| format!("{git_dir}/modules/*/{f}")));
+    let globs = ["modules/*", "worktrees/*/modules/*"];
+    for folder in globs.iter().chain(modules) {
+        paths.extend(own.iter().map(|f| format!("{git_dir}/{folder}/{f}")));
+    }
     let rules = paths.iter().map(|path| edit_rule(path)).collect();
     (paths, rules)
 }
@@ -770,6 +786,38 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
             "start",
         ],
     )?;
+    // A submodule at a path holding a slash, whose git folder git keeps at
+    // .git/modules/vendor/lib, below the one-level pattern.
+    let lib = dir.join("lib");
+    std::fs::create_dir_all(&lib)?;
+    git(&lib, &["init", "-q"])?;
+    git(
+        &lib,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "start",
+        ],
+    )?;
+    git(
+        &main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &lib.to_string_lossy(),
+            "vendor/lib",
+        ],
+    )?;
+    assert!(main.join(".git/modules/vendor/lib/HEAD").is_file());
     let wt = dir.join("wt");
     git(
         &main,
@@ -789,7 +837,7 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
     let mut rules = base_deny_rules().as_array().ok_or("no rules")?.clone();
     // Its own admin folder's files once, then the common git dir's, with
     // wt2's admin folder named as well as matched, and not its own.
-    let (paths, edits) = git_dir_entries(&common, &["wt2"]);
+    let (paths, edits) = git_dir_entries(&common, &["wt2"], &["modules/vendor/lib"]);
     if let Some(list) = want.as_array_mut() {
         list.push("./.git".into());
         rules.push("Edit(/.git)".into());
@@ -797,6 +845,11 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
             list.push(format!("{admin}/{file}").into());
             // Two slashes: an absolute path in a permission rule.
             rules.push(format!("Edit(/{admin}/{file})").into());
+        }
+        // Its own submodules' git folders, by pattern: it has none yet.
+        for file in ["config", "config.worktree", "hooks", "commondir"] {
+            list.push(format!("{admin}/modules/*/{file}").into());
+            rules.push(edit_rule(&format!("{admin}/modules/*/{file}")).into());
         }
         list.extend(paths.into_iter().map(serde_json::Value::from));
         rules.extend(edits.into_iter().map(serde_json::Value::from));
@@ -821,7 +874,7 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
     // with no repository, with each linked worktree's admin folder named
     // as well.
     let settings = install_plain(&main)?;
-    let (paths, edits) = git_dir_entries("./.git", &["wt", "wt2"]);
+    let (paths, edits) = git_dir_entries("./.git", &["wt", "wt2"], &["modules/vendor/lib"]);
     let mut want = base_deny_write();
     let mut rules = base_deny_rules();
     if let (Some(list), Some(rule_list)) = (want.as_array_mut(), rules.as_array_mut()) {
@@ -830,12 +883,11 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
     }
     assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], want);
     assert_eq!(settings["permissions"]["deny"], rules);
-    assert!(
-        settings["permissions"]["deny"]
-            .as_array()
-            .ok_or("no deny")?
-            .contains(&"Edit(/.git/worktrees/wt2/gitdir)".into())
-    );
+    let deny = settings["permissions"]["deny"]
+        .as_array()
+        .ok_or("no deny")?;
+    assert!(deny.contains(&"Edit(/.git/worktrees/wt2/gitdir)".into()));
+    assert!(deny.contains(&"Edit(/.git/modules/vendor/lib/hooks/**)".into()));
 
     // A git folder with no commondir, as `git init --separate-git-dir`
     // makes here, is its own common git dir; it has a HEAD file.
@@ -857,7 +909,7 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
     let git_dir = git_dir.to_string_lossy();
     // The .git file, then of the folder's admin files only gitdir, since
     // it is the common git dir too, then its own git files: each once.
-    let (paths, edits) = git_dir_entries(&git_dir, &[]);
+    let (paths, edits) = git_dir_entries(&git_dir, &[], &[]);
     let mut want = base_deny_write();
     let mut rules = base_deny_rules();
     if let (Some(list), Some(rule_list)) = (want.as_array_mut(), rules.as_array_mut()) {
