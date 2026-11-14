@@ -60,11 +60,40 @@ pub fn marker_branches(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// A name a marker line cannot hold as a branch of its own: empty, or with
+/// whitespace, a line break or another control character in it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} is not a branch name: it must be one word, with no spaces or line breaks")]
+pub struct BadBranchName(pub String);
+
+/// Checks that `name` can stand in a `default_branch=<name>` line and be
+/// read back as the same branch: not empty, with no whitespace and no
+/// control characters.
+///
+/// # Errors
+///
+/// [`BadBranchName`] when it cannot.
+pub fn check_branch_name(name: &str) -> Result<(), BadBranchName> {
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(BadBranchName(name.to_owned()));
+    }
+    Ok(())
+}
+
 /// Adds a `default_branch=<name>` line to a marker's bytes for each of
 /// `names` it does not already name, keeping every byte already there and
 /// ending the last line first if it has no line break. Returns whether
 /// anything was added.
-pub fn add_default_branches(bytes: &mut Vec<u8>, names: &[String]) -> bool {
+///
+/// # Errors
+///
+/// [`BadBranchName`] for the first of `names` that [`check_branch_name`]
+/// refuses. Every name is checked before anything is added, so `bytes` is
+/// left as it was.
+pub fn add_default_branches(bytes: &mut Vec<u8>, names: &[String]) -> Result<bool, BadBranchName> {
+    for name in names {
+        check_branch_name(name)?;
+    }
     let mut known = marker_branches(bytes);
     let mut added = false;
     for name in names {
@@ -78,7 +107,7 @@ pub fn add_default_branches(bytes: &mut Vec<u8>, names: &[String]) -> bool {
         known.push(name.clone());
         added = true;
     }
-    added
+    Ok(added)
 }
 
 /// The home folder the marker search stops below: `HOME`, when it is set
@@ -513,18 +542,43 @@ mod tests {
         // Kept byte for byte; only what is missing is added, after a line
         // break.
         let mut bytes = b"# \xff\ndefault_branch=trunk".to_vec();
-        assert!(add_default_branches(
-            &mut bytes,
-            &["trunk".to_owned(), "next".to_owned(), "next".to_owned()]
-        ));
+        assert!(
+            add_default_branches(
+                &mut bytes,
+                &["trunk".to_owned(), "next".to_owned(), "next".to_owned()]
+            )
+            .unwrap()
+        );
         assert_eq!(
             bytes,
             b"# \xff\ndefault_branch=trunk\ndefault_branch=next\n"
         );
-        assert!(!add_default_branches(&mut bytes, &["next".to_owned()]));
+        assert!(!add_default_branches(&mut bytes, &["next".to_owned()]).unwrap());
         let mut empty = Vec::new();
-        assert!(!add_default_branches(&mut empty, &[]));
+        assert!(!add_default_branches(&mut empty, &[]).unwrap());
         assert_eq!(empty, b"");
+    }
+
+    #[test]
+    fn a_name_the_marker_cannot_hold_is_refused_before_anything_is_added() {
+        for bad in ["", "a b", "a\nb", "a\tb", "a\rb", "a\u{7}b", "a\u{a0}b"] {
+            assert!(check_branch_name(bad).is_err(), "{bad:?}");
+            let mut bytes = b"default_branch=trunk\n".to_vec();
+            let names = ["next".to_owned(), bad.to_owned()];
+            assert_eq!(
+                add_default_branches(&mut bytes, &names),
+                Err(BadBranchName(bad.to_owned()))
+            );
+            assert_eq!(bytes, b"default_branch=trunk\n", "{bad:?}");
+        }
+        for good in ["main", "trunk", "release/1.2", "feature-x"] {
+            assert_eq!(check_branch_name(good), Ok(()));
+        }
+        assert_eq!(
+            BadBranchName("a b".to_owned()).to_string(),
+            "\"a b\" is not a branch name: it must be one word, with no spaces or \
+             line breaks"
+        );
     }
 
     #[test]

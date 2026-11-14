@@ -29,7 +29,8 @@ pub fn run(args: &GuardArgs) -> CmdResult {
             force,
         }) => {
             for name in default_branches {
-                check_branch_name(name)?;
+                ostinato_guard::check_branch_name(name)
+                    .map_err(|err| format!("--default-branch {err}"))?;
             }
             let osti = osti_for_hook(*force)?;
             // The marker is read and its new text built before anything is
@@ -85,18 +86,6 @@ fn osti_for_hook(force: bool) -> Result<PathBuf, String> {
                 this.display()
             )
         })
-}
-
-/// Refuses a branch name the marker could not hold as one line, before
-/// anything is written.
-fn check_branch_name(name: &str) -> Result<(), String> {
-    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!(
-            "--default-branch {name:?} is not a branch name: it must be one \
-             word, with no spaces or line breaks"
-        ));
-    }
-    Ok(())
 }
 
 /// A marker file, or a folder that might hold one, that could not be
@@ -190,11 +179,20 @@ fn marker_with_branches(
             ostinato_guard::add_default_branches(
                 &mut seeded,
                 &ostinato_guard::marker_branches(&seed),
-            );
+            )
+            .map_err(|_| {
+                MarkerError::wrong(
+                    &above,
+                    "names a default branch a new marker line could not hold",
+                )
+            })?;
         }
         seeded
     };
-    if !ostinato_guard::add_default_branches(&mut bytes, names) {
+    // The names were checked before anything else; this cannot fail.
+    let added = ostinato_guard::add_default_branches(&mut bytes, names)
+        .map_err(|_| MarkerError::wrong(&marker, "a --default-branch name is not a branch name"))?;
+    if !added {
         return Ok(None);
     }
     check_partial(&folder.join(PARTIAL))?;

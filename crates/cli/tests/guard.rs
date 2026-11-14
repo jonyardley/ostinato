@@ -1381,6 +1381,18 @@ fn install_seeds_only_the_branch_lines_from_a_marker_above() -> TestResult {
     assert_ne!(code(&out), Some(0));
     assert!(String::from_utf8(out.stderr)?.contains("not a plain file"));
     assert!(!worktree.join(".claude").exists());
+
+    // A marker above naming a branch a line of its own could not hold
+    // (the guard reads `a\tb` as one name) fails the install, with
+    // nothing written, rather than dropping the branch.
+    std::fs::remove_file(&above)?;
+    std::fs::write(&above, "default_branch=a\tb\n")?;
+    let worktree = dir.join("u");
+    std::fs::create_dir_all(&worktree)?;
+    let out = install_branch(&dir, &worktree.to_string_lossy(), "stable")?;
+    assert_ne!(code(&out), Some(0));
+    assert!(String::from_utf8(out.stderr)?.contains("names a default branch"));
+    assert!(!worktree.join(".claude").exists());
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -1394,6 +1406,9 @@ fn a_session_cannot_repoint_its_own_hook() -> TestResult {
         "env OSTINATO_GUARD_OSTI=/tmp/o osti guard install --worktree .",
         "export OSTINATO_GUARD_OSTI=/tmp/o",
         "cargo run -p ostinato-cli -- guard install --worktree .",
+        "cargo run -p ostinato-cli -- $'guard' install --worktree . --force",
+        "echo guard install | xargs -I{} /tmp/o {}",
+        "((echo \\(; osti guard install --worktree . --force; echo \\)))",
         "echo '{}' > .claude/settings.local.json",
     ] {
         let out = hook(command, &dir, true)?;

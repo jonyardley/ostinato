@@ -23,9 +23,40 @@ pub struct Word {
     /// Whether an unquoted `[` stood in the word: a pattern, unless the word
     /// is the test command `[` or `[[` itself.
     bracket: bool,
+    /// What stood in the word besides plain characters and single quotes.
+    quoting: Quoting,
+    /// Where the word stands in the command, as character offsets, when
+    /// the reader read it from the command itself (not from inside
+    /// backticks, which it reads from a copy).
+    pub(crate) span: Option<(usize, usize)>,
+}
+
+/// What stood in a word besides plain characters and single quotes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Quoting {
+    /// Nothing: the word is text the shell cannot read as anything else.
+    #[default]
+    Literal,
+    /// A double quote, a `$`, a backslash or a backtick.
+    Active,
+    /// ANSI-C or locale quoting (`$'...'`, `$"..."`), whose text the
+    /// reader leaves out.
+    Ansi,
 }
 
 impl Word {
+    /// Whether anything but plain characters and single quotes stood in
+    /// the word: a double quote, a `$`, a backslash or a backtick.
+    pub(crate) fn active(&self) -> bool {
+        self.quoting != Quoting::Literal
+    }
+
+    /// Whether ANSI-C or locale quoting (`$'...'`, `$"..."`) stood in the
+    /// word, whose text the reader leaves out.
+    pub(crate) fn ansi(&self) -> bool {
+        self.quoting == Quoting::Ansi
+    }
+
     /// The last part of the word as a path, lowercased: `/usr/bin/gh` is
     /// `gh`.
     #[must_use]
@@ -135,6 +166,9 @@ struct Reader<'a> {
     cases: usize,
     /// Whether a `case` pattern, ended by `)`, comes next.
     want_pattern: bool,
+    /// Whether `src` is the command itself, so offsets in it are offsets
+    /// in the command; false inside backticks.
+    spanned: bool,
 }
 
 /// Where a word stops when it is the target of a redirection.
@@ -155,6 +189,7 @@ impl<'a> Reader<'a> {
             heredocs: Vec::new(),
             cases: 0,
             want_pattern: false,
+            spanned: true,
         }
     }
 
@@ -166,7 +201,9 @@ impl<'a> Reader<'a> {
                 "substitutions or subshells nested more than {MAX_DEPTH} deep"
             )));
         }
-        Ok(Self::new(src, true, depth))
+        let mut inner = Self::new(src, true, depth);
+        inner.spanned = self.spanned;
+        Ok(inner)
     }
 
     fn peek(&self, ahead: usize) -> Option<char> {
@@ -244,7 +281,7 @@ impl<'a> Reader<'a> {
                     if word.is_none()
                         && self.peek(1) == Some('(')
                         && cmd.words.iter().all(|w| OPENERS.contains(&w.text.as_str()))
-                        && let Some(end) = self.arith_end(self.i + 2)
+                        && let Some(end) = self.arith_end(self.i + 2)?
                     {
                         self.i += 2;
                         self.arith(parsed, end)?;
@@ -274,8 +311,15 @@ impl<'a> Reader<'a> {
                     return Err(Syntax::new("an unmatched )"));
                 }
                 _ => {
-                    let current = word.get_or_insert_with(Word::default);
+                    let start = self.spanned.then_some((self.i, self.i));
+                    let current = word.get_or_insert_with(|| Word {
+                        span: start,
+                        ..Word::default()
+                    });
                     self.word_part(parsed, current)?;
+                    if let Some(span) = current.span.as_mut() {
+                        span.1 = self.i;
+                    }
                 }
             }
         }
@@ -325,23 +369,36 @@ impl<'a> Reader<'a> {
     /// ends: the index past its closing `))`. `None` when the parentheses
     /// close another way, as in `((cmd) )`, which is two subshells.
     ///
-    /// Quotes are not skipped: zsh runs `((echo ')'; cmd; echo '('))` as
-    /// nested subshells, the quotes inside them, so a `)` in quotes counts
-    /// here as it does there. Arithmetic with a quoted parenthesis in it is
-    /// then read as subshells, which refuses more, never less.
-    fn arith_end(&self, from: usize) -> Option<usize> {
+    /// # Errors
+    ///
+    /// [`Syntax`] when a quote, a backslash or a backtick comes before that
+    /// is decided. bash skips quotes and escapes when it looks for the
+    /// closing `))`, and expands a `$(...)` held in single quotes there;
+    /// zsh counts a quoted or escaped `)`, and runs `((echo ')'; cmd; echo
+    /// '('))` and `((echo \(; cmd; echo \)))` as nested subshells. The two
+    /// read such a line differently, so neither reading can be trusted.
+    fn arith_end(&self, from: usize) -> Result<Option<usize>, Syntax> {
         let mut depth = 0_usize;
         let mut at = from;
         while let Some(&c) = self.src.get(at) {
             match c {
                 '(' => depth += 1,
                 ')' if depth > 0 => depth -= 1,
-                ')' => return (self.src.get(at + 1) == Some(&')')).then_some(at + 2),
+                ')' => return Ok((self.src.get(at + 1) == Some(&')')).then_some(at + 2)),
+                '\'' | '"' | '\\' | '`' => {
+                    return Err(Syntax::new(
+                        "a quote, backslash or backtick inside `((...))` or \
+                         `$((...))`, which bash reads as arithmetic and zsh can \
+                         read as nested subshells, so what runs cannot be told. \
+                         Take the quotes out of the arithmetic, or use [ ... ] \
+                         for a test",
+                    ));
+                }
                 _ => {}
             }
             at += 1;
         }
-        None
+        Ok(None)
     }
 
     /// Reads arithmetic up to `end`. Its parentheses only group, but a
@@ -489,6 +546,9 @@ impl<'a> Reader<'a> {
         let Some(c) = self.peek(0) else {
             return Ok(());
         };
+        if matches!(c, '\\' | '"' | '$' | '`') && word.quoting == Quoting::Literal {
+            word.quoting = Quoting::Active;
+        }
         match c {
             '\\' => {
                 let next = self.peek(1);
@@ -563,7 +623,7 @@ impl<'a> Reader<'a> {
             Some('(') => {
                 word.dynamic = true;
                 if self.peek(2) == Some('(')
-                    && let Some(end) = self.arith_end(self.i + 3)
+                    && let Some(end) = self.arith_end(self.i + 3)?
                 {
                     self.i += 3;
                     return self.arith(parsed, end);
@@ -613,6 +673,7 @@ impl<'a> Reader<'a> {
             Some('\'') if !quoted => {
                 // ANSI-C quoting can spell anything.
                 word.dynamic = true;
+                word.quoting = Quoting::Ansi;
                 self.i += 2;
                 loop {
                     let Some(ch) = self.peek(0) else {
@@ -628,6 +689,7 @@ impl<'a> Reader<'a> {
                 // bash's locale quoting, `$"..."`, translates its text, so
                 // the shell may run something other than what is written.
                 word.dynamic = true;
+                word.quoting = Quoting::Ansi;
                 self.i += 2;
                 self.double_quoted(parsed, word)
             }
@@ -676,7 +738,9 @@ impl<'a> Reader<'a> {
             inner.push(c);
         }
         let chars: Vec<char> = inner.chars().collect();
-        self.deeper(&chars)?.run(parsed, None)
+        let mut reader = self.deeper(&chars)?;
+        reader.spanned = false;
+        reader.run(parsed, None)
     }
 
     /// Reads a redirection and its target, which is not a word of the
@@ -1008,23 +1072,31 @@ mod tests {
 
     #[test]
     fn a_quoted_parenthesis_does_not_close_arithmetic() {
-        // zsh runs these as nested subshells, the quotes inside them, so
-        // the gh in the middle is a command.
+        // zsh runs some of these as nested subshells, the quotes or escapes
+        // inside them, while bash skips the quotes, reads arithmetic and
+        // runs the substitution inside it. The two disagree, so a quote, a
+        // backslash or a backtick inside `((` or `$((` cannot be read.
         for command in [
             "((echo ')'; gh pr ready 14; echo '('))",
             "echo $((echo ')'; gh pr ready 14; echo '('))",
             "((echo \")\"; gh pr ready 14; echo \"(\"))",
+            "(( '))' + $(git send-pack ../r feature:main) + 0 )); echo \\'",
+            "(( \"))\" + $(git send-pack ../r feature:main) + 0 )); echo \\\"",
+            "echo $(( '))' + $(git send-pack ../r feature:main) + 0 )) \\'",
+            "(( echo ')' '$(git send-pack ../r feature:main)' ))",
+            "((echo \\(; git send-pack ../r feature:main; echo \\)))",
+            "if ((echo \\(; git send-pack ../r feature:main; echo \\))); then :; fi",
+            "echo $((echo \\(; git send-pack ../r feature:main; echo \\)))",
+            "((true \\(); git send-pack ../r feature:main; (true \\)))",
+            "(( `echo 1` + 1 ))",
+            "echo $(( \"$n\" + 1 ))",
         ] {
-            let parsed = parse(command).unwrap();
-            assert!(
-                parsed
-                    .commands
-                    .iter()
-                    .any(|c| c.words.first().is_some_and(|w| w.text == "gh")),
-                "{command}"
-            );
-            assert!(!parsed.indirect.is_empty(), "{command}");
+            assert!(parse(command).is_err(), "{command}");
         }
+        // Parentheses that close as subshells before any quote are read as
+        // subshells, quotes and all.
+        let parsed = parse("((cd x) ; echo ')')").unwrap();
+        assert_eq!(parsed.indirect, ["a subshell", "a subshell"]);
         // Arithmetic with no quotes in it is still arithmetic.
         for command in [
             "for ((i=0; i<3; i++)); do echo $i; done",
@@ -1034,6 +1106,51 @@ mod tests {
             let parsed = parse(command).unwrap();
             assert!(parsed.indirect.is_empty(), "{command}");
         }
+    }
+
+    #[test]
+    fn words_know_where_they_stand_and_what_stood_in_them() {
+        let command = "git commit -m 'a ((' \"b\" c\\d $'e' x=$\"f\" g*";
+        let parsed = parse(command).unwrap();
+        let words = &parsed.commands[0].words;
+        let raw: Vec<String> = words
+            .iter()
+            .map(|w| {
+                let (from, to) = w.span.unwrap();
+                command.chars().skip(from).take(to - from).collect()
+            })
+            .collect();
+        assert_eq!(
+            raw,
+            [
+                "git", "commit", "-m", "'a (('", "\"b\"", "c\\d", "$'e'", "x=$\"f\"", "g*"
+            ]
+        );
+        let active: Vec<bool> = words.iter().map(Word::active).collect();
+        assert_eq!(
+            active,
+            [false, false, false, false, true, true, true, true, false]
+        );
+        let ansi: Vec<bool> = words.iter().map(Word::ansi).collect();
+        assert_eq!(
+            ansi,
+            [false, false, false, false, false, false, true, true, false]
+        );
+        // Inside backticks the reader reads a copy, so no offsets.
+        let parsed = parse("echo `git log x`").unwrap();
+        assert!(
+            parsed
+                .commands
+                .iter()
+                .filter(|c| c.nested)
+                .flat_map(|c| &c.words)
+                .all(|w| w.span.is_none())
+        );
+        // Inside `$(...)` the offsets are the command's own.
+        let command = "echo $(git log 'y')";
+        let parsed = parse(command).unwrap();
+        let (from, to) = parsed.commands[0].words[2].span.unwrap();
+        assert_eq!(command.get(from..to), Some("'y'"));
     }
 
     #[test]
