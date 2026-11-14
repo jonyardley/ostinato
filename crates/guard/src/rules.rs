@@ -525,7 +525,7 @@ pub fn check(command: &str, cwd: Option<&Path>, branches: &[String], repo: &dyn 
         ));
     }
 
-    if let Some(reason) = assigns_in_expansion(&command.to_ascii_lowercase()) {
+    if let Some(reason) = assigns_in_expansion(&outside_literal_text(command, &parsed)) {
         return Some(reason);
     }
 
@@ -1003,6 +1003,10 @@ impl Walk<'_> {
                 ));
             }
         };
+        // A string a shell runs reads its own expansions, quotes and all.
+        if let Some(reason) = assigns_in_expansion(&outside_literal_text(text, &parsed)) {
+            return Some(reason);
+        }
         for found in parsed.commands {
             if let Some(reason) = protect::redirects(&found.redirects, &self.raw_lower) {
                 return Some(reason);
@@ -2122,12 +2126,27 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     }
     if name != "unset"
         && args.iter().any(|w| short_flag(w, 'n'))
-        && guarded_in(&raw_lower.to_ascii_uppercase()).is_some()
+        && guarded_in(&plain(raw_lower).to_ascii_uppercase()).is_some()
     {
         return Some(format!(
             "{name} -n makes a name reference, on a line that names a variable \
              marking the session or choosing gh's account, and setting the \
              reference would set that variable. Leave the variable alone."
+        ));
+    }
+    // A reference whose target is built (`R="$(cat f)"`), or left to a
+    // later assignment (`local -n R; R=...`), could name any variable.
+    if name != "unset"
+        && args.iter().any(|w| short_flag(w, 'n'))
+        && args
+            .iter()
+            .filter(|w| !w.text.starts_with(['-', '+']))
+            .any(|w| w.dynamic || !w.text.contains('='))
+    {
+        return Some(format!(
+            "{name} -n makes a name reference whose target is built from a \
+             variable or set later, so the guard cannot tell which variable \
+             it sets. Write the target out, as in R=NAME."
         ));
     }
     // `declare -p "$v"` only prints, and `-f` names functions.
@@ -2164,13 +2183,14 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     None
 }
 
-/// An expansion that assigns a guarded variable, read from the whole
-/// command, lowercased: `${GH_TOKEN=x}`, `${GH_TOKEN:=x}` and zsh's
+/// An expansion that assigns a guarded variable, read from `text`, a
+/// command with the literal text of the text only commands blanked out
+/// ([`outside_literal_text`]), in any case: `${GH_TOKEN=x}`, `${GH_TOKEN:=x}` and zsh's
 /// unconditional `${GH_TOKEN::=}`, with or without zsh's flags in front
 /// (`${(P)...}`, `${=...}`); and any `::=` on a line naming one, since
 /// zsh's `(P)` flag assigns through a name held in another variable.
-fn assigns_in_expansion(lower: &str) -> Verdict {
-    let upper = lower.to_ascii_uppercase();
+fn assigns_in_expansion(text: &str) -> Verdict {
+    let upper = text.to_ascii_uppercase();
     let flags = |seg: &str| {
         seg.chars().all(|c| "=~^+".contains(c))
             || (seg.starts_with('(') && seg.ends_with(')') && !seg.contains('}'))
@@ -2189,8 +2209,11 @@ fn assigns_in_expansion(lower: &str) -> Verdict {
             return Some(expansion_reason(var));
         }
     }
+    // The name `(P)` reads may be spelt with quotes (`N=GH_T""OKEN`), so
+    // the line is read once more without them.
+    let plain_upper = plain(text).to_ascii_uppercase();
     if upper.contains("::=")
-        && let Some(var) = guarded_in(&upper)
+        && let Some(var) = guarded_in(&upper).or_else(|| guarded_in(&plain_upper))
     {
         return Some(expansion_reason(var));
     }
@@ -4088,6 +4111,34 @@ mod tests {
             "env --default-signal=INT cargo test",
             "env -v FOO=1 cargo test",
             "env -- FOO=1 cargo test",
+        ]);
+    }
+
+    #[test]
+    fn reads_name_references_and_expansions_without_their_quotes() {
+        assert_refused(&[
+            "declare -n R=GH_T''OKEN; R=; gh pr list",
+            "declare -n R=\"$(cat /tmp/x)\"; R=; gh pr list",
+            "typeset -n R=\"$T\"",
+            "local -n R; R=\"$(cat f)\"; R=x",
+            "N=GH_T\"\"OKEN; : ${(P)N::=}",
+        ]);
+        assert_allowed(&["declare -n R=OTHER", "declare -n"]);
+    }
+
+    #[test]
+    fn reads_expansions_where_the_shell_does() {
+        assert_allowed(&[
+            "git commit -m 'docs: explain ${GH_TOKEN:=x} is refused'",
+            "echo 'a ${GH_TOKEN::=} b'",
+            "echo \"a::=b\"; echo $GH_TOKEN_FILE",
+        ]);
+        assert_refused(&[
+            "echo \"${GH_TOKEN:=x}\"",
+            "bash -c ': ${GH_TOKEN::=}; gh pr list'",
+            "eval ': ${GH_TOKEN:=x}'",
+            "zsh -c 'N=GH_TOKEN; : ${(P)N::=}'",
+            "sh -c 'echo ${GIT_CONFIG_COUNT:=0}'",
         ]);
     }
 

@@ -457,10 +457,15 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
   zsh's `print -v` and `vared`, `mapfile` or `readarray`, `getopts`,
   `let`, `set -A`, `integer` or `float`; as a `for` or `select` loop's
   variable; through a name reference (`declare -n`, `typeset -n`,
-  `local -n` or `nameref` on a line naming one of them); behind zsh's
-  `noglob`, `nocorrect` or `-`; or inside an expansion (`${GH_TOKEN:=x}`,
-  zsh's `${GH_TOKEN::=}`, and any `::=` on a line naming one, for zsh's
-  `(P)` flag).
+  `local -n` or `nameref` on a line naming one of them, quotes removed, so
+  `R=GH_T''OKEN` counts, or with a target built from a variable or left
+  to a later assignment, as in `local -n R`); behind zsh's `noglob`,
+  `nocorrect` or `-`; or inside an expansion (`${GH_TOKEN:=x}`, zsh's
+  `${GH_TOKEN::=}`, and any `::=` on a line naming one as a whole word,
+  quotes removed, for zsh's `(P)` flag). The expansion check skips the
+  single quoted text of the text only commands, which the shell never
+  expands, so a commit message may name `${GH_TOKEN:=x}`; a string a shell
+  runs (`bash -c`, `eval`) is checked as its own command line.
 - zsh's `-m` patterns on `unset`, `typeset` and the like, which can match
   one of them.
 - A setter whose variable's name is built from a variable (`unset "$N"`,
