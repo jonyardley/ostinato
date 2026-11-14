@@ -2435,15 +2435,26 @@ fn sets_by_name(name: &str, args: &[Word]) -> Verdict {
             .into_iter()
             .collect(),
         // zsh's `zstyle -s|-a|-b CONTEXT STYLE NAME` and `zstyle -g NAME`
-        // put a style's value in the variable NAME.
+        // put a style's value in the variable NAME. zsh skips one `--`
+        // before the option; a later one is a word like any other.
         "zstyle" => {
-            let words: Vec<&Word> = args.iter().filter(|w| w.text != "--").collect();
-            let at = match words.first().map(|w| w.text.as_str()) {
-                Some("-s" | "-a" | "-b") => 3,
-                Some("-g") => 1,
-                _ => return None,
+            let words = match args.split_first() {
+                Some((first, rest)) if first.text == "--" && !first.dynamic => rest,
+                _ => args,
             };
-            words.get(at).map(|w| (*w).clone()).into_iter().collect()
+            let (option, rest) = words.split_first()?;
+            if option.dynamic {
+                return Some(computed_reason(name));
+            }
+            match option.text.as_str() {
+                "-s" | "-a" | "-b" => rest.get(2).cloned().into_iter().collect(),
+                "-g" => rest.first().cloned().into_iter().collect(),
+                // Defining a style, listing, deleting or testing.
+                "-L" | "-d" | "-t" | "-T" | "-m" | "-e" | "-q" => return None,
+                text if !text.starts_with('-') => return None,
+                // An option the guard does not know: any word may be a name.
+                _ => rest.to_vec(),
+            }
         }
         // Every word of let is an expression that may assign; a name
         // reference makes one variable stand for another; set -A and
@@ -4111,10 +4122,19 @@ mod tests {
             "zstyle -b x y GIT_CONFIG_KEY_0",
             "zstyle -g GH_TOKEN",
             "zstyle -s x y \"$N\"",
+            // Only a `--` before the option is skipped; a later one is the
+            // context, so the name moves up.
+            "zstyle -s -- x GH_TOKEN foo",
+            "zstyle -- -s x y GH_TOKEN",
+            // An option the guard cannot read: every word is checked.
+            "zstyle \"$OPT\" x y GH_TOKEN",
+            "zstyle -sa x y GH_TOKEN",
+            "zstyle -Z x y GIT_CONFIG_COUNT",
         ]);
         assert_allowed(&[
             "zstyle ':completion:*' menu select",
             "zstyle -s ':vcs_info:*' formats fmt",
+            "zstyle -s -- x y fmt",
             "zstyle -t ':x' y",
             "zstyle -L",
             "git commit -m 'unset GH_TOKEN'",
