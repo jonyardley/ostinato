@@ -101,6 +101,27 @@ might add `criteria` or `retro`.
 | `attempt` | whole number from 1, optional | Which attempt |
 | `sessions` | list of text, optional | The sessions behind this stage |
 
+A stage line holds no model, tokens or cost. A reader that wants them
+runs `osti price --session ID` for each session in `sessions`, adding
+`--cwd` with the session's working directory as a search hint, and sums
+the results for the stage. It prints JSON with the session's `total_usd`,
+its `unknown_models`, and a `models` list giving each model's `model`,
+`input_tokens`, `output_tokens`, `cache_read_tokens`,
+`cache_write_5m_tokens`, `cache_write_1h_tokens` and `cost_usd`,
+subagents included. Costs are at API prices: a weight, never a bill. A
+model in `unknown_models` has its tokens counted but costs nothing.
+
+Limits:
+
+- The figures come from Claude Code's chat logs, which it clears after
+  its `cleanupPeriodDays` setting (30 days by default), so a reader that
+  needs them later stores them itself.
+- A session behind more than one stage is priced whole, not split by
+  stage, so summing across stages counts it more than once.
+- A stage line with no `sessions` has no figures.
+- Time spent comes from the lines' `at` timestamps, not from
+  `osti price`.
+
 ### draft
 
 A session opened a draft pull request for the item.
