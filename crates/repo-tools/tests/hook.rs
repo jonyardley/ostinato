@@ -33,13 +33,25 @@ fn scratch(name: &str) -> Result<PathBuf, Box<dyn Error>> {
 /// Runs `command` with `stdin`, git's and gh's variables cleared, so a run
 /// from inside a git hook reads the temp repos, not this one.
 fn feed(command: &mut Command, stdin: &str) -> Result<Output, Box<dyn Error>> {
+    feed_with_gh_repo(command, stdin, None)
+}
+
+/// [`feed`], with `GH_REPO` set to `gh_repo` when one is given.
+fn feed_with_gh_repo(
+    command: &mut Command,
+    stdin: &str,
+    gh_repo: Option<&str>,
+) -> Result<Output, Box<dyn Error>> {
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
             command.env_remove(name);
         }
     }
+    command.env_remove("GH_REPO");
+    if let Some(gh_repo) = gh_repo {
+        command.env("GH_REPO", gh_repo);
+    }
     command
-        .env_remove("GH_REPO")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -149,11 +161,65 @@ fn remotes_are_read_from_real_repos() -> TestResult {
     Ok(())
 }
 
+/// Runs the hook on `stdin` with `bin` first on the path and `GH_REPO`
+/// set to `gh_repo` when one is given.
+fn hook_with(stdin: &str, bin: &Path, gh_repo: Option<&str>) -> Result<Output, Box<dyn Error>> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![bin.to_path_buf()];
+    dirs.extend(std::env::split_paths(&path));
+    let mut command = Command::new(TOOL);
+    command
+        .arg("ready-hook")
+        .env("PATH", std::env::join_paths(dirs)?);
+    feed_with_gh_repo(&mut command, stdin, gh_repo)
+}
+
+#[test]
+fn gh_repo_in_the_hooks_environment_is_read() -> TestResult {
+    let dir = scratch("gh-repo")?;
+    let intrada = repo(
+        &dir.join("a"),
+        Some("git@github.com:jonyardley/intrada.git"),
+    )?;
+    // A stand in gh that hands over a description with no Review section.
+    let bin = dir.join("bin");
+    script(
+        &bin.join("gh"),
+        "printf '## Look at\\n\\nThe help text.\\n'",
+    )?;
+    let event = bash("gh pr ready 5", &intrada);
+    // In Intrada's folder with no GH_REPO, the call is not Ostinato's.
+    assert_eq!(hook_with(&event, &bin, None)?.status.code(), Some(0));
+    // GH_REPO naming Ostinato makes it Ostinato's, so the description is
+    // read, and refused for its empty Review section.
+    let out = hook_with(&event, &bin, Some("jonyardley/ostinato"))?;
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(stderr.contains("## Review"), "{stderr}");
+    // GH_REPO naming another repo leaves the folder to decide.
+    assert_eq!(
+        hook_with(&event, &bin, Some("jonyardley/intrada"))?
+            .status
+            .code(),
+        Some(0)
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
 /// The hook command .claude/settings.json gives Claude Code, checking it
-/// also asks Claude Code to refuse when the hook fails or times out.
+/// also asks Claude Code to refuse when the hook fails or times out, and
+/// that it runs for Monitor as well as Bash, since both run shell commands.
 fn settings_command() -> Result<String, Box<dyn Error>> {
     let text = std::fs::read_to_string(workspace().join(".claude/settings.json"))?;
     let settings: serde_json::Value = serde_json::from_str(&text)?;
+    if settings
+        .pointer("/hooks/PreToolUse/0/matcher")
+        .and_then(serde_json::Value::as_str)
+        != Some("Bash|Monitor")
+    {
+        return Err("the hook's matcher is not Bash|Monitor".into());
+    }
     let entry = settings
         .pointer("/hooks/PreToolUse/0/hooks/0")
         .ok_or("no PreToolUse hook in .claude/settings.json")?;
