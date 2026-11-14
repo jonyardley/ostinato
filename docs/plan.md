@@ -15,7 +15,7 @@ command is `osti`; the project, crates and repo stay Ostinato.
 | C. Guards | The hook a session runs before each command, `osti guard` | Opus, medium | Foundation merged | #3 |
 | D. Intrada adopts it | Rename the crew loop to Ostinato and write the record | Opus, high, an Intrada session | A, B and C merged; Intrada #2829 merged | Filed in Intrada |
 | E. The Ostinato card | Show a run on its workspace's card | Opus, high, a Cockpit session | A merged; the Needs you waits work merged | Filed in the Cockpit |
-| F. Weekly report | `osti report`, trends across the records | Sonnet, medium; Opus, high to review | Weeks of records | #4 |
+| F. Weekly report | `osti report`, trends across the records | Sonnet, medium; reviewed as the global rules set it | Weeks of records | #4 |
 
 Each lane's pull request is reviewed before it goes ready, as the global
 rules in ~/.claude/CLAUDE.md, section "Subagents, review and lane size", set

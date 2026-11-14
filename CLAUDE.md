@@ -89,10 +89,10 @@ version in the workspace Cargo.toml is still the foundation's: ask for it.
    a second reviewer joins. The one local fact: Ostinato's guard and hook
    code is a sensitive surface, so a change there always gets the second
    reviewer. That code is crates/guard, crates/cli/src/cmd/guard.rs,
-   crates/repo-tools, scripts/hooks and the hooks in .claude/settings.json.
+   crates/repo-tools, scripts/hooks, the hooks in .claude/settings.json and
+   CI's PR description job, .github/workflows/pr-body.yml.
 3. Each finding is fixed or answered in the pull request, and "## Review"
    records who reviewed, what it found and what happened to each finding.
-   The ready hook and CI's PR description job rely on it.
 4. Only when every check is green on the last commit does it go ready with
    `gh pr ready`. The hook in .claude/settings.json refuses `gh pr ready`
    while "Look at" or "Review" is empty or a placeholder ("pending", "not
