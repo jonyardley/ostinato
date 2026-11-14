@@ -563,6 +563,10 @@ fn deny_rules() -> serde_json::Value {
                 "Edit(/.git/worktrees/*/commondir)",
                 "Edit(/.git/worktrees/*/gitdir)",
                 "Edit(/.git/worktrees/*/config.worktree)",
+                "Edit(/.git/modules/*/config)",
+                "Edit(/.git/modules/*/config.worktree)",
+                "Edit(/.git/modules/*/hooks/**)",
+                "Edit(/.git/modules/*/commondir)",
             ]
             .map(serde_json::Value::from),
         );
@@ -642,7 +646,11 @@ fn sandbox_block() -> serde_json::Value {
                 "./.git/commondir",
                 "./.git/worktrees/*/commondir",
                 "./.git/worktrees/*/gitdir",
-                "./.git/worktrees/*/config.worktree"
+                "./.git/worktrees/*/config.worktree",
+                "./.git/modules/*/config",
+                "./.git/modules/*/config.worktree",
+                "./.git/modules/*/hooks",
+                "./.git/modules/*/commondir"
             ]
         },
         "network": {
@@ -653,6 +661,36 @@ fn sandbox_block() -> serde_json::Value {
             "strictAllowlist": true
         }
     })
+}
+
+/// The `denyWrite` entries an install writes for a repository's own git
+/// folder, `git_dir` (`./.git`, or an absolute path), with the admin
+/// folders under it named in `admin_folders`, and the matching `Edit`
+/// rules, in order.
+fn git_dir_entries(git_dir: &str, admin_folders: &[&str]) -> (Vec<String>, Vec<String>) {
+    let own = ["config", "config.worktree", "hooks", "commondir"];
+    let mut paths: Vec<String> = own.iter().map(|f| format!("{git_dir}/{f}")).collect();
+    for folder in std::iter::once("*").chain(admin_folders.iter().copied()) {
+        for file in ["commondir", "gitdir", "config.worktree"] {
+            paths.push(format!("{git_dir}/worktrees/{folder}/{file}"));
+        }
+    }
+    paths.extend(own.iter().map(|f| format!("{git_dir}/modules/*/{f}")));
+    let rules = paths.iter().map(|path| edit_rule(path)).collect();
+    (paths, rules)
+}
+
+/// The `Edit` rule for a `denyWrite` git entry: a `./` path loses its dot,
+/// an absolute one gains a second slash, and a hooks folder gains `/**`.
+fn edit_rule(path: &str) -> String {
+    let rule = path
+        .strip_prefix('.')
+        .map_or_else(|| format!("/{path}"), str::to_owned);
+    if path.ends_with("/hooks") {
+        format!("Edit({rule}/**)")
+    } else {
+        format!("Edit({rule})")
+    }
 }
 
 /// Installs into `dir` with no agent account and returns the settings.
@@ -737,12 +775,21 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
         &main,
         &["worktree", "add", "-q", &wt.to_string_lossy(), "-b", "wt"],
     )?;
+    // A second worktree, whose admin folder is the first one's other.
+    let wt2 = dir.join("wt2");
+    git(
+        &main,
+        &["worktree", "add", "-q", &wt2.to_string_lossy(), "-b", "wt2"],
+    )?;
     let common = main.join(".git").canonicalize()?;
     let common = common.to_string_lossy();
     let admin = format!("{common}/worktrees/wt");
     let settings = install_plain(&wt)?;
     let mut want = base_deny_write();
     let mut rules = base_deny_rules().as_array().ok_or("no rules")?.clone();
+    // Its own admin folder's files once, then the common git dir's, with
+    // wt2's admin folder named as well as matched, and not its own.
+    let (paths, edits) = git_dir_entries(&common, &["wt2"]);
     if let Some(list) = want.as_array_mut() {
         list.push("./.git".into());
         rules.push("Edit(/.git)".into());
@@ -751,18 +798,8 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
             // Two slashes: an absolute path in a permission rule.
             rules.push(format!("Edit(/{admin}/{file})").into());
         }
-        for file in ["config", "config.worktree", "hooks", "commondir"] {
-            list.push(format!("{common}/{file}").into());
-        }
-        rules.push(format!("Edit(/{common}/config)").into());
-        rules.push(format!("Edit(/{common}/config.worktree)").into());
-        rules.push(format!("Edit(/{common}/hooks/**)").into());
-        rules.push(format!("Edit(/{common}/commondir)").into());
-        // Every other worktree's admin files, by pattern.
-        for file in ["commondir", "gitdir", "config.worktree"] {
-            list.push(format!("{common}/worktrees/*/{file}").into());
-            rules.push(format!("Edit(/{common}/worktrees/*/{file})").into());
-        }
+        list.extend(paths.into_iter().map(serde_json::Value::from));
+        rules.extend(edits.into_iter().map(serde_json::Value::from));
     }
     assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], want);
     // Each rule naming the common git dir is absolute: two slashes.
@@ -773,6 +810,7 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
             .filter(|r| r.contains(common.as_ref()))
             .all(|r| r.starts_with("Edit(//") && !r.starts_with("Edit(///"))
     );
+    assert!(rules.contains(&format!("Edit(/{common}/hooks/**)").into()));
     assert_eq!(
         settings["permissions"]["deny"],
         serde_json::Value::Array(rules)
@@ -780,16 +818,27 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
 
     // A plain checkout: its .git folder stays writable, for commits, but
     // not the files that move config or run code, the same as a folder
-    // with no repository.
+    // with no repository, with each linked worktree's admin folder named
+    // as well.
     let settings = install_plain(&main)?;
-    assert_eq!(
-        settings["sandbox"]["filesystem"]["denyWrite"],
-        sandbox_block()["filesystem"]["denyWrite"]
+    let (paths, edits) = git_dir_entries("./.git", &["wt", "wt2"]);
+    let mut want = base_deny_write();
+    let mut rules = base_deny_rules();
+    if let (Some(list), Some(rule_list)) = (want.as_array_mut(), rules.as_array_mut()) {
+        list.extend(paths.into_iter().map(serde_json::Value::from));
+        rule_list.extend(edits.into_iter().map(serde_json::Value::from));
+    }
+    assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], want);
+    assert_eq!(settings["permissions"]["deny"], rules);
+    assert!(
+        settings["permissions"]["deny"]
+            .as_array()
+            .ok_or("no deny")?
+            .contains(&"Edit(/.git/worktrees/wt2/gitdir)".into())
     );
-    assert_eq!(settings["permissions"]["deny"], deny_rules());
 
-    // A git folder with no commondir, as git init --separate-git-dir makes
-    // (and as a submodule has), is its own common git dir.
+    // A git folder with no commondir, as `git init --separate-git-dir`
+    // makes here, is its own common git dir; it has a HEAD file.
     let separate = dir.join("separate");
     let separate_git = dir.join("separate-git");
     git(
@@ -806,19 +855,21 @@ fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
     let settings = install_plain(&separate)?;
     let git_dir = separate_git.canonicalize()?;
     let git_dir = git_dir.to_string_lossy();
-    let denied = settings["sandbox"]["filesystem"]["denyWrite"]
-        .as_array()
-        .ok_or("no denyWrite")?;
-    for file in [
-        "commondir",
-        "gitdir",
-        "config",
-        "hooks",
-        "worktrees/*/gitdir",
-    ] {
-        let path = serde_json::Value::from(format!("{git_dir}/{file}"));
-        assert_eq!(denied.iter().filter(|p| **p == path).count(), 1, "{file}");
+    // The .git file, then of the folder's admin files only gitdir, since
+    // it is the common git dir too, then its own git files: each once.
+    let (paths, edits) = git_dir_entries(&git_dir, &[]);
+    let mut want = base_deny_write();
+    let mut rules = base_deny_rules();
+    if let (Some(list), Some(rule_list)) = (want.as_array_mut(), rules.as_array_mut()) {
+        list.push("./.git".into());
+        rule_list.push("Edit(/.git)".into());
+        list.push(format!("{git_dir}/gitdir").into());
+        rule_list.push(format!("Edit(/{git_dir}/gitdir)").into());
+        list.extend(paths.into_iter().map(serde_json::Value::from));
+        rule_list.extend(edits.into_iter().map(serde_json::Value::from));
     }
+    assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], want);
+    assert_eq!(settings["permissions"]["deny"], rules);
 
     // A .git file that names no folder fails the install, which writes
     // nothing, and the message names the .git file once.

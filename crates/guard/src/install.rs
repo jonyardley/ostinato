@@ -272,7 +272,7 @@ mod tests {
 
     /// The `Edit` rules for a plain checkout's git files, and a folder's
     /// with no repository yet.
-    const PLAIN_GIT_RULES: [&str; 7] = [
+    const PLAIN_GIT_RULES: [&str; 11] = [
         "Edit(/.git/config)",
         "Edit(/.git/config.worktree)",
         "Edit(/.git/hooks/**)",
@@ -280,6 +280,10 @@ mod tests {
         "Edit(/.git/worktrees/*/commondir)",
         "Edit(/.git/worktrees/*/gitdir)",
         "Edit(/.git/worktrees/*/config.worktree)",
+        "Edit(/.git/modules/*/config)",
+        "Edit(/.git/modules/*/config.worktree)",
+        "Edit(/.git/modules/*/hooks/**)",
+        "Edit(/.git/modules/*/commondir)",
     ];
 
     #[test]
@@ -421,6 +425,7 @@ mod tests {
         let checkout = Checkout::Linked {
             admin: PathBuf::from("/repo/.git/worktrees/wt"),
             common: PathBuf::from("/repo/.git"),
+            admin_folders: vec!["other".to_owned()],
         };
         let mut settings = j(json!({}));
         add_permissions(&mut settings, &checkout).unwrap();
@@ -441,6 +446,13 @@ mod tests {
                 "Edit(//repo/.git/worktrees/*/commondir)",
                 "Edit(//repo/.git/worktrees/*/gitdir)",
                 "Edit(//repo/.git/worktrees/*/config.worktree)",
+                "Edit(//repo/.git/worktrees/other/commondir)",
+                "Edit(//repo/.git/worktrees/other/gitdir)",
+                "Edit(//repo/.git/worktrees/other/config.worktree)",
+                "Edit(//repo/.git/modules/*/config)",
+                "Edit(//repo/.git/modules/*/config.worktree)",
+                "Edit(//repo/.git/modules/*/hooks/**)",
+                "Edit(//repo/.git/modules/*/commondir)",
             ]
             .map(str::to_owned),
         );
@@ -448,9 +460,12 @@ mod tests {
             serde_json::to_value(&settings).unwrap()["permissions"]["deny"],
             json!(want)
         );
-        // A plain checkout, and a folder with no repository yet: the same
-        // files, relative to the worktree.
-        for checkout in [Checkout::Plain, Checkout::NoRepository] {
+        // A plain checkout with no linked worktrees, and a folder with no
+        // repository yet: the same files, relative to the worktree.
+        let plain = Checkout::Plain {
+            admin_folders: Vec::new(),
+        };
+        for checkout in [plain, Checkout::NoRepository] {
             let mut settings = j(json!({}));
             add_permissions(&mut settings, &checkout).unwrap();
             let mut want: Vec<String> = deny_rules().collect();
@@ -464,34 +479,21 @@ mod tests {
     }
 
     #[test]
-    fn a_fault_in_commondir_names_commondir_once() {
-        let dir =
-            std::env::temp_dir().join(format!("osti-install-{}-commondir", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
+    fn a_fault_in_the_checkout_fails_the_install_with_its_own_path() {
+        // The text itself is checked in sandbox.rs and end to end in the
+        // CLI tests; here only that the install passes it through as it is.
+        let dir = crate::sandbox::tests::scratch("install-commondir");
         let admin = dir.join("admin");
         std::fs::create_dir_all(&admin).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        let admin = admin.canonicalize().unwrap();
         std::fs::write(dir.join(".git"), "gitdir: ./admin\n").unwrap();
         std::fs::write(admin.join("commondir"), "../nowhere\n").unwrap();
-        let err = install(&dir, Path::new("/osti"), &Agent::None)
-            .unwrap_err()
-            .to_string();
-        let commondir = admin.join("commondir").display().to_string();
+        let want = checkout(&dir).unwrap_err();
+        assert_eq!(want.path, admin.join("commondir"));
+        let err = install(&dir, Path::new("/osti"), &Agent::None).unwrap_err();
         assert!(
-            err.starts_with(&format!(
-                "{commondir} names {}/../nowhere, which could not be found (",
-                admin.display()
-            )),
+            matches!(&err, GuardError::Settings { path, why } if *path == want.path && *why == want.why),
             "{err}"
         );
-        assert!(
-            err.ends_with("), so the worktree's git files could not be protected"),
-            "{err}"
-        );
-        assert_eq!(err.matches(&commondir).count(), 1, "{err}");
-        // The .git file is not blamed for a fault in commondir.
-        assert!(!err.contains(&format!("{}/.git", dir.display())), "{err}");
         assert!(!dir.join(LOCAL_SETTINGS).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
