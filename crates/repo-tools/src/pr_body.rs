@@ -198,19 +198,30 @@ fn opens_with(text: &str, words: &[&str]) -> bool {
 /// yet reviewed, after any label such as "Review:", is a placeholder
 /// whatever follows, so "Pending: high level code review" does not count
 /// as a review.
+///
+/// A bare leading number, as in "1 TBD once CI is green", is no list
+/// marker, so it stays in the text above; the line is also read with any
+/// leading digits and spaces removed, for every opening but pending, which
+/// can be real text after a number, as in "3 pending issues". A bare
+/// number before a whole-line placeholder, such as "2 pending", is caught
+/// by the whole-line and ending checks.
 fn opens_with_placeholder(line: &str) -> bool {
-    let text = strip_label(line);
-    [
-        &["pending"][..],
+    const OPENINGS: &[&[&str]] = &[
         &["not", "run"],
         &["not", "yet", "reviewed"],
         &["to", "be", "done"],
         &["tbd"],
         &["todo"],
         &["to-do"],
-    ]
-    .iter()
-    .any(|words| opens_with(&text, words))
+    ];
+    let text = strip_label(line);
+    if opens_with(&text, &["pending"]) || OPENINGS.iter().any(|words| opens_with(&text, words)) {
+        return true;
+    }
+    let bare = strip_label(
+        strip_leading_markup(line).trim_start_matches(|c: char| c.is_ascii_digit() || c == ' '),
+    );
+    OPENINGS.iter().any(|words| opens_with(&bare, words))
 }
 
 /// True when the line only holds a section's place.
@@ -519,7 +530,19 @@ pub(crate) mod tests {
                 "{text}"
             );
         }
-        for text in ["1. pending", "(2) TBD", "3) not run yet"] {
+        for text in [
+            "1. pending",
+            "(2) TBD",
+            "3) not run yet",
+            // A bare number is no list marker, but still no content.
+            "1 TBD",
+            "2 pending",
+            "3 not run yet",
+            "1 TBD once CI is green",
+            "2 not run until the lane lands",
+            "3 todo: write this",
+            "- 4 to be done",
+        ] {
             assert_eq!(missing_sections(&section(text)), ["Look at"], "{text}");
         }
     }
