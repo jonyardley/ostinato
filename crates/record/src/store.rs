@@ -6,6 +6,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::line::{LineError, Parsed, check_project, consistent, parse_line};
+use crate::runs::{Run, runs};
 use crate::{Line, RecordError};
 
 /// The folder that holds every project's record: `$OSTINATO_HOME` when it
@@ -92,33 +93,55 @@ fn ends_in_newline(file: &mut File) -> std::io::Result<bool> {
     Ok(last == *b"\n")
 }
 
-/// Reads every line of the record at `path`. Torn lines and lines readers
-/// skip (an unknown event, a newer version) are left out. A line that names
-/// a session or a cap twice is kept, and an outcome this version does not
-/// know is kept as text; `osti check` reports the first as a problem.
+/// A record as readers see it: the lines they keep and the malformed
+/// lines they skipped.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Record {
+    /// Every line readers keep, in file order.
+    pub lines: Vec<Line>,
+    /// Lines that break the format and were skipped, with their line
+    /// numbers and what is wrong with each. A reader shows a warning for
+    /// each, since what it reports may be missing what they held.
+    pub malformed: Vec<(usize, String)>,
+    /// The line number of each line in `lines`, in the same order.
+    numbers: Vec<usize>,
+}
+
+impl Record {
+    /// The runs in the record, in the order they started, each with how
+    /// it ended: at its own `run_ended`, closed by a later `run_started`
+    /// for the same project (ended, outcome unknown), or still running.
+    #[must_use]
+    pub fn runs(&self) -> Vec<Run> {
+        runs(self.numbers.iter().copied().zip(&self.lines))
+    }
+}
+
+/// Reads the record at `path` as readers do. Torn lines and lines readers
+/// skip (an unknown event, a newer version) are left out. A line that
+/// breaks the format in any other way, such as a known event missing a
+/// field, is left out too and listed in [`Record::malformed`], so one bad
+/// line never hides the rest. A line that names a session or a cap twice
+/// is kept, and an outcome this version does not know is kept as text;
+/// `osti check` reports the first as a problem.
 ///
 /// # Errors
 ///
-/// [`RecordError::Io`] when the file cannot be read, and
-/// [`RecordError::Malformed`] for the first line that does not match the
-/// format in any other way, such as a known event missing a field; `osti
-/// check` lists them all.
-pub fn read(path: &Path) -> Result<Vec<Line>, RecordError> {
-    let mut lines = Vec::new();
+/// [`RecordError::Io`] when the file cannot be read.
+pub fn read(path: &Path) -> Result<Record, RecordError> {
+    let mut record = Record::default();
     for (number, outcome) in scan(path)? {
         match outcome {
-            Scanned::Line(line) => lines.push(line),
-            Scanned::Skipped(_) | Scanned::Torn => {}
-            Scanned::Invalid(message) => {
-                return Err(RecordError::Malformed {
-                    path: path.to_path_buf(),
-                    line: number,
-                    message,
-                });
+            Scanned::Line(line) => {
+                record.lines.push(line);
+                record.numbers.push(number);
             }
+            Scanned::Skipped(_) | Scanned::Torn => {}
+            Scanned::Invalid(message) => record.malformed.push((number, message)),
         }
     }
-    Ok(lines)
+    Ok(record)
 }
 
 /// What [`check`] found in a record file.
@@ -135,11 +158,16 @@ pub struct CheckReport {
     pub skipped: Vec<(usize, String)>,
     /// The numbers of torn lines, which readers skip.
     pub torn: Vec<usize>,
+    /// Every run, worked out from the lines readers keep, as
+    /// [`Record::runs`] gives them. A run that never ended is not a
+    /// problem: lines are only ever appended, so it could never be put
+    /// right.
+    pub runs: Vec<Run>,
 }
 
 impl CheckReport {
-    /// True when no line breaks the format. Skipped and torn lines are not
-    /// problems.
+    /// True when no line breaks the format. Skipped and torn lines, and
+    /// runs that never ended, are not problems.
     #[must_use]
     pub fn is_clean(&self) -> bool {
         self.problems.is_empty()
@@ -147,24 +175,29 @@ impl CheckReport {
 }
 
 /// Checks the record at `path` against the format, line by line, for
-/// `osti check`.
+/// `osti check`, and works out its runs.
 ///
 /// # Errors
 ///
 /// [`RecordError::Io`] when the file cannot be read.
 pub fn check(path: &Path) -> Result<CheckReport, RecordError> {
     let mut report = CheckReport::default();
+    let mut kept = Vec::new();
     for (number, outcome) in scan(path)? {
         match outcome {
-            Scanned::Line(line) => match consistent(&line) {
-                Ok(()) => report.lines += 1,
-                Err(message) => report.problems.push((number, message)),
-            },
+            Scanned::Line(line) => {
+                match consistent(&line) {
+                    Ok(()) => report.lines += 1,
+                    Err(message) => report.problems.push((number, message)),
+                }
+                kept.push((number, line));
+            }
             Scanned::Skipped(why) => report.skipped.push((number, why)),
             Scanned::Torn => report.torn.push(number),
             Scanned::Invalid(message) => report.problems.push((number, message)),
         }
     }
+    report.runs = runs(kept.iter().map(|(number, line)| (*number, line)));
     Ok(report)
 }
 
@@ -300,7 +333,7 @@ mod tests {
         for n in 0..3 {
             append(&path, &stage(n)).unwrap();
         }
-        let lines = read(&path).unwrap();
+        let lines = read(&path).unwrap().lines;
         assert_eq!(lines, (0..3).map(stage).collect::<Vec<_>>());
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 3);
@@ -347,10 +380,10 @@ mod tests {
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(br#"{"v":1,"at":"2026-11-13T14:0"#).unwrap();
         drop(file);
-        assert_eq!(read(&path).unwrap(), vec![stage(0)]);
+        assert_eq!(read(&path).unwrap().lines, vec![stage(0)]);
         assert_eq!(check(&path).unwrap().torn, vec![2]);
         append(&path, &stage(1)).unwrap();
-        assert_eq!(read(&path).unwrap(), vec![stage(0), stage(1)]);
+        assert_eq!(read(&path).unwrap().lines, vec![stage(0), stage(1)]);
         let report = check(&path).unwrap();
         assert_eq!(report.torn, vec![2]);
         assert!(report.is_clean());
@@ -365,9 +398,9 @@ mod tests {
         whole.extend(b"\xc3\xa9?\"}");
         let cut = whole.iter().position(|b| *b == 0xc3).unwrap() + 1;
         std::fs::write(&path, whole.get(..cut).unwrap()).unwrap();
-        assert_eq!(read(&path).unwrap(), Vec::new());
+        assert_eq!(read(&path).unwrap().lines, Vec::new());
         append(&path, &stage(0)).unwrap();
-        assert_eq!(read(&path).unwrap(), vec![stage(0)]);
+        assert_eq!(read(&path).unwrap().lines, vec![stage(0)]);
         let report = check(&path).unwrap();
         assert_eq!(report.torn, vec![1]);
         assert!(report.is_clean(), "{report:?}");
@@ -380,9 +413,9 @@ mod tests {
         let path = dir.join("o__r.jsonl");
         let text = stage(0).to_json().unwrap();
         std::fs::write(&path, &text).unwrap();
-        assert_eq!(read(&path).unwrap(), vec![stage(0)]);
+        assert_eq!(read(&path).unwrap().lines, vec![stage(0)]);
         append(&path, &stage(1)).unwrap();
-        assert_eq!(read(&path).unwrap(), vec![stage(0), stage(1)]);
+        assert_eq!(read(&path).unwrap().lines, vec![stage(0), stage(1)]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -393,14 +426,16 @@ mod tests {
         let missing_item =
             r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"picked","attempt":1}"#;
         std::fs::write(&path, missing_item).unwrap();
-        assert!(matches!(
-            read(&path),
-            Err(RecordError::Malformed { line: 1, .. })
-        ));
+        let record = read(&path).unwrap();
+        assert_eq!(record.lines, Vec::new());
+        assert_eq!(record.malformed, [(1, "missing item".to_owned())]);
         let before = check(&path).unwrap();
         assert_eq!(before.torn, Vec::<usize>::new());
         assert_eq!(before.problems.len(), 1);
         append(&path, &stage(0)).unwrap();
+        let record = read(&path).unwrap();
+        assert_eq!(record.lines, vec![stage(0)]);
+        assert_eq!(record.malformed, [(1, "missing item".to_owned())]);
         let after = check(&path).unwrap();
         assert_eq!(after.problems, before.problems);
         assert_eq!(after.lines, 1);
@@ -443,7 +478,7 @@ mod tests {
         let twice = r#"{"v":1,"at":"2026-11-13T14:02:11Z","run":"r","event":"stage","item":"a#1","stage":"qa","sessions":["s-1","s-1"]}"#;
         let good = stage(0).to_json().unwrap();
         std::fs::write(&path, format!("{twice}\n{good}\n")).unwrap();
-        assert_eq!(read(&path).unwrap().len(), 2);
+        assert_eq!(read(&path).unwrap().lines.len(), 2);
         let report = check(&path).unwrap();
         assert_eq!(report.lines, 1);
         assert_eq!(
@@ -455,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_line_in_the_middle_fails_read_and_shows_in_check() {
+    fn a_bad_line_in_the_middle_is_skipped_with_a_warning_and_shows_in_check() {
         let dir = scratch();
         let path = dir.join("o__r.jsonl");
         let good = stage(0).to_json().unwrap();
@@ -464,13 +499,16 @@ mod tests {
         let mut bytes = format!("{good}\n{unknown}\n{bad}\n\n{good}\n").into_bytes();
         bytes.extend(b"\xff\n");
         std::fs::write(&path, bytes).unwrap();
-        match read(&path) {
-            Err(RecordError::Malformed { line, message, .. }) => {
-                assert_eq!(line, 3);
-                assert!(message.contains("missing item"), "{message}");
-            }
-            other => panic!("expected malformed, got {other:?}"),
-        }
+        let record = read(&path).unwrap();
+        assert_eq!(record.lines, vec![stage(0), stage(0)]);
+        assert_eq!(
+            record.malformed,
+            [
+                (3, "missing item".to_owned()),
+                (4, "an empty line".to_owned()),
+                (6, "not UTF-8 text".to_owned()),
+            ]
+        );
         let report = check(&path).unwrap();
         assert_eq!(report.lines, 2);
         assert_eq!(report.skipped.len(), 1);
@@ -500,7 +538,7 @@ mod tests {
         let dir = scratch();
         let path = dir.join("o__r.jsonl");
         std::fs::write(&path, "").unwrap();
-        assert_eq!(read(&path).unwrap(), Vec::new());
+        assert_eq!(read(&path).unwrap().lines, Vec::new());
         assert_eq!(check(&path).unwrap(), CheckReport::default());
         std::fs::remove_dir_all(dir).unwrap();
     }

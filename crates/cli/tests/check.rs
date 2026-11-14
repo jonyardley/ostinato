@@ -74,6 +74,7 @@ fn stdout(out: &Output) -> String {
 fn every_fixture_passes() -> TestResult {
     let sandbox = Sandbox::new()?;
     for (name, lines) in [
+        ("crashed-run.jsonl", 30),
         ("intrada-2806.jsonl", 9),
         ("parked-then-picked.jsonl", 23),
         ("standing-team.jsonl", 29),
@@ -106,6 +107,51 @@ fn torn_and_skipped_lines_are_noted_but_pass() -> TestResult {
     assert!(stdout(&out).starts_with(&format!(
         "{team}:2: skipped by readers: unknown event \"board_synced\"\n"
     )));
+    Ok(())
+}
+
+#[test]
+fn runs_that_never_ended_are_noted_but_pass() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let file = fixture("crashed-run.jsonl")?;
+    let out = sandbox.osti(&["check", "--file", &file])?;
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{file}:1: run \"r-1112\" never ended: closed by run \"r-1113\" starting at line 7, outcome unknown\n\
+             {file}:18: run \"r-1114\" has not ended: still running, or stopped with no run after it yet\n\
+             {file}: 30 lines match version 1 of the format, no problems\n"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_run_that_ended_is_not_noted() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let file = fixture("parked-then-picked.jsonl")?;
+    let out = sandbox.osti(&["check", "--file", &file])?;
+    assert_eq!(
+        stdout(&out),
+        format!("{file}: 23 lines match version 1 of the format, no problems\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn the_malformed_fixture_fails_on_its_one_bad_line() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let file = fixture("malformed-line.jsonl")?;
+    let out = sandbox.osti(&["check", "--file", &file])?;
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{file}:3: problem: missing stage\n\
+             {file}: 5 lines match version 1 of the format, 1 problem\n"
+        )
+    );
     Ok(())
 }
 
