@@ -1,5 +1,6 @@
-//! Claude Code `PreToolUse` hook for Bash, set in .claude/settings.json
-//! through scripts/hooks/guard-ready.sh.
+//! Claude Code `PreToolUse` hook for Bash and Monitor, the two tools that
+//! run a shell command, set in .claude/settings.json through
+//! scripts/hooks/guard-ready.sh.
 //!
 //! Before an agent's `gh pr ready` on an Ostinato pull request, it reads
 //! the PR's live description and refuses the call while "## Look at" or
@@ -15,16 +16,21 @@
 //! error or panic of its own. The wrapper script and the settings entry
 //! turn a missing or broken binary into a refusal too.
 //!
-//! How a command is read. A command that mentions a gh word, or mentions
-//! ready or merge and expands anything, is read by the guard crate's shell
-//! reader ([`ostinato_guard::parse`]), the same one `osti guard` uses, so
-//! the two cannot drift apart. Every `gh pr ready` in it is checked, not
-//! only the first. When the command mentions gh and ready or merge,
-//! anything that could hide what runs is refused rather than guessed at:
-//! command substitution, backticks, subshells, process substitution, a
-//! heredoc that expands, a wrapper such as `bash -c`, `eval`, `xargs`,
-//! `env` or `sudo`, gh given as an argument to anything, a shell function,
-//! and a command name built from a variable or a pattern. `gh api` calls
+//! How a command is read. A command that mentions a gh word, expands
+//! anything or holds a pattern is read by the guard crate's shell reader
+//! ([`ostinato_guard::parse`]), the same one `osti guard` uses, so the two
+//! cannot drift apart; one it cannot follow is refused. Whether it
+//! mentions gh, and ready or merge, is read from its text and from the
+//! words the reader finds, expansions left out, so `g$()h` counts as gh.
+//! Every `gh pr ready` in it is checked, not only the first. When the
+//! command mentions gh and ready or merge, anything that could hide what
+//! runs is refused rather than guessed at: command substitution,
+//! backticks, subshells, process substitution, a heredoc that expands,
+//! `((` and `[[` (arithmetic can run a substitution a variable holds),
+//! bash's `$"..."` quoting, text holding a `$` or a backtick, a wrapper
+//! such as `bash -c`, `eval`, `let`, `xargs`, `env` or `sudo`, gh given as
+//! an argument to anything, a shell function, and a command name built
+//! from a variable or a pattern. `gh api` calls
 //! that mark a pull request ready or merge one are refused outright, since
 //! which pull request cannot be told from the call. A `case` statement in
 //! a command the hook reads is refused too, as it was before the reader
@@ -56,6 +62,11 @@ const THIS_REPO: (&str, &str) = ("jonyardley", "ostinato");
 /// arithmetic, which runs any substitution a variable's value holds, as in
 /// `x='a[$(cmd)]'; let x`.
 const EXTRA_WRAPPERS: &[&str] = &["let"];
+
+/// The Claude Code tools that run a shell command given as
+/// `tool_input.command`: Bash, and Monitor, which runs its command in the
+/// background and streams what it prints.
+pub const SHELL_TOOLS: &[&str] = &["Bash", "Monitor"];
 
 /// How pflag spells true for a bool flag given as `--undo=VALUE`.
 const TRUE_WORDS: &[&str] = &["true", "t", "1"];
@@ -385,26 +396,102 @@ struct Context {
     env_repos: Vec<String>,
 }
 
+/// Ready or merge in lower cased text.
+fn mentions_ready_or_merge(lower: &str) -> bool {
+    lower.contains("ready") || lower.contains("merge")
+}
+
+/// The command with every variable and parameter expansion (`$x`, `${x}`,
+/// `$@`, `$1`) removed, and then quotes, backslashes, `$`, backticks and
+/// parentheses, so `g$()h`, `g${x}h`, `re$@ady` and g and h around two
+/// backticks read as gh and ready. A second, rougher look at what the command spells, for the
+/// places the reader yields no words, such as inside `((...))`.
+fn squashed(command: &str) -> String {
+    let chars: Vec<char> = command.replace("\\\n", "").chars().collect();
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if c == '$' {
+            match chars.get(i + 1) {
+                Some('{') => {
+                    let close = chars
+                        .get(i + 2..)
+                        .and_then(|rest| rest.iter().position(|&ch| ch == '}'));
+                    i = close.map_or(chars.len(), |at| i + 2 + at + 1);
+                    continue;
+                }
+                Some(&next) if next.is_ascii_alphabetic() || next == '_' => {
+                    i += 1;
+                    while chars
+                        .get(i)
+                        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    {
+                        i += 1;
+                    }
+                    continue;
+                }
+                Some(&next) if next.is_ascii_digit() || "@*#?$!-".contains(next) => {
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if !"\"'\\$`()".contains(c) {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Characters that make a shell pattern or a brace list, either of which
+/// can spell a word the hook looks for, as `/opt/homebrew/bin/g?` can.
+const PATTERN_CHARS: &[char] = &['*', '?', '[', '{'];
+
 /// The command read, or `None` when it cannot run gh and so is not read at
 /// all.
+///
+/// Whether the command mentions gh, and ready or merge, is read three
+/// ways and any one counts: the text with quotes and backslashes removed,
+/// the [`squashed`] text, and the words the reader finds, whose text
+/// leaves expansions out, so `g$()h` reads as gh. ANSI-C quoting (`$'`)
+/// can spell anything, so a command with one counts as mentioning ready,
+/// and so does a pattern word, such as `rea?y`.
 fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, Refusal> {
     let plain: String = command
         .replace("\\\n", "")
         .chars()
         .filter(|c| !matches!(c, '"' | '\'' | '\\'))
         .collect();
-    let gh = mentions_gh(&plain);
-    let lower = plain.to_lowercase();
-    let strict = lower.contains("ready") || lower.contains("merge");
+    let squashed = squashed(command);
+    let mut gh = mentions_gh(&plain) || mentions_gh(&squashed);
+    let mut strict = mentions_ready_or_merge(&plain.to_lowercase())
+        || mentions_ready_or_merge(&squashed.to_lowercase())
+        || command.contains("$'");
     let expands = command.contains('$') || command.contains('`');
-    if !(gh || (strict && expands)) {
+    let patterns = command.contains(PATTERN_CHARS);
+    if !(gh || expands || patterns) {
         return Ok(None);
     }
+    // A command that expands anything or holds a pattern is always read,
+    // since either can hide gh or ready; one the reader cannot follow is
+    // refused.
     let parsed = parse(command).map_err(|err| {
         Refusal::new(format!(
             "could not read the command ({err}), and it could run gh."
         ))
     })?;
+    for word in parsed.commands.iter().flat_map(|cmd| &cmd.words) {
+        gh = gh || mentions_gh(&word.text);
+        // A pattern, as in `rea?y`, can spell ready.
+        strict = strict
+            || mentions_ready_or_merge(&word.text.to_lowercase())
+            || (word.dynamic && word.text.contains(PATTERN_CHARS));
+    }
+    if !(gh || (strict && (expands || patterns))) {
+        return Ok(None);
+    }
     // The guard's reader follows `case`; the Python hook this replaced
     // could not, and refused any command with one. Kept refused.
     if parsed.commands.iter().any(|cmd| {
@@ -418,17 +505,55 @@ fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, R
              follow), and it could run gh.",
         ));
     }
-    if gh
-        && strict
-        && let Some(what) = parsed.indirect.first()
-    {
-        return Err(Refusal::new(format!(
+    if gh && strict {
+        hidden(command, &parsed)?;
+    }
+    Ok(Some((parsed, gh, strict)))
+}
+
+/// In a command that mentions gh and ready or merge, refuses what could
+/// run a command the reader does not see.
+fn hidden(command: &str, parsed: &ostinato_guard::Parsed) -> Result<(), Refusal> {
+    let refuse = |what: &str| {
+        Err(Refusal::new(format!(
             "the command mentions gh and ready or merge and uses {what}, so the hook cannot \
              tell what runs. Run gh directly, and pass long text by file (--body-file, git \
              commit -F)."
-        )));
+        )))
+    };
+    // The guard's reader reads `((...))` and `$((...))` as arithmetic and
+    // looks no further inside, but zsh runs `((cmd))` as nested subshells,
+    // and bash runs a substitution held in a variable that arithmetic
+    // reads, as in `x='a[$(cmd)]'; (( x ))`. `[[` reads variables as
+    // arithmetic too, as in `[[ x -eq 1 ]]`.
+    if command.contains("((") {
+        return refuse("`((`, which runs arithmetic or nested subshells");
     }
-    Ok(Some((parsed, gh, strict)))
+    if command.contains("[[") {
+        return refuse("`[[`, whose tests can read a variable as arithmetic");
+    }
+    // bash's locale quoting, `$"..."`, which the guard's reader keeps as a
+    // literal `$`, so `$"gh"` would not read as gh. Matched anywhere, a
+    // safe superset of where bash reads it.
+    if command.contains("$\"") {
+        return refuse("bash's `$\"...\"` quoting");
+    }
+    if let Some(what) = parsed.indirect.first() {
+        return refuse(what);
+    }
+    // Text that holds a substitution runs it if arithmetic or an array
+    // subscript later reads it, as in `x='a[$(cmd)]'; echo ${a[x]}`, and
+    // the substitution can be split across words, as in `x='a[$'`, so any
+    // `$` counts.
+    if parsed
+        .commands
+        .iter()
+        .flat_map(|cmd| &cmd.words)
+        .any(|w| w.text.contains(['$', '`']))
+    {
+        return refuse("text holding a `$` or a backtick, which arithmetic can run");
+    }
+    Ok(())
 }
 
 /// Every `GH_REPO` the command sets (`?` for one it computes), then the
@@ -530,7 +655,8 @@ fn simple(
         return Ok(None);
     }
     if head.dynamic {
-        if strict {
+        // A computed name whose text left over is gh, as `g$()h` is, runs gh.
+        if strict || head.base() == "gh" {
             let name = if head.text.is_empty() {
                 "(computed)"
             } else {
@@ -545,7 +671,8 @@ fn simple(
     }
     let name = head.base();
     if is_wrapper(&name) {
-        if strict && gh {
+        // A computed argument can name gh, as `xargs /opt/homebrew/bin/g?` does.
+        if strict && (gh || args.iter().any(|w| w.dynamic)) {
             return Err(Refusal::new(format!(
                 "the command runs something through {} and mentions gh and ready or merge, so \
                  the hook cannot tell what runs. Run gh directly.",
@@ -804,16 +931,21 @@ pub fn decide(event: &Value, host: &dyn Host, env_gh_repo: Option<&str>) -> (u8,
     let Some(tool) = event.get("tool_name").and_then(Value::as_str) else {
         return refuse("the hook event names no tool.");
     };
-    if tool != "Bash" {
+    if !SHELL_TOOLS.contains(&tool) {
         return (0, None);
     }
-    let Some(command) = event
-        .get("tool_input")
-        .and_then(Value::as_object)
+    let input = event.get("tool_input").and_then(Value::as_object);
+    let Some(command) = input
         .and_then(|input| input.get("command"))
         .and_then(Value::as_str)
     else {
-        return refuse("the Bash event has no command.");
+        // A Monitor that watches a WebSocket runs no shell command.
+        if tool == "Monitor"
+            && input.is_some_and(|input| input.contains_key("ws") && !input.contains_key("command"))
+        {
+            return (0, None);
+        }
+        return refuse(&format!("the {tool} event has no command."));
     };
     let cwd = event
         .get("cwd")
@@ -1262,6 +1394,7 @@ mod tests {
             "time -p gh pr ready 5",
             "noglob gh pr ready 5",
             "nocorrect gh pr ready 5",
+            "let x; gh pr ready 5",
         ] {
             assert!(refused(command, &host), "{command}");
         }
@@ -1375,6 +1508,124 @@ mod tests {
     fn unclosed_quote_without_gh_passes() {
         let command = "cat <<EOF\nit's already done\nEOF\necho it's";
         assert!(passed(command, &Fake::new("")));
+    }
+
+    /// The reason the hook gives for `command`, with a filled description,
+    /// so only a refusal for what the command hides can come back.
+    fn reason(command: &str) -> String {
+        let (code, reason) = decide(&bash(command), &Fake::new(&filled()), None);
+        assert_eq!(code, 2, "{command}");
+        reason.unwrap()
+    }
+
+    #[test]
+    fn arithmetic_and_test_brackets_are_refused() {
+        // The guard's reader skips inside `((...))`, quotes included, but zsh
+        // runs `((cmd))` as nested subshells, and bash runs a substitution a
+        // variable holds when arithmetic or `[[` reads it.
+        for command in [
+            "((echo ')'; gh pr ready 14; echo '('))",
+            "echo $((echo ')'; gh pr ready 14; echo '('))",
+            "((echo ')'; g$()h pr re$()ady 14; echo '('))",
+            "((echo ')'; g${x}h pr re${y}ady 14; echo '('))",
+            "x='a[$(gh pr ready 5)]'; (( x ))",
+            "x='a[$(gh pr ready 5)]'; echo $(( x ))",
+            "x='a[$(gh pr ready 5)]'; [[ x -eq 1 ]]",
+            "for ((i=0;i<1;i++)); do gh pr ready 5; done",
+        ] {
+            let why = reason(command);
+            assert!(
+                why.contains("`((`") || why.contains("`[[`"),
+                "{command}: {why}"
+            );
+        }
+        for command in [
+            "x='a[$(gh pr ready 5)]'; let x",
+            "x='a[$(gh pr ready 5)]'; echo ${a[x]}",
+            "x='a[$'; y='(gh pr ready 5)]'; echo ${a[$x$y]}",
+        ] {
+            assert!(reason(command).contains("text holding"), "{command}");
+        }
+        // Without gh and ready or merge, arithmetic and `[[` pass.
+        let host = Fake::new(&empty_review());
+        for command in [
+            "echo $((1+2))",
+            "for ((i=0;i<3;i++)); do echo $i; done",
+            "[[ -n $HOME ]] && echo yes",
+            "(( 1 )) && gh pr view 5",
+        ] {
+            assert!(passed(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn expansions_that_hide_gh_or_ready_are_read_through() {
+        for command in [
+            "g$()h pr re$()ady 14",
+            "g``h pr re``ady 14",
+            "g${x}h pr re${y}ady 14",
+            "g$@h pr re$@ady 14",
+            "g$()h pr $'\\x72eady' 14",
+            "$GH pr $'\\x72eady' 14",
+            "g$()h pr view 14",
+            "/opt/homebrew/bin/g? pr ready 14",
+            "/opt/homebrew/bin/g? pr rea?y 14",
+            "echo 14 | xargs /opt/homebrew/bin/g? pr ready",
+            "x=$(echo 'g'h); $x pr re$()ady 5",
+        ] {
+            reason(command);
+        }
+        // A command that expands anything is read, so one the reader cannot
+        // follow is refused.
+        reason("g$()h pr view 5 'oops");
+        // Honest commands with expansions or patterns still pass.
+        let host = Fake::new(&empty_review());
+        for command in [
+            "echo $HOME",
+            "awk '{print $1}' file",
+            "IFS=$'\\n'; for f in $(ls); do echo $f; done",
+            "ls *.md | xargs grep -l ready",
+            "case $x in a) echo a;; esac",
+            "gh pr view $(git branch --show-current) --json files --jq '.files[].path'",
+        ] {
+            assert!(passed(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn locale_quoting_is_refused() {
+        for command in [
+            "$\"gh\" pr ready 14",
+            "gh pr $\"ready\" 14",
+            "echo \"'\"; $\"gh\" pr ready 14; echo \"'\"",
+        ] {
+            assert!(reason(command).contains("$\"...\""), "{command}");
+        }
+    }
+
+    #[test]
+    fn monitor_commands_are_checked_like_bash() {
+        let monitor = |command: &str| serde_json::json!({"tool_name": "Monitor", "tool_input": {"command": command, "description": "x"}, "cwd": "/work/ostinato"});
+        assert_eq!(
+            code(&monitor("gh pr ready 5"), &Fake::new(&empty_review())),
+            2
+        );
+        assert_eq!(code(&monitor("gh pr ready 5"), &Fake::new(&filled())), 0);
+        assert_eq!(
+            code(&monitor("echo $(gh pr ready 5)"), &Fake::new(&filled())),
+            2
+        );
+        assert_eq!(code(&monitor("tail -f log"), &Fake::new("")), 0);
+        // A WebSocket monitor runs no shell; one with neither is refused.
+        let ws =
+            serde_json::json!({"tool_name": "Monitor", "tool_input": {"ws": {"url": "wss://x"}}});
+        assert_eq!(code(&ws, &Fake::new("")), 0);
+        let neither =
+            serde_json::json!({"tool_name": "Monitor", "tool_input": {"description": "x"}});
+        assert_eq!(code(&neither, &Fake::new("")), 2);
+        let both =
+            serde_json::json!({"tool_name": "Monitor", "tool_input": {"ws": {}, "command": 5}});
+        assert_eq!(code(&both, &Fake::new("")), 2);
     }
 
     // Inputs the hook cannot read.
