@@ -125,6 +125,16 @@ const SAFE_GIT_VARS: &[&str] = &[
 /// set or clear.
 const SESSION_VARS: &[&str] = &["OSTINATO_RUN", "CLAUDE_PROJECT_DIR"];
 
+/// The variables that choose which GitHub account gh acts as. `osti guard
+/// install` hands a session the agent's token in `GH_TOKEN`; a command that
+/// set or cleared one could act as someone else, the owner among them.
+const IDENTITY_VARS: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+
 /// Commands that set or clear shell variables named as their arguments.
 const SETTERS: &[&str] = &["export", "declare", "typeset", "local", "readonly", "unset"];
 
@@ -460,8 +470,8 @@ impl Walk<'_> {
             if LEADING_RESERVED.contains(&first.text.as_str()) {
                 words = rest;
             } else if let Some(name) = assignment(&first.text) {
-                if SESSION_VARS.contains(&name) {
-                    return Some(session_var(name));
+                if let Some(reason) = guarded_var(name) {
+                    return Some(reason);
                 }
                 if let Some(reason) = programs::variable(name, Some(&value_of(first))) {
                     return Some(reason);
@@ -646,6 +656,11 @@ impl Walk<'_> {
                  follow. Write the command out after env."
                     .to_owned(),
             );
+        }
+        if bare == "env"
+            && let Some(reason) = env_clears(args)
+        {
+            return Some(reason);
         }
         if SHELLS.contains(&bare) && reads_standard_input(args) {
             return Some(format!(
@@ -928,6 +943,12 @@ impl Walk<'_> {
                 self.git(&words, git_env)
             }
             "just" | "make" => recipe(name, args),
+            "security" => Some(
+                "security reads the macOS Keychain, which holds the owner's own \
+                 GitHub login, so an Ostinato session leaves it alone. The \
+                 agent's token is already in GH_TOKEN."
+                    .to_owned(),
+            ),
             _ => None,
         }
     }
@@ -1006,6 +1027,11 @@ impl Walk<'_> {
                 Some("an Ostinato session never merges: every merge is the owner's.".to_owned())
             }
             ("api", _) => api::check(args),
+            ("auth", Some(sub)) if sub != "status" => Some(format!(
+                "gh auth {sub} would show or change which GitHub account gh \
+                 acts as, and this Ostinato session acts as the agent account \
+                 it was given. gh auth status is fine."
+            )),
             ("alias", Some("set" | "import")) => Some(
                 "an Ostinato session sets no gh aliases: an alias can run \
                  anything, out of the guard's sight."
@@ -1349,6 +1375,82 @@ fn session_var(name: &str) -> String {
     )
 }
 
+/// The reason a command may not set or clear `name`, when it marks the
+/// session or chooses gh's account.
+fn guarded_var(name: &str) -> Verdict {
+    if SESSION_VARS.contains(&name) {
+        return Some(session_var(name));
+    }
+    IDENTITY_VARS.contains(&name).then(|| identity_var(name))
+}
+
+fn identity_var(name: &str) -> String {
+    format!(
+        "{name} chooses which GitHub account gh acts as, and this Ostinato \
+         session acts as the agent account it was given, so a command may not \
+         set or clear it."
+    )
+}
+
+/// `env` run with a variable cleared that marks the session or chooses
+/// gh's account (`-u GH_TOKEN`, `--unset=GH_TOKEN`, `-uGH_TOKEN`), or with
+/// the whole environment cleared (`-i`, `--ignore-environment`, a lone
+/// `-`), which drops the agent's token and leaves gh acting as the owner.
+/// env's options end at the first word that is not one.
+fn env_clears(args: &[Word]) -> Verdict {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let text = word.text.as_str();
+        if text == "-" || text == "--ignore-environment" {
+            return Some(env_clears_all());
+        }
+        if text == "--" || !text.starts_with('-') {
+            return None;
+        }
+        let unset = if text == "--unset" {
+            words.next().map(|w| w.text.clone())
+        } else if let Some(name) = text.strip_prefix("--unset=") {
+            Some(name.to_owned())
+        } else if text.starts_with("--") {
+            None
+        } else {
+            // A short cluster: -i, -u NAME, -uNAME, -iu NAME and the like.
+            // Every short option of env that takes a value (-u, -C, -S, -P)
+            // ends the cluster, the value running on or in the next word.
+            let mut unset = None;
+            for (at, flag) in text.char_indices().skip(1) {
+                match flag {
+                    'i' => return Some(env_clears_all()),
+                    'u' | 'C' | 'S' | 'P' => {
+                        let rest = text.get(at + 1..).unwrap_or_default();
+                        let value = if rest.is_empty() {
+                            words.next().map(|w| w.text.clone())
+                        } else {
+                            Some(rest.to_owned())
+                        };
+                        if flag == 'u' {
+                            unset = value;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            unset
+        };
+        if let Some(reason) = unset.as_deref().and_then(guarded_var) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn env_clears_all() -> String {
+    "env with the environment cleared drops the agent's GitHub token, so gh \
+     would act as the owner. Run the command without -i."
+        .to_owned()
+}
+
 fn runs_text_reason(name: &str, text: &str) -> String {
     format!(
         "{name} is given \"{text}\", which reads like a gh ready or merge, or a \
@@ -1422,8 +1524,8 @@ fn runnable_words<'w>(name: &str, args: &'w [Word]) -> Vec<&'w Word> {
 fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     for word in args.iter().filter(|w| !w.text.starts_with(['-', '+'])) {
         let var = word.text.split('=').next().unwrap_or_default();
-        if SESSION_VARS.contains(&var) {
-            return Some(session_var(var));
+        if let Some(reason) = guarded_var(var) {
+            return Some(reason);
         }
         if name == "unset" {
             continue;
@@ -2748,6 +2850,58 @@ mod tests {
             "GIT_AUTHOR_NAME=x git commit -m y",
             "export RUST_LOG=debug",
             "unset GIT_DIR",
+        ]);
+    }
+
+    #[test]
+    fn refuses_changing_the_github_account() {
+        assert_refused(&[
+            // The token variables, set or cleared.
+            "unset GH_TOKEN",
+            "unset GH_TOKEN; gh pr create --draft",
+            "export GH_TOKEN=x",
+            "GH_TOKEN= gh pr list",
+            "GITHUB_TOKEN=x gh issue list",
+            "declare -x GH_ENTERPRISE_TOKEN=x",
+            "readonly GITHUB_ENTERPRISE_TOKEN",
+            "GH_TOKEN=x",
+            // env clearing one, or the whole environment.
+            "env -u GH_TOKEN gh pr list",
+            "env --unset GH_TOKEN gh pr list",
+            "env --unset=GH_TOKEN gh pr list",
+            "env -uGH_TOKEN gh pr list",
+            "env -u OSTINATO_RUN gh pr list",
+            "env -i PATH=/usr/bin gh pr list",
+            "env -iu X gh pr list",
+            "env --ignore-environment gh pr list",
+            "env - gh pr list",
+            "timeout 60 env -u GH_TOKEN gh pr list",
+            "command env -u GITHUB_TOKEN git fetch",
+            // gh's own login, shown or changed.
+            "gh auth token",
+            "gh auth login --with-token",
+            "gh auth logout",
+            "gh auth switch -u jon",
+            "gh auth refresh -s repo",
+            "gh auth setup-git",
+            "gh auth TOKEN",
+            "/opt/homebrew/bin/gh auth token",
+            // The Keychain, where the owner's own login lives.
+            "security find-generic-password -s gh:github.com -w",
+            "security dump-keychain",
+            "/usr/bin/security find-internet-password -s github.com",
+            "command security find-generic-password -s x -w",
+        ]);
+        assert_allowed(&[
+            "gh auth status",
+            "gh auth",
+            "env FOO=1 gh pr list",
+            "env -u RUST_LOG cargo test",
+            "env -C /tmp ls",
+            "echo GH_TOKEN",
+            "printenv HOME",
+            "grep -r GH_TOKEN docs",
+            "git commit -m 'gh auth token is refused'",
         ]);
     }
 

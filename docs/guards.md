@@ -118,8 +118,10 @@ In order:
 
 1. The event is checked. It must be JSON with `hook_event_name` set to
    `PreToolUse` and a `tool_name`; a Bash event needs a text
-   `tool_input.command`. Anything else is refused, in any session. Other
-   fields are ignored, so a field Claude Code adds later refuses nothing.
+   `tool_input.command`. Anything else is refused, in any session, except
+   a `SessionStart` event, which hands the session the agent's identity
+   (see "The agent's identity" below). Other fields are ignored, so a
+   field Claude Code adds later refuses nothing.
 2. The session is worked out. It is an Ostinato session when
    `OSTINATO_RUN` is set to anything but empty, or when the marker file
    `.claude/ostinato-session` sits in the folder osti runs in, the event's
@@ -384,6 +386,22 @@ Keeping the guard in place:
   the hook sees (its environment comes from Claude Code), but no honest
   session does it.
 
+Keeping the agent's GitHub identity (see "The agent's identity"):
+
+- Setting or clearing `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` or
+  `GITHUB_ENTERPRISE_TOKEN`, with `export`, `unset` and the like or as an
+  assignment, which would leave gh acting as someone else, the owner
+  among them.
+- `env` clearing one of them or a session variable (`-u`, `--unset`,
+  `-uNAME`), or clearing the whole environment (`-i`,
+  `--ignore-environment`, a lone `-`), which drops the agent's token.
+- `gh auth` other than `gh auth status`: `token` would show the token in
+  use, and `login`, `logout`, `switch`, `refresh` and `setup-git` change
+  which account gh or git acts as.
+- `security`, the macOS Keychain program, in any form: the Keychain holds
+  the owner's own GitHub login, and the agent's token is already in
+  `GH_TOKEN`.
+
 Refusals an honest session will meet, and how to get past them:
 
 - A script piped or fed to a shell (`curl ... | sh`, `bash <<'EOF'`),
@@ -477,6 +495,118 @@ PATH outside a build folder, as `just install` puts there. With none, the
 install fails and says so. A `--force` flag would need a change to the
 argument parsing, which is the foundation's.
 
+The install must also be told who the sessions act as on GitHub, or told
+on purpose that there is no agent account; with neither, it writes nothing
+and fails. See the next section.
+
+## The agent's identity
+
+An Ostinato session acts on GitHub as a machine account of its own
+(`ostinato-agent` for Intrada, issue #11), not as the owner, so GitHub
+itself refuses its merges where a ruleset needs the owner's approval. The
+guard stops a session asking to merge; the account stops GitHub agreeing.
+
+### Telling the install
+
+The argument parsing is the foundation's, so the agent is given to the
+install in environment variables, as `OSTINATO_GUARD_OSTI` is:
+
+| Variable | Holds | For Intrada |
+| --- | --- | --- |
+| `OSTINATO_AGENT_KEYCHAIN_SERVICE` | The Keychain service holding the token | `ostinato-intrada-loop` |
+| `OSTINATO_AGENT_KEYCHAIN_ACCOUNT` | The Keychain account holding it | `ostinato-agent` |
+| `OSTINATO_AGENT_NAME` | Commit author and committer name; the account when unset | `ostinato-agent` |
+| `OSTINATO_AGENT_EMAIL` | Commit author and committer email | `356601309+ostinato-agent@users.noreply.github.com` |
+| `OSTINATO_GUARD_SECURITY` | The Keychain program by full path; `/usr/bin/security` when unset. The tests name a stand-in | |
+
+The service, account and email are required. A project with no agent
+account says so with `OSTINATO_AGENT=none`, and its sessions act as
+whoever runs them; `none` alongside any of the others is refused, so
+neither choice can be made by accident. An install that has neither fails
+before writing anything, since a silent skip would leave a forgotten
+setting acting as the owner. The install says on standard error which
+account the sessions act as, or that there is none. With `none`, an
+identity hook from an earlier install is removed.
+
+### What the install writes
+
+Beside the guard's `PreToolUse` hook, a `SessionStart` hook:
+
+    OSTINATO_AGENT_KEYCHAIN_SERVICE='...' OSTINATO_AGENT_KEYCHAIN_ACCOUNT='...'
+    OSTINATO_AGENT_NAME='...' OSTINATO_AGENT_EMAIL='...'
+    OSTINATO_GUARD_SECURITY='/usr/bin/security' '<path to osti>' guard
+    || { printf '%s\n' <refusing lines> >> "$CLAUDE_ENV_FILE"; exit 2; }
+    # osti guard agent identity
+
+(one line in the file). The settings hold where the token is, never the
+token. Running the install again replaces the hook; the comment at its end
+is how it is found.
+
+### What happens when a session starts
+
+`osti guard` reads the `SessionStart` event, runs the Keychain lookup once
+to check it works (the token is read and dropped, never shown), and
+appends to the file Claude Code names in `CLAUDE_ENV_FILE`. Claude Code
+runs that file as shell before every shell command the session sends:
+
+    export GH_TOKEN=osti-agent-token-missing
+    export GIT_CONFIG_COUNT=2
+    export GIT_CONFIG_KEY_0=credential.helper
+    export GIT_CONFIG_VALUE_0=
+    export GIT_CONFIG_KEY_1=credential.helper
+    export GIT_CONFIG_VALUE_1='!gh auth git-credential'
+    export GIT_AUTHOR_NAME='...'      (and the committer's, and both emails)
+    GH_TOKEN="$('/usr/bin/security' find-generic-password -s '...' -a '...' -w)" \
+      && [ -n "$GH_TOKEN" ] || { echo '...' >&2; exit 2; }
+    export GH_TOKEN
+
+So gh acts as the agent through `GH_TOKEN`; git pushes as the agent, the
+empty helper clearing the owner's (macOS's own `osxkeychain` among them)
+before gh's is added; and commits are authored as the agent. Nothing is
+printed to standard output, which Claude Code would add to the session's
+context.
+
+The token is looked up afresh by each command and never written down. The
+env file was checked on 14 November 2026 and is world readable (mode 644,
+under `~/.claude/session-env/<session>/`), so it holds only the lookup.
+Each lookup costs a few hundredths of a second.
+
+### Failing safe
+
+Claude Code cannot stop a session from a `SessionStart` hook: exit 2 only
+shows a notice and the session carries on. So no failure is left to stop
+it; each one leaves every later command refused instead, and never falls
+back to the owner's login:
+
+- The lookup fails at start, or a setting is missing or unusable: osti
+  writes lines that set a placeholder token and then refuse every command
+  with the reason, and exits 2 so the notice shows.
+- osti cannot run at all: the hook's own fallback writes the same lines.
+- The lookup fails later, say the token was removed mid-session: the
+  lookup line refuses that command.
+- The file is cut short: the placeholder token and the credential helper
+  come first, so gh and git fail rather than act as the owner.
+
+### The check behind this
+
+On 14 November 2026, with Claude Code 2.1.325, two throwaway background
+sessions (`claude --bg --model haiku`) in scratch folders, each with a
+`SessionStart` hook that appended a lookup line through a stand-in for the
+Keychain program, and a `PreToolUse` hook that recorded what it saw:
+
+- The `SessionStart` hook ran in a background session, with source
+  `startup` and `CLAUDE_ENV_FILE` set, and a variable it wrote reached the
+  session's shell command, the stand-in token included.
+- With the stand-in failing, the lookup line's `exit 2` stopped the
+  command: the file it would have made was never made, and the session
+  saw the message.
+- The variables did not reach the `PreToolUse` hook, so the guard does
+  not depend on them.
+
+Not checked: what resume and compaction do to the env file. A resumed
+session runs `SessionStart` again, and the lines are safe to append
+twice.
+
 ## Known limits
 
 - The hook covers Bash only. A GitHub MCP tool, or any other tool that
@@ -484,6 +614,19 @@ argument parsing, which is the foundation's.
   Write tool changing the marker, `.git/config` or a script. The push
   rule reads git's push settings at push time, so an edited
   `.git/config` is still caught there.
+- The session still runs as the owner's macOS user, so it can reach the
+  owner's own gh login and Keychain if it goes looking. The guard refuses
+  the plain ways (`gh auth token`, `env -u GH_TOKEN`, `unset GH_TOKEN`,
+  `security`), and a merge or ready is refused whatever account asks, but
+  code the guard does not read (a script file, python, a gh config folder
+  copied elsewhere) can still get round the identity. Running loops as a
+  separate macOS user would close this; it is a later issue.
+- When Claude Code gives the `SessionStart` hook no `CLAUDE_ENV_FILE`,
+  there is nowhere to write, so the session starts as the owner with only
+  a notice saying so. The check above found it set in a background
+  session.
+- The identity covers Bash only. A GitHub MCP tool or another tool that
+  talks to GitHub uses its own login.
 - A comment, label or review that a merge bot or workflow acts on (an
   automerge label, a bot command in a comment) can merge out of sight;
   the guard allows comments and labels.

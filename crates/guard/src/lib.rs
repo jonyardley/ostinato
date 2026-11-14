@@ -6,6 +6,7 @@
 
 mod api;
 mod git;
+mod identity;
 mod install;
 mod json;
 mod programs;
@@ -27,6 +28,13 @@ pub use shell::{MAX_DEPTH, Parsed, Redirect, Simple, Syntax, Word, parse};
 /// reserved words that open a compound command, the words that open a line
 /// with no command of its own, and the commands that run another command.
 pub use rules::{HEADERS, LEADING_RESERVED, WRAPPERS, is_wrapper};
+
+/// The agent's GitHub identity, which `osti guard install` hands a session
+/// (docs/guards.md, "The agent's identity"), and the variables the install
+/// reads it from.
+pub use identity::{
+    ACCOUNT_VAR, AGENT_VAR, Agent, EMAIL_VAR, Identity, NAME_VAR, SECURITY_VAR, SERVICE_VAR,
+};
 
 /// The environment variable that marks an Ostinato session: any value but
 /// empty. The loop sets it for `osti write` anyway, so its sessions carry
@@ -59,6 +67,10 @@ pub enum GuardError {
     /// The worktree or its settings file could not be read or written.
     #[error("{path} {why}")]
     Settings { path: PathBuf, why: String },
+    /// The agent's identity could not be read from the settings, or handed
+    /// to a session.
+    #[error("{0}")]
+    Identity(String),
 }
 
 /// Whether the session running the command is an Ostinato session, which
@@ -280,14 +292,21 @@ fn decide(event: &Event, session: Session, branches: &[String], repo: &dyn git::
 
 /// The whole hook: reads the event, works out the session from the event's
 /// working directory and `process_cwd`, and decides. This is what
-/// `osti guard` runs.
+/// `osti guard` runs. A `SessionStart` event, from the hook `osti guard
+/// install` adds for the agent's identity, hands the session that identity
+/// instead and is allowed when that works.
 ///
 /// # Errors
 ///
-/// [`GuardError::BadEvent`] for a malformed event and
-/// [`GuardError::Marker`] when the marker cannot be looked for; the caller
-/// refuses on either.
+/// [`GuardError::BadEvent`] for a malformed event,
+/// [`GuardError::Marker`] when the marker cannot be looked for, and
+/// [`GuardError::Identity`] when a session could not be given the agent's
+/// identity; the caller refuses on any.
 pub fn run_hook(hook_input: &str, process_cwd: &Path) -> Result<Decision, GuardError> {
+    if is_session_start(hook_input) {
+        identity::session_start(|var| std::env::var_os(var))?;
+        return Ok(Decision::Allow);
+    }
     let event = Event::parse(hook_input)?;
     let project = project_dir();
     let mut dirs = vec![process_cwd];
@@ -301,19 +320,31 @@ pub fn run_hook(hook_input: &str, process_cwd: &Path) -> Result<Decision, GuardE
     Ok(decide(&event, found.session, &found.branches, &git::Git))
 }
 
+/// Whether the hook input is a `SessionStart` event: a JSON object whose
+/// `hook_event_name` is `SessionStart`. Anything else goes on to be read as
+/// a `PreToolUse` event, and refused when it is not one.
+fn is_session_start(hook_input: &str) -> bool {
+    serde_json::from_str::<Value>(hook_input).is_ok_and(|value| {
+        value.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart")
+    })
+}
+
 /// Writes the guard hook into `worktree`'s local Claude settings
 /// (`.claude/settings.local.json`) and returns the file it wrote. The hook
 /// runs the osti at `osti`, by its full path, so it does not depend on the
-/// session's PATH. Other settings and hooks in the file are kept; an older
-/// guard hook is replaced, so running it twice adds nothing.
+/// session's PATH. With an agent account, a `SessionStart` hook that hands
+/// the session the agent's GitHub identity goes in too; with
+/// [`Agent::None`], any such hook from an earlier install is removed. Other
+/// settings and hooks in the file are kept; older guard and identity hooks
+/// are replaced, so running it twice adds nothing.
 ///
 /// # Errors
 ///
 /// [`GuardError::Settings`] when the worktree is not a folder, or the file
 /// cannot be read, is not a JSON object of the expected shape, or cannot be
 /// written. A file it cannot read is left as it is.
-pub fn install(worktree: &Path, osti: &Path) -> Result<PathBuf, GuardError> {
-    install::install(worktree, osti)
+pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, GuardError> {
+    install::install(worktree, osti, agent)
 }
 
 #[cfg(test)]

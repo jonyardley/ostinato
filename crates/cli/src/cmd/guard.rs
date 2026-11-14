@@ -31,16 +31,31 @@ pub fn run(args: &GuardArgs) -> CmdResult {
             for name in default_branches {
                 check_branch_name(name)?;
             }
+            // The agent settings are read first, so an install that was not
+            // told who sessions act as writes nothing (docs/guards.md, "The
+            // agent's identity").
+            let agent = ostinato_guard::Agent::from_env(|var| std::env::var_os(var))?;
             let osti = osti_for_hook(*force)?;
             // The marker is read and its new text built before anything is
             // written, so a marker that cannot be read fails the install
             // with the hook still unwritten.
             let marker = marker_with_branches(worktree, default_branches)?;
-            let written = ostinato_guard::install(worktree, &osti)?;
+            let written = ostinato_guard::install(worktree, &osti, &agent)?;
             if let Some((path, bytes)) = marker {
                 write_marker(&path, &bytes)?;
             }
             println!("{}", written.display());
+            match &agent {
+                ostinato_guard::Agent::Account(identity) => eprintln!(
+                    "osti guard install: sessions here act on GitHub as {}",
+                    identity.account()
+                ),
+                ostinato_guard::Agent::None => eprintln!(
+                    "osti guard install: no agent account, as {}=none says; \
+                     sessions here act on GitHub as whoever runs them",
+                    ostinato_guard::AGENT_VAR
+                ),
+            }
             Ok(ExitCode::SUCCESS)
         }
         None => {
