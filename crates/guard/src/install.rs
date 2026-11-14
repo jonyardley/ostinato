@@ -95,9 +95,9 @@ pub const DENY_RULES: &[&str] = &[
     "Edit(/.claude/ostinato-session)",
 ];
 
-/// Puts the guard's `PreToolUse` hook on Bash and Monitor into `settings`, replacing an
-/// older guard hook and leaving every other hook, and the order of every
-/// key, alone.
+/// Puts the guard's `PreToolUse` hook on Bash and Monitor into `settings`,
+/// replacing an older guard hook and leaving every other hook, and the
+/// order of every key, alone.
 fn add_hook(settings: &mut Json, command: &str) -> Result<(), String> {
     let Json::Object(root) = settings else {
         return Err("does not hold a JSON object; left as it is".to_owned());

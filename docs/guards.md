@@ -666,9 +666,10 @@ don't match"), so only `Edit` rules are written. The leading `/` anchors
 a rule in the local settings at the session's primary working folder,
 the worktree the loop starts it in. The rules name those two files and
 nothing wider, so a session may still edit the rest of `.claude`, such
-as `.claude/commands`. Claude Code also applies these rules to file
-commands it recognises in Bash (`sed`, `tee` and the like) and to
-redirections such as `> .claude/settings.local.json`.
+as `.claude/commands`. Claude Code's permissions page says it also
+applies these rules to file commands it recognises in Bash (`sed`, `tee`
+and the like) and to redirections such as
+`> .claude/settings.local.json`.
 
 A settings file that is not valid JSON, or not of the
 expected shape, is left alone and the install fails.
@@ -922,16 +923,21 @@ in the environment the session was started from.
   `command`; the tests use that shape.
 
 So gh in Monitor acts as the agent, and the guard does not refuse it.
-Not checked: a failing lookup line's `exit 2` under Monitor. Whatever it
+Not checked: a failing lookup line's `exit 2` under Monitor (whatever it
 does, the safe lines come first, so gh and git there fail rather than act
-as the owner.
+as the owner), and the guard's own exit 2 refusing a live Monitor call:
+the probe saw the `Bash|Monitor` hook fire on Monitor, and the tests run
+the written hook on a Monitor event, but no live Monitor call was
+refused.
 
 A second throwaway session the same day checked the deny rules, with the
 two rules above in its local settings and Edit and Write allowed. Write
 and Edit on `.claude/ostinato-session` and Write on
 `.claude/settings.local.json` were refused ("File is in a directory that
 is denied by your permission settings."), and an Edit to
-`.claude/commands/probe.md` beside them went through.
+`.claude/commands/probe.md` beside them went through. Not tried: the
+Edit tool on `.claude/settings.local.json`, and the rules against Bash
+file commands and redirections, which rest on the permissions page.
 
 ## Known limits
 
@@ -943,11 +949,12 @@ is denied by your permission settings."), and an Edit to
 - The deny rules cover the worktree's own `.claude/settings.local.json`
   and marker, anchored at the folder the session starts in. A session
   started in a folder below the worktree, or a marker in a folder above
-  it (which the guard still reads), is not covered. Nor is code the
-  guard does not read writing either file: a script, python, or a shell
-  command Claude Code does not recognise as writing a file. A settings
-  file that is a symbolic link is protected only where Claude Code
-  matches the link or its target.
+  it (which the guard still reads), is not covered by them. In a shell
+  command, the guard's own rules (crates/guard/src/protect.rs) refuse
+  changing the marker or anything in `.claude` wherever it sits; code
+  the guard does not read (a script, python) can still write either
+  file. A settings file that is a symbolic link is protected only where
+  Claude Code matches the link or its target.
 - The hook runs osti by its full path, and nothing stops a session
   replacing the program at that path (`just install`, `cargo install`
   over an osti the hook names, or a copy into place), which would run in
