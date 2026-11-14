@@ -1416,7 +1416,9 @@ const FAKE_TOKEN: &str = "stand-in-token-for-tests-0000";
 /// Writes a stand-in for `/usr/bin/security` into `dir`: it prints
 /// `FAKE_TOKEN` for the service and account the tests use, and fails as
 /// the real one does when the item is missing, or once a file named `fail`
-/// sits beside it.
+/// sits beside it. Run with `CLAUDE_ENV_FILE` set, as at session start, it
+/// first copies that file to `snapshot.sh` beside it, so a test can see
+/// what the file held while the Keychain was being asked.
 fn fake_security(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("security");
@@ -1425,9 +1427,11 @@ fn fake_security(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
         &path,
         format!(
             "#!/bin/sh\n\
+             [ -n \"$CLAUDE_ENV_FILE\" ] && cp \"$CLAUDE_ENV_FILE\" '{}'\n\
              [ -e '{}' ] && {{ echo 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.' >&2; exit 44; }}\n\
              [ \"$*\" = 'find-generic-password -s test-service -a test-bot -w' ] || {{ echo \"security: unexpected $*\" >&2; exit 45; }}\n\
              echo '{FAKE_TOKEN}'\n",
+            dir.join("snapshot.sh").display(),
             fail.display()
         ),
     )?;
@@ -1533,7 +1537,19 @@ fn run_start(
 /// Runs `then` with sh after reading `env_file`, as Claude Code does before
 /// each shell command, in `dir`.
 fn after_env(env_file: &Path, then: &str, dir: &Path) -> Result<Output, Box<dyn Error>> {
-    let mut sh = Command::new("sh");
+    after_env_in("sh", env_file, then, dir, &[])
+}
+
+/// [`after_env`] with the shell `shell`, and `launcher` set as the
+/// environment whoever launched the session passed on.
+fn after_env_in(
+    shell: &str,
+    env_file: &Path,
+    then: &str,
+    dir: &Path,
+    launcher: &[(&str, &str)],
+) -> Result<Output, Box<dyn Error>> {
+    let mut sh = Command::new(shell);
     sh.arg("-c")
         .arg(format!(". \"$1\"\n{then}"))
         .arg("sh")
@@ -1548,7 +1564,35 @@ fn after_env(env_file: &Path, then: &str, dir: &Path) -> Result<Output, Box<dyn 
             sh.env_remove(key);
         }
     }
+    sh.envs(launcher.iter().copied());
     Ok(sh.output()?)
+}
+
+/// What a command run after `env_file` sees: `GH_TOKEN`, the
+/// `safe.directory` settings and the credential helpers, each list joined
+/// with `|`, run by `shell` with the launcher's own `GIT_CONFIG_*` slot.
+fn seen_after(shell: &str, env_file: &Path, dir: &Path) -> Result<String, Box<dyn Error>> {
+    let out = after_env_in(
+        shell,
+        env_file,
+        "printf '%s#' \"$GH_TOKEN\"; \
+         git config --get-all safe.directory | tr '\\n' '|'; printf '#'; \
+         git config --get-all credential.helper | tr '\\n' '|'",
+        dir,
+        &[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "safe.directory"),
+            ("GIT_CONFIG_VALUE_0", "x"),
+        ],
+    )?;
+    if out.status.code() != Some(0) {
+        return Err(format!(
+            "{shell} after the env file failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8(out.stdout)?)
 }
 
 #[test]
@@ -1688,6 +1732,26 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
     // gh, which answers with GH_TOKEN.
     assert!(got.ends_with("||!gh auth git-credential|"), "{got}");
 
+    // A GIT_CONFIG_* slot the launcher passed in survives: the identity's
+    // helpers go in the slots after it. sh is dash on CI; zsh is checked
+    // too where it is installed, as on macOS, since a session may use it.
+    let mut shells = vec!["sh"];
+    if Path::new("/bin/zsh").exists() {
+        shells.push("/bin/zsh");
+    }
+    for shell in shells {
+        let seen = seen_after(shell, &env_file, &dir)?;
+        let (token, rest) = seen.split_once('#').ok_or("no token part")?;
+        let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
+        assert_eq!(token, FAKE_TOKEN, "{shell}: {seen}");
+        assert_eq!(safe, "x|", "{shell}: {seen}");
+        let list: Vec<&str> = helpers.split('|').collect();
+        assert!(
+            list.ends_with(&["", "!gh auth git-credential", ""]),
+            "{shell}: {seen}"
+        );
+    }
+
     // When the lookup stops working mid-session, each command is refused
     // rather than run with no token.
     std::fs::write(dir.join("fail"), "")?;
@@ -1695,6 +1759,86 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8(out.stderr)?.contains("could not read the agent's GitHub token"));
     assert!(!dir.join("ran").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn the_safe_lines_are_written_before_the_keychain_is_asked() -> TestResult {
+    let dir = scratch("agent-snapshot")?;
+    let security = fake_security(&dir)?;
+    let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
+    let command = start_command(&settings)?;
+    let env_file = dir.join("env.sh");
+    let out = run_start(&command, &dir, Some(&env_file), &[])?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The stand-in copied the env file while it was being asked: a hook
+    // stopped then leaves the placeholder token and the cleared helper,
+    // with gh's helper not yet added, so gh and git fail rather than act
+    // as the owner, and the launcher's own slot survives.
+    let snapshot = dir.join("snapshot.sh");
+    let held = std::fs::read_to_string(&snapshot)?;
+    assert!(!held.contains("find-generic-password"), "{held}");
+    let seen = seen_after("sh", &snapshot, &dir)?;
+    let (token, rest) = seen.split_once('#').ok_or("no token part")?;
+    let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
+    assert_eq!(token, "osti-agent-token-missing", "{seen}");
+    assert_eq!(safe, "x|", "{seen}");
+    assert!(
+        helpers.split('|').collect::<Vec<_>>().ends_with(&["", ""]),
+        "{seen}"
+    );
+    assert!(!helpers.contains("!gh"), "{seen}");
+
+    // A later start on that cut short file finishes it: the second copy
+    // of the safe lines reuses the same slot, so the helpers still end
+    // with the cleared one then gh's, and the launcher's slot survives.
+    let resumed = dir.join("resumed.sh");
+    std::fs::copy(&snapshot, &resumed)?;
+    let out = run_start(&command, &dir, Some(&resumed), &[])?;
+    assert_eq!(out.status.code(), Some(0));
+    let seen = seen_after("sh", &resumed, &dir)?;
+    let (token, rest) = seen.split_once('#').ok_or("no token part")?;
+    let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
+    assert_eq!(token, FAKE_TOKEN, "{seen}");
+    assert_eq!(safe, "x|", "{seen}");
+    let list: Vec<&str> = helpers.split('|').collect();
+    assert!(
+        list.ends_with(&["", "!gh auth git-credential", ""]),
+        "{seen}"
+    );
+    assert_eq!(list.iter().filter(|h| h.is_empty()).count(), 2, "{seen}");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_repeat_start_adds_no_second_identity_block() -> TestResult {
+    let dir = scratch("agent-repeat")?;
+    let security = fake_security(&dir)?;
+    let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
+    let command = start_command(&settings)?;
+    let env_file = dir.join("env.sh");
+    let out = run_start(&command, &dir, Some(&env_file), &[])?;
+    assert_eq!(out.status.code(), Some(0));
+    let first = std::fs::read_to_string(&env_file)?;
+
+    // Resume, clear and compaction run the hook again on the same file:
+    // nothing is added, so each command still pays for one lookup.
+    let out = run_start(&command, &dir, Some(&env_file), &[])?;
+    assert_eq!(out.status.code(), Some(0));
+    let again = std::fs::read_to_string(&env_file)?;
+    assert_eq!(again, first);
+    assert_eq!(again.matches("find-generic-password").count(), 1);
+    let seen = seen_after("sh", &env_file, &dir)?;
+    assert!(seen.starts_with(&format!("{FAKE_TOKEN}#x|#")), "{seen}");
+    assert!(seen.ends_with("|!gh auth git-credential|"), "{seen}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

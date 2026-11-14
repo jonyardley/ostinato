@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::GuardError;
-use crate::identity::{Agent, HOOK_TAIL, shell_quote};
+use crate::identity::{Agent, HOOK_TAIL, HOOK_TIMEOUT_SECS, shell_quote};
 use crate::json::{Json, entry};
 
 /// What every guard hook command ends with, so a reinstall can find the
@@ -121,9 +121,11 @@ fn is_guard_hook(hook: &Json) -> bool {
 
 /// Puts the identity's `SessionStart` hook, `command`, into `settings`,
 /// replacing one from an earlier install; with `None`, only removes such a
-/// hook. Every other hook, and the order of every key, is left alone. A
-/// settings file with no `SessionStart` list gains one only when there is
-/// a hook to add.
+/// hook. An entry left with no hooks by that removal goes too; one that had
+/// none to begin with stays. Every other hook, and the order of every key,
+/// is left alone. A settings file with no `SessionStart` list gains one
+/// only when there is a hook to add. The hook carries a `timeout` longer
+/// than osti's own wait for the Keychain.
 fn set_identity_hook(settings: &mut Json, command: Option<&str>) -> Result<(), String> {
     let Json::Object(root) = settings else {
         return Err("does not hold a JSON object; left as it is".to_owned());
@@ -137,12 +139,14 @@ fn set_identity_hook(settings: &mut Json, command: Option<&str>) -> Result<(), S
     let Some(Json::Array(start)) = entry(hooks, "SessionStart", || Json::Array(Vec::new())) else {
         return Err("has a hooks.SessionStart that is not a list; left as it is".to_owned());
     };
-    for item in start.iter_mut() {
-        if let Some(Json::Array(list)) = item.get_mut("hooks") {
+    start.retain_mut(|item| match item.get_mut("hooks") {
+        Some(Json::Array(list)) => {
+            let before = list.len();
             list.retain(|hook| !is_identity_hook(hook));
+            list.len() == before || !list.is_empty()
         }
-    }
-    start.retain(|item| !matches!(item.get("hooks"), Some(Json::Array(list)) if list.is_empty()));
+        _ => true,
+    });
     if let Some(command) = command {
         let text = |value: &str| Json::String(value.to_owned());
         start.push(Json::Object(vec![(
@@ -150,6 +154,7 @@ fn set_identity_hook(settings: &mut Json, command: Option<&str>) -> Result<(), S
             Json::Array(vec![Json::Object(vec![
                 ("type".to_owned(), text("command")),
                 ("command".to_owned(), text(command)),
+                ("timeout".to_owned(), Json::Number(HOOK_TIMEOUT_SECS.into())),
             ])]),
         )]));
     }
@@ -233,18 +238,32 @@ mod tests {
         let mut settings = j(json!({
             "hooks": { "SessionStart": [
                 { "hooks": [{ "type": "command", "command": "other" }] },
+                { "matcher": "resume", "hooks": [] },
                 { "hooks": [{ "type": "command", "command": tail("old") }] }
             ] }
         }));
         set_identity_hook(&mut settings, Some(&tail("new"))).unwrap();
         set_identity_hook(&mut settings, Some(&tail("new"))).unwrap();
+        // The entry the user wrote with no hooks stays; the one the old
+        // identity hook left empty goes.
         assert_eq!(
             serde_json::to_value(&settings).unwrap(),
             json!({ "hooks": { "SessionStart": [
                 { "hooks": [{ "type": "command", "command": "other" }] },
-                { "hooks": [{ "type": "command", "command": tail("new") }] }
+                { "matcher": "resume", "hooks": [] },
+                { "hooks": [{ "type": "command", "command": tail("new"), "timeout": HOOK_TIMEOUT_SECS }] }
             ] } })
         );
+        // Removing it leaves the user's entries alone.
+        set_identity_hook(&mut settings, None).unwrap();
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap(),
+            json!({ "hooks": { "SessionStart": [
+                { "hooks": [{ "type": "command", "command": "other" }] },
+                { "matcher": "resume", "hooks": [] }
+            ] } })
+        );
+        const { assert!(HOOK_TIMEOUT_SECS > crate::identity::CHECK_WAIT.as_secs()) };
         // With no agent account, a file with no SessionStart gains none.
         let mut bare = j(json!({ "hooks": {} }));
         set_identity_hook(&mut bare, None).unwrap();

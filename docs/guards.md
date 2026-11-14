@@ -389,19 +389,34 @@ Keeping the guard in place:
 Keeping the agent's GitHub identity (see "The agent's identity"):
 
 - Setting or clearing `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` or
-  `GITHUB_ENTERPRISE_TOKEN`, with `export`, `unset` and the like or as an
-  assignment, which would leave gh acting as someone else, the owner
-  among them.
+  `GITHUB_ENTERPRISE_TOKEN`, which would leave gh acting as someone else,
+  the owner among them: with `export`, `unset` and the like (`+=` and
+  `NAME[0]` included) or as an assignment; with `read`, `printf -v`,
+  zsh's `print -v` and `vared`, `mapfile` or `readarray`, `getopts`,
+  `let`, `set -A`, `integer` or `float`; as a `for` or `select` loop's
+  variable; or through a name reference (`declare -n`, `typeset -n`,
+  `local -n` or `nameref` on a line naming one of them).
+- zsh's `-m` patterns on `unset`, `typeset` and the like, which can match
+  one of them.
+- A setter whose variable's name is built from a variable (`unset "$N"`,
+  `export "$V"=`, `export GH_"$X"=`, `read -r "$N"`, `printf -v "$N"`),
+  whatever the line mentions, since the guard cannot tell what it sets.
+  `local DIR="$1"`, where only the value is built, is fine.
 - `env` clearing one of them or a session variable (`-u`, `--unset`,
   `-uNAME`), or clearing the whole environment (`-i`,
-  `--ignore-environment`, a lone `-`), which drops the agent's token.
+  `--ignore-environment`, a lone `-`), and `exec -c`, which drop the
+  agent's token.
 - `gh auth` other than `gh auth status`, and `gh auth status` with
   `--show-token` or `-t`: `token` and `--show-token` would show the token
   in use, and `login`, `logout`, `switch`, `refresh` and `setup-git` change
   which account gh or git acts as.
 - `security`, the macOS Keychain program, in any form: the Keychain holds
-  the owner's own GitHub login, and the agent's token is already in
-  `GH_TOKEN`.
+  the owner's own GitHub login. Where the project has an agent account,
+  its token reaches each command in `GH_TOKEN` without it.
+- git's credential helpers run directly, `git credential-<name>` or
+  `git-credential-<name>` (`git credential-osxkeychain get`), which would
+  print a stored login, the owner's among them. `git credential fill`
+  runs, since it asks only the session's own helpers.
 
 Refusals an honest session will meet, and how to get past them:
 
@@ -540,25 +555,36 @@ Beside the guard's `PreToolUse` hook, a `SessionStart` hook:
     || { printf '%s\n' <refusing lines> >> "$CLAUDE_ENV_FILE"; exit 2; }
     # osti guard agent identity
 
-(one line in the file). The settings hold where the token is, never the
-token. Every setting is set on the command, `OSTINATO_AGENT` pinned empty,
-so nothing left in the environment by whoever launched the session
-changes them. Running the install again replaces the hook; the comment at
-its end is how it is found.
+(one line in the file), with `"timeout": 30` beside it: longer than the
+20 seconds osti waits for the Keychain, so osti gives up and writes the
+refusing lines before Claude Code would stop the hook. The settings hold
+where the token is, never the token. Every setting is set on the command,
+`OSTINATO_AGENT` pinned empty, so nothing left in the environment by
+whoever launched the session changes them. Running the install again
+replaces the hook; the comment at its end is how it is found. An entry in
+the `SessionStart` list that the old hook's removal leaves empty goes too;
+one written with no hooks stays.
 
 ### What happens when a session starts
 
-`osti guard` reads the `SessionStart` event, runs the Keychain lookup once
-to check it works (the token is read and dropped, never shown), and
-appends to the file Claude Code names in `CLAUDE_ENV_FILE`. Claude Code
-runs that file as shell before every shell command the session sends:
+`osti guard` reads the `SessionStart` event and appends to the file
+Claude Code names in `CLAUDE_ENV_FILE`, which Claude Code runs as shell
+before every shell command the session sends. First, before asking the
+Keychain anything, the safe lines:
 
     export GH_TOKEN=osti-agent-token-missing
-    export GIT_CONFIG_COUNT=2
-    export GIT_CONFIG_KEY_0=credential.helper
-    export GIT_CONFIG_VALUE_0=
-    export GIT_CONFIG_KEY_1=credential.helper
-    export GIT_CONFIG_VALUE_1='!gh auth git-credential'
+    osti_guard_slot=${osti_guard_slot:-${GIT_CONFIG_COUNT:-0}}
+    case $osti_guard_slot in ''|*[!0-9]*) osti_guard_slot=0 ;; esac
+    export "GIT_CONFIG_KEY_$osti_guard_slot=credential.helper" "GIT_CONFIG_VALUE_$osti_guard_slot="
+    export GIT_CONFIG_COUNT=$((osti_guard_slot + 1))
+
+Then it runs the Keychain lookup once to check it works (the token is read
+and dropped, never shown), waiting at most 20 seconds, and once it has,
+appends the rest:
+
+    osti_guard_gh=$((osti_guard_slot + 1))
+    export "GIT_CONFIG_KEY_$osti_guard_gh=credential.helper" "GIT_CONFIG_VALUE_$osti_guard_gh="'!gh auth git-credential'
+    export GIT_CONFIG_COUNT=$((osti_guard_slot + 2))
     export GIT_AUTHOR_NAME='...'      (and the committer's, and both emails)
     GH_TOKEN="$('/usr/bin/security' find-generic-password -s '...' -a '...' -w)" \
       && [ -n "$GH_TOKEN" ] || { echo '...' >&2; exit 2; }
@@ -569,6 +595,20 @@ empty helper clearing the owner's (macOS's own `osxkeychain` among them)
 before gh's is added; and commits are authored as the agent. Nothing is
 printed to standard output, which Claude Code would add to the session's
 context.
+
+The helpers go in the `GIT_CONFIG_*` slots after any the launcher passed
+in, so those survive; a count that is not a number is taken as none
+before any arithmetic, so it cannot cut the file short. The slot is kept
+in a shell variable, never exported, so reading the file twice in one
+shell, or a second copy of the safe lines, reuses it. Every line is valid
+sh and zsh; the tests run the file with sh (dash on CI) and, where it is
+installed, zsh.
+
+A repeat start (resume, clear or compaction run the hook again) whose
+file already holds this identity's lookup line, which comes only at the
+end of a whole block, writes nothing, so each command still pays for one
+lookup. A file holding only the safe lines, from a hook stopped while the
+Keychain waited, is finished by the next start.
 
 The token is looked up afresh by each command and never written down. The
 env file was checked on 14 November 2026 and is world readable (mode 644,
@@ -583,14 +623,24 @@ shows a notice and the session carries on. So no failure is left to stop
 it; each one leaves every later command refused instead, and never falls
 back to the owner's login:
 
-- The lookup fails at start, or a setting is missing or unusable: osti
-  writes lines that set a placeholder token and then refuse every command
-  with the reason, and exits 2 so the notice shows.
-- osti cannot run at all: the hook's own fallback writes the same lines.
+- A setting is missing or unusable: osti writes lines that set a
+  placeholder token and then refuse every command with the reason, and
+  exits 2 so the notice shows.
+- The safe lines (the placeholder token and the cleared credential
+  helper) are written before the Keychain is asked, so whatever happens
+  after, gh and git fail rather than act as the owner.
+- The lookup fails at start, or gives no answer within 20 seconds (a
+  Keychain prompt nobody answers in a background session): osti stops it
+  and writes the refusing lines after the safe ones.
+- Claude Code stops the hook at its 30 second timeout, or the hook dies
+  some other way, before the rest is written: the safe lines are already
+  there.
+- osti cannot run at all: the hook's own fallback writes the refusing
+  lines.
 - The lookup fails later, say the token was removed mid-session: the
   lookup line refuses that command.
-- The file is cut short: the placeholder token and the credential helper
-  come first, so gh and git fail rather than act as the owner.
+- The file is cut short anywhere: the placeholder token and the cleared
+  helper come first, and gh's helper and the lookup last.
 
 ### The check behind this
 
@@ -613,13 +663,18 @@ branch, the stand-in Keychain program, a test account) and no hand-written
 script. Its one command printed the stand-in token from `GH_TOKEN`, the
 agent's name from `GIT_AUTHOR_NAME`, and the credential helpers
 `osxkeychain`, an empty one, then `!gh auth git-credential`: the empty one
-clears macOS's own, so git asks only gh.
+clears macOS's own, so git asks only gh. That session had the earlier
+lines, which wrote the whole block at once in fixed slots 0 and 1; the
+lines above, split around the check and placed after the launcher's
+slots, were checked only by the tests.
 
 Not checked: the real Keychain from a background session, which may ask
-the owner to allow `security` the first time. And what resume and
-compaction do to the env file. A resumed
-session runs `SessionStart` again, and the lines are safe to append
-twice.
+the owner to allow `security` the first time; the 20 second wait bounds
+that, and the tests check it with a stand-in that never answers. And what
+resume and compaction do to the env file in a live session: the tests
+check that a second start on the same file adds nothing, and that a start
+on a file cut short after the safe lines finishes it. The 30 second hook
+timeout was not tried in a live session either.
 
 ## Known limits
 
@@ -630,8 +685,9 @@ twice.
   `.git/config` is still caught there.
 - The session still runs as the owner's macOS user, so it can reach the
   owner's own gh login and Keychain if it goes looking. The guard refuses
-  the plain ways (`gh auth token`, `env -u GH_TOKEN`, `unset GH_TOKEN`,
-  `security`), and a merge or ready is refused whatever account asks, but
+  the plain ways (`gh auth token`, `env -u GH_TOKEN`, `exec -c`, `unset
+  GH_TOKEN`, `read GH_TOKEN`, `security`, `git credential-osxkeychain
+  get`), and a merge or ready is refused whatever account asks, but
   code the guard does not read (a script file, python, a gh config folder
   copied elsewhere) can still get round the identity. Running loops as a
   separate macOS user would close this; it is a later issue.
