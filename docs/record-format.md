@@ -133,20 +133,25 @@ use:
 | Code | The attempt parked because |
 | --- | --- |
 | `permission_prompt` | a session asked for a permission nobody was there to give |
-| `needs_decision` | the work needs the owner to decide something |
-| `silence` | a session went quiet for longer than the run's silence cap |
-| `time_cap` | a session reached the run's time cap |
-| `spend_cap` | the loop reached its spend cap and parks the item rather than ending the run. A loop that ends the run at the cap, as Intrada's does, writes no `parked` line for it |
-| `sensitive_diff` | the change touches something the owner must see first |
-| `no_draft` | the session finished without opening a draft |
+| `needs_decision` | a session has a question, or a plan choice the owner has not made |
+| `silence` | a session wrote nothing for longer than the run's silence cap |
+| `time_cap` | a session reached the run's wall clock cap |
+| `spend_cap` | the loop reached its spend cap, for a loop that parks the item there. Intrada's loop ends the run at the cap instead (see below) |
+| `sensitive_diff` | the diff touches a sensitive path |
+| `no_draft` | a session's turn ended with no draft and no park note |
 | `no_process` | the item shows as being worked on, but no process is behind it |
 | `no_worktree` | the worktree for the attempt could not be made |
 | `failed_rounds` | a second review, QA or CI round failed |
-| `usage_limit` | a session hit the plan's usage limit |
+| `usage_limit` | a session hit the plan's usage limit, for a loop that parks the item there. Intrada's loop ends the run instead (see below) |
 | `input_needed` | a session is waiting for input |
 | `sandbox_request` | a session is waiting on a request to go outside its sandbox |
 | `worker_request` | a session is waiting on a request from one of its workers |
 | `dialog_open` | a session is waiting on a dialog left open |
+
+A loop that ends the run at a cap or a limit, rather than parking, writes
+no `parked` line for it. It may say why on `run_ended` with an extra field,
+such as `--field stopped=usage_limit`, using the same codes; `reason` itself
+is a field the format names, so `osti write` refuses it there.
 
 ### attempt_ended
 
@@ -213,9 +218,9 @@ before.
   no `run_ended`. Readers treat such a run as ended, outcome unknown: how
   many attempts it made is unknown, and an attempt it picked that has no
   `attempt_ended` ended too, outcome unknown.
-- **When it ended** is unknown: some time between its last line and the
-  `run_started` that closed it. A reader that needs a time uses its last
-  line's, the last thing it is known to have done.
+- **When it ended** is unknown. A reader that needs a time uses its last
+  line's, the last thing it is known to have done; that is usually before
+  the `run_started` that closed it.
 - **Which lines are its own.** A run's lines are those with its name, from
   its `run_started` to the next `run_started` with the same name. A name
   used again starts a new run, so a loop that reuses `r-1422` the next day
