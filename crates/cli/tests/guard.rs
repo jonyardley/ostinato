@@ -1744,7 +1744,8 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
         let (token, rest) = seen.split_once('#').ok_or("no token part")?;
         let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
         assert_eq!(token, FAKE_TOKEN, "{shell}: {seen}");
-        assert_eq!(safe, "x|", "{shell}: {seen}");
+        // The machine's own safe.directory settings, if any, come first.
+        assert!(safe.ends_with("x|"), "{shell}: {seen}");
         let list: Vec<&str> = helpers.split('|').collect();
         assert!(
             list.ends_with(&["", "!gh auth git-credential", ""]),
@@ -1789,7 +1790,7 @@ fn the_safe_lines_are_written_before_the_keychain_is_asked() -> TestResult {
     let (token, rest) = seen.split_once('#').ok_or("no token part")?;
     let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
     assert_eq!(token, "osti-agent-token-missing", "{seen}");
-    assert_eq!(safe, "x|", "{seen}");
+    assert!(safe.ends_with("x|"), "{seen}");
     assert!(
         helpers.split('|').collect::<Vec<_>>().ends_with(&["", ""]),
         "{seen}"
@@ -1797,23 +1798,23 @@ fn the_safe_lines_are_written_before_the_keychain_is_asked() -> TestResult {
     assert!(!helpers.contains("!gh"), "{seen}");
 
     // A later start on that cut short file finishes it: the second copy
-    // of the safe lines reuses the same slot, so the helpers still end
-    // with the cleared one then gh's, and the launcher's slot survives.
+    // of the safe lines reuses the same slot, so a command sees exactly
+    // what it sees after one whole start, the launcher's slot included.
     let resumed = dir.join("resumed.sh");
     std::fs::copy(&snapshot, &resumed)?;
     let out = run_start(&command, &dir, Some(&resumed), &[])?;
     assert_eq!(out.status.code(), Some(0));
     let seen = seen_after("sh", &resumed, &dir)?;
+    assert_eq!(seen, seen_after("sh", &env_file, &dir)?);
     let (token, rest) = seen.split_once('#').ok_or("no token part")?;
     let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
     assert_eq!(token, FAKE_TOKEN, "{seen}");
-    assert_eq!(safe, "x|", "{seen}");
+    assert!(safe.ends_with("x|"), "{seen}");
     let list: Vec<&str> = helpers.split('|').collect();
     assert!(
         list.ends_with(&["", "!gh auth git-credential", ""]),
         "{seen}"
     );
-    assert_eq!(list.iter().filter(|h| h.is_empty()).count(), 2, "{seen}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

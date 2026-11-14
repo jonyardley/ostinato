@@ -135,6 +135,10 @@ const IDENTITY_VARS: &[&str] = &[
     "GITHUB_ENTERPRISE_TOKEN",
 ];
 
+/// zsh's precommand modifiers, which run the rest of the line as a
+/// command, so it is read as one.
+const ZSH_MODIFIERS: &[&str] = &["noglob", "nocorrect", "-"];
+
 /// Commands that set or clear shell variables named as their arguments.
 const SETTERS: &[&str] = &["export", "declare", "typeset", "local", "readonly", "unset"];
 
@@ -333,6 +337,10 @@ pub fn check(command: &str, cwd: Option<&Path>, branches: &[String], repo: &dyn 
         ));
     }
 
+    if let Some(reason) = assigns_in_expansion(&command.to_ascii_lowercase()) {
+        return Some(reason);
+    }
+
     let mut walk = Walk {
         cwd: cwd.map(Path::to_path_buf),
         prev_sep: String::new(),
@@ -514,14 +522,14 @@ impl Walk<'_> {
             return self.function(args, cmd);
         }
         let name = head.base();
+        if ZSH_MODIFIERS.contains(&name.as_str()) {
+            return self.inner(cmd, args.to_vec());
+        }
         if let Some(reason) = self.hidden_text(&name, args, &assigned, cmd) {
             return Some(reason);
         }
-        if let Some(reason) = loop_var(head, args) {
-            return Some(reason);
-        }
         if HEADERS.contains(&head.text.as_str()) {
-            return None;
+            return loop_var(head, args);
         }
         if let Some(reason) = self.ungated(&name, args, &assigned, &cmd.redirects) {
             return Some(reason);
@@ -530,8 +538,8 @@ impl Walk<'_> {
             return Some(reason);
         }
         // gh or git among the arguments of a command that is not a wrapper
-        // the guard knows, such as zsh's `noglob git ...` or a name an alias
-        // or a runner gives: what follows is read as a command of its own.
+        // the guard knows, such as a name an alias or a runner gives: what
+        // follows is read as a command of its own.
         if !is_wrapper(&name)
             && !is_gh_or_git(head)
             && !TEXT_ONLY.contains(&name.as_str())
@@ -960,8 +968,8 @@ impl Walk<'_> {
             "security" => Some(
                 "security reads the macOS Keychain, which holds the owner's own \
                  GitHub login, so an Ostinato session leaves it alone. Where the \
-                 project has an agent account, its token reaches each command in \
-                 GH_TOKEN without one."
+                 project has an agent account, each command already gets its \
+                 token in GH_TOKEN, so the session never needs to run security."
                     .to_owned(),
             ),
             _ => None,
@@ -1580,6 +1588,10 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
              reference would set that variable. Leave the variable alone."
         ));
     }
+    // `declare -p "$v"` only prints, and `-f` names functions.
+    let not_variables = args
+        .iter()
+        .any(|w| short_flag(w, 'p') || short_flag(w, 'f'));
     for word in args.iter().filter(|w| !w.text.starts_with(['-', '+'])) {
         let var = word.text.split('=').next().unwrap_or_default();
         if let Some(reason) = guarded_var(var_name(&word.text)) {
@@ -1588,6 +1600,7 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
         // A name built from a variable, as in `unset "$N"`, `export "$V"=x`
         // or `export "$P"_TOKEN=x`.
         if word.dynamic
+            && !not_variables
             && (name == "unset" || !word.text.contains('=') || computed_name(var_name(&word.text)))
         {
             return Some(computed_reason(name));
@@ -1609,8 +1622,54 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     None
 }
 
-/// `for GH_TOKEN in ''; do ...` and `select`, which set the loop's
-/// variable, refused when it marks the session or chooses gh's account.
+/// An expansion that assigns a guarded variable, read from the whole
+/// command, lowercased: `${GH_TOKEN=x}`, `${GH_TOKEN:=x}` and zsh's
+/// unconditional `${GH_TOKEN::=}`, with or without zsh's flags in front
+/// (`${(P)...}`, `${=...}`); and any `::=` on a line naming one, since
+/// zsh's `(P)` flag assigns through a name held in another variable.
+fn assigns_in_expansion(lower: &str) -> Verdict {
+    let guarded: Vec<String> = SESSION_VARS
+        .iter()
+        .chain(IDENTITY_VARS)
+        .map(|v| v.to_ascii_lowercase())
+        .collect();
+    let flags = |seg: &str| {
+        seg.chars().all(|c| "=~^+".contains(c))
+            || (seg.starts_with('(') && seg.ends_with(')') && !seg.contains('}'))
+    };
+    for var in &guarded {
+        for (at, _) in lower.match_indices(var.as_str()) {
+            let before = lower.get(..at).unwrap_or_default();
+            let after = lower.get(at + var.len()..).unwrap_or_default();
+            let opened = before
+                .rfind("${")
+                .and_then(|open| before.get(open + 2..))
+                .is_some_and(flags);
+            if opened && (after.starts_with('=') || after.starts_with(":=")) {
+                return Some(expansion_reason(var));
+            }
+        }
+    }
+    if lower.contains("::=")
+        && let Some(var) = guarded.iter().find(|v| lower.contains(v.as_str()))
+    {
+        return Some(expansion_reason(var));
+    }
+    None
+}
+
+fn expansion_reason(var: &str) -> String {
+    format!(
+        "the command assigns a variable inside an expansion (${{NAME:=...}}, \
+         ${{NAME::=...}}) on a line naming {}, which marks the session or \
+         chooses gh's account, and a command may not set or clear it.",
+        var.to_ascii_uppercase()
+    )
+}
+
+/// The answer for a line header: `for GH_TOKEN in ''; do ...` and
+/// `select`, which set the loop's variable, are refused when it marks the
+/// session or chooses gh's account; every other header runs.
 fn loop_var(head: &Word, args: &[Word]) -> Verdict {
     if !matches!(head.text.as_str(), "for" | "select") {
         return None;
@@ -1752,13 +1811,15 @@ fn sets_by_name(name: &str, args: &[Word]) -> Verdict {
         }
         _ => return None,
     };
-    // Each of these words is a name, so one built from a variable is a
+    // Each of these words is a name, or with integer and float an
+    // assignment, so one built from a variable, its value aside, is a
     // computed name.
     for word in &names {
-        if let Some(reason) = guarded_var(var_name(&word.text)) {
+        let var = var_name(&word.text);
+        if let Some(reason) = guarded_var(var) {
             return Some(reason);
         }
-        if word.dynamic {
+        if word.dynamic && (!word.text.contains('=') || computed_name(var)) {
             return Some(computed_reason(name));
         }
     }
@@ -3199,6 +3260,16 @@ mod tests {
             "exec -cl gh pr list",
             "exec -a x -c gh pr list",
             "exec -lc gh pr list",
+            // zsh's precommand modifiers in front of a setter.
+            "noglob unset GH_TOKEN; gh pr list",
+            "nocorrect read GH_TOKEN",
+            "- unset GH_TOKEN",
+            // Assigned inside an expansion.
+            ": ${GH_TOKEN::=}; gh pr list",
+            ": ${GH_TOKEN:=x}",
+            "echo ${GITHUB_TOKEN=x}",
+            ": ${=GH_TOKEN::=}",
+            "N=GH_TOKEN; : ${(P)N::=}",
         ]);
         assert_allowed(&[
             "git commit -m 'unset GH_TOKEN'",
@@ -3220,6 +3291,13 @@ mod tests {
             "exec gh pr list",
             "exec -a name cargo test",
             "exec bash -c 'cargo test'",
+            "read -r a b <<< \"$line\"",
+            "declare -p \"$v\"",
+            "declare -f \"$fn\"",
+            "integer n=$x",
+            "noglob ls *.rs",
+            ": ${FOO:=bar}",
+            "echo \"${GH_TOKEN:+set}\"",
         ]);
     }
 

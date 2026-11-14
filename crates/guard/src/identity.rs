@@ -337,7 +337,9 @@ impl Identity {
 /// placeholder token, and an empty credential helper, which clears every
 /// helper before it (macOS's own `osxkeychain` among them). The helper
 /// goes in the slot after any the launcher passed in `GIT_CONFIG_COUNT`,
-/// which is checked to be a number before any arithmetic, and the slot is
+/// which is checked to be a plain number before any arithmetic (a leading
+/// zero, which sh reads as octal and git does not, counts as none), and
+/// the slot is
 /// kept in a shell variable, so reading the file twice in one shell, or a
 /// second copy of these lines, reuses it. Every line is valid sh and zsh.
 fn safe_lines() -> Vec<String> {
@@ -345,7 +347,7 @@ fn safe_lines() -> Vec<String> {
         "# osti guard: the agent's GitHub identity (docs/guards.md)".to_owned(),
         format!("export GH_TOKEN={NO_TOKEN}"),
         format!("{SLOT}=${{{SLOT}:-${{GIT_CONFIG_COUNT:-0}}}}"),
-        format!("case ${SLOT} in ''|*[!0-9]*) {SLOT}=0 ;; esac"),
+        format!("case ${SLOT} in ''|0?*|*[!0-9]*) {SLOT}=0 ;; esac"),
         format!(
             "export \"GIT_CONFIG_KEY_${SLOT}=credential.helper\" \"GIT_CONFIG_VALUE_${SLOT}=\""
         ),

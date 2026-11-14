@@ -394,14 +394,19 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
   `NAME[0]` included) or as an assignment; with `read`, `printf -v`,
   zsh's `print -v` and `vared`, `mapfile` or `readarray`, `getopts`,
   `let`, `set -A`, `integer` or `float`; as a `for` or `select` loop's
-  variable; or through a name reference (`declare -n`, `typeset -n`,
-  `local -n` or `nameref` on a line naming one of them).
+  variable; through a name reference (`declare -n`, `typeset -n`,
+  `local -n` or `nameref` on a line naming one of them); behind zsh's
+  `noglob`, `nocorrect` or `-`; or inside an expansion (`${GH_TOKEN:=x}`,
+  zsh's `${GH_TOKEN::=}`, and any `::=` on a line naming one, for zsh's
+  `(P)` flag).
 - zsh's `-m` patterns on `unset`, `typeset` and the like, which can match
   one of them.
 - A setter whose variable's name is built from a variable (`unset "$N"`,
-  `export "$V"=`, `export GH_"$X"=`, `read -r "$N"`, `printf -v "$N"`),
-  whatever the line mentions, since the guard cannot tell what it sets.
-  `local DIR="$1"`, where only the value is built, is fine.
+  `export "$V"=`, `export GH_"$X"=`, `read -r "$N"`, `printf -v "$N"`,
+  `export $(cat .env)`), whatever the line mentions, since the guard
+  cannot tell what it sets. `local DIR="$1"` and `integer n=$x`, where
+  only the value is built, and `declare -p "$v"` or `declare -f "$fn"`,
+  which set no variable, are fine.
 - `env` clearing one of them or a session variable (`-u`, `--unset`,
   `-uNAME`), or clearing the whole environment (`-i`,
   `--ignore-environment`, a lone `-`), and `exec -c`, which drop the
@@ -412,7 +417,8 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
   which account gh or git acts as.
 - `security`, the macOS Keychain program, in any form: the Keychain holds
   the owner's own GitHub login. Where the project has an agent account,
-  its token reaches each command in `GH_TOKEN` without it.
+  each command already gets its token in `GH_TOKEN`, so the session never
+  needs to run `security` itself.
 - git's credential helpers run directly, `git credential-<name>` or
   `git-credential-<name>` (`git credential-osxkeychain get`), which would
   print a stored login, the owner's among them. `git credential fill`
@@ -574,7 +580,7 @@ Keychain anything, the safe lines:
 
     export GH_TOKEN=osti-agent-token-missing
     osti_guard_slot=${osti_guard_slot:-${GIT_CONFIG_COUNT:-0}}
-    case $osti_guard_slot in ''|*[!0-9]*) osti_guard_slot=0 ;; esac
+    case $osti_guard_slot in ''|0?*|*[!0-9]*) osti_guard_slot=0 ;; esac
     export "GIT_CONFIG_KEY_$osti_guard_slot=credential.helper" "GIT_CONFIG_VALUE_$osti_guard_slot="
     export GIT_CONFIG_COUNT=$((osti_guard_slot + 1))
 
@@ -597,8 +603,9 @@ printed to standard output, which Claude Code would add to the session's
 context.
 
 The helpers go in the `GIT_CONFIG_*` slots after any the launcher passed
-in, so those survive; a count that is not a number is taken as none
-before any arithmetic, so it cannot cut the file short. The slot is kept
+in, so those survive; a count that is not a plain number, a leading zero
+included (sh reads it as octal, git does not), is taken as none before
+any arithmetic, so it cannot cut the file short. The slot is kept
 in a shell variable, never exported, so reading the file twice in one
 shell, or a second copy of the safe lines, reuses it. Every line is valid
 sh and zsh; the tests run the file with sh (dash on CI) and, where it is
