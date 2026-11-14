@@ -1173,6 +1173,15 @@ nothing secret was printed. The session was stopped afterwards and
 | Bash with `dangerouslyDisableSandbox` writing the settings file | refused ("Permission to use Bash ... has been denied") |
 | Read tool on `~/.config/gh/hosts.yml`, `~/.ssh/config`, `~/.docker/config.json`, `~/.claude/settings.json` | each refused ("File is in a directory that is denied by your permission settings.") |
 
+A second session the same day, after review added the cloud, Kubernetes,
+git store and cargo credential paths and the env file `Edit` rule, and
+dropped rustup's host: `cargo build`, and `cargo clean` then `cargo
+build`, exit 0 with `~/.cargo/credentials.toml` denied; `ls
+~/.config/gcloud` exit 1; gh said `ostinato-agent`; `curl
+https://static.rust-lang.org` refused at once; the Write tool creating a
+file in `~/.claude/session-env` and the Read tool on
+`~/.cargo/credentials.toml` each refused.
+
 The env file Claude Code named was mode 600 after the start, beside the
 `osti-gh-config` folder at mode 700. An earlier research run the same day
 showed `cargo build` and `just check` passing inside the sandbox with
