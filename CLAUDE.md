@@ -97,13 +97,12 @@ version in the workspace Cargo.toml is still the foundation's: ask for it.
 3. Each finding is fixed or answered in the pull request, and "## Review"
    records who reviewed, what it found and what happened to each finding.
 4. Only when every check is green on the last commit does it go ready with
-   `gh pr ready`. The hook in .claude/settings.json refuses `gh pr ready`
-   while "Look at" or "Review" is empty or a placeholder ("pending", "not
-   run yet" and the like count as placeholders); CI's PR description job
-   checks the same on every event once it leaves draft. In a command that
-   mentions gh and ready or merge, the hook also refuses anything that
-   hides what runs, such as `$(...)`, subshells, `bash -c` or `eval`. Pass
-   long text by file (`git commit -F`, `--body-file`) instead.
+   `gh pr ready`. The hook in .claude/settings.json, on Bash and Monitor
+   commands, refuses it while "Look at" or "Review" is empty or a
+   placeholder, as does CI's PR description job. In a command that
+   mentions gh and ready or merge, it also refuses anything that hides
+   what runs, such as `$(...)`, backticks, subshells, `bash -c` or `eval`.
+   Pass long text by file (`git commit -F`, `--body-file`) instead.
 5. The owner merges. Agents never do.
 
 ## Commands
@@ -117,10 +116,15 @@ version in the workspace Cargo.toml is still the foundation's: ask for it.
   `just pre-commit` first. Run it once per clone.
 - `just pr-body [PR]`: checks a pull request's description by hand.
 
-## The ready hook
+## Known limits
 
-- With no build of its tool, as in a fresh clone, the hook refuses every
-  command. Build it by hand with `cargo fetch --locked` and then
+- In a fresh clone the first command waits while the ready hook builds its
+  tool. With no build and a failed one (crates not yet downloaded, say), it
+  refuses every command until a build succeeds; build it by hand with
+  `cargo fetch --locked` and then
   `CARGO_TARGET_DIR=target/repo-tools cargo build --locked --offline -p ostinato-repo-tools`.
-- docs/repo-hooks.md holds the rest: the full list of what it refuses,
-  how it builds and fails, and its known limits.
+- The ready hook trusts the working tree and target/repo-tools, and before
+  Claude Code 2.1.295 a timed-out hook lets a command through, so CI's PR
+  description job is the backstop. docs/repo-hooks.md holds the detail.
+- `osti guard` exits 2 on any error or panic, because Claude Code refuses
+  a command only on exit 2.

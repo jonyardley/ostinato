@@ -62,8 +62,3 @@ It reads Monitor commands as it reads Bash ones. Pass long text by file
   lock is issue #11, a GitHub identity for agents that cannot merge.
 - The hook cannot see inside a gh alias set up earlier, a gh extension, a
   just recipe or a script file; it reads only the command in front of it.
-
-## A note on `osti guard`
-
-`osti guard` exits 2 on any error or panic, because Claude Code refuses a
-command only on exit 2.
