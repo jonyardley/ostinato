@@ -55,7 +55,7 @@ folded in. CLAUDE.md carries the same map.
 
 | Path | Owner | Holds |
 | --- | --- | --- |
-| Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github, .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, docs/plan.md | 0. Foundation | Workspace, rules, checks, hooks |
+| Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github, .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, docs/plan.md, docs/repo-hooks.md | 0. Foundation | Workspace, rules, checks, hooks |
 | crates/cli/src/main.rs, crates/cli/src/cmd/mod.rs, crates/cli/Cargo.toml, crates/cli/tests/entry.rs | 0. Foundation | Argument parsing and the list of commands, all wired to stubs, and their tests; lanes never edit them |
 | crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | A. Record and write | Types, reading and writing lines, checking a record, posting the issue note |
 | crates/price, crates/cli/src/cmd/price.rs, crates/cli/tests/price.rs, fixtures/transcripts | B. Pricing | Pricing one session from its chat log, subagents included |
@@ -75,6 +75,7 @@ What the foundation added to the build plan page's map, and why:
 | crates/cli/src/cmd/check.rs | A. Record and write | The build plan page names `osti check` but no owner; it checks a record, so it sits with the record |
 | Cargo.lock | Shared, written only by cargo | The build plan page gives it no owner; see below |
 | docs/plan.md | 0. Foundation | This file |
+| docs/repo-hooks.md | 0. Foundation | The ready hook's full detail and known limits, moved out of CLAUDE.md so every session loads less |
 | crates/repo-tools | 0. Foundation | The Python safety scripts ported to Rust (#6), so the repo needs no python3. A crate of its own rather than osti subcommands, since osti ships to loops and its main.rs is frozen for lanes. Its ready hook reads commands with the guard crate's shell reader, so the two cannot drift |
 
 Lane A's write command calls pricing at the end of an attempt through the
