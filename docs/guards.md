@@ -447,7 +447,12 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
 
 - Setting or clearing `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` or
   `GITHUB_ENTERPRISE_TOKEN`, which would leave gh acting as someone else,
-  the owner among them: with `export`, `unset` and the like (`+=` and
+  the owner among them, and git's environment settings `GIT_CONFIG_COUNT`,
+  `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`,
+  which hold the agent's credential helpers: cleared, emptied or set to
+  anything (`unset GIT_CONFIG_COUNT`, `GIT_CONFIG_COUNT=0`), git would fall
+  back to the owner's own login, macOS's `osxkeychain` among them. Each is
+  refused on every command, not only a push: with `export`, `unset` and the like (`+=` and
   `NAME[0]` included) or as an assignment; with `read`, `printf -v`,
   zsh's `print -v` and `vared`, `mapfile` or `readarray`, `getopts`,
   `let`, `set -A`, `integer` or `float`; as a `for` or `select` loop's
@@ -479,7 +484,9 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
 - git's credential helpers run directly, `git credential-<name>` or
   `git-credential-<name>` (`git credential-osxkeychain get`), which would
   print a stored login, the owner's among them. `git credential fill`
-  runs, since it asks only the session's own helpers.
+  runs, since it asks only the session's own helpers while the
+  `GIT_CONFIG_*` slots above hold them, and the guard refuses clearing
+  them.
 
 Refusals an honest session will meet, and how to get past them:
 

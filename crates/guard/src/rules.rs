@@ -140,6 +140,15 @@ const IDENTITY_VARS: &[&str] = &[
     "GITHUB_ENTERPRISE_TOKEN",
 ];
 
+/// The variables that hold the agent's git identity: `osti guard install`
+/// puts git's credential helpers in `GIT_CONFIG_*` slots, and a command
+/// that cleared or changed one (`unset GIT_CONFIG_COUNT`) would leave git
+/// asking the owner's own login. `GIT_CONFIG_KEY_<n>` and
+/// `GIT_CONFIG_VALUE_<n>` match by the prefixes in [`GIT_IDENTITY_SLOTS`].
+const GIT_IDENTITY_VARS: &[&str] = &["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"];
+
+const GIT_IDENTITY_SLOTS: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+
 /// zsh's precommand modifiers, which run the rest of the line as a
 /// command, so it is read as one.
 const ZSH_MODIFIERS: &[&str] = &["noglob", "nocorrect", "-"];
@@ -1799,7 +1808,55 @@ fn guarded_var(name: &str) -> Verdict {
     if SESSION_VARS.contains(&name) {
         return Some(session_var(name));
     }
+    if git_identity_var(name) {
+        return Some(format!(
+            "{name} holds the git settings that make git sign in as the agent \
+             account, so a command may not set or clear it: without them git \
+             falls back to the owner's own login."
+        ));
+    }
     IDENTITY_VARS.contains(&name).then(|| identity_var(name))
+}
+
+fn git_identity_var(name: &str) -> bool {
+    GIT_IDENTITY_VARS.contains(&name) || GIT_IDENTITY_SLOTS.iter().any(|p| name.starts_with(p))
+}
+
+/// Whether a command may not set or clear the variable `name`.
+fn is_guarded(name: &str) -> bool {
+    SESSION_VARS.contains(&name) || IDENTITY_VARS.contains(&name) || git_identity_var(name)
+}
+
+/// The names in `text`, runs of letters, digits and underscores, with
+/// where each starts.
+fn names_at(text: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    let mut start = None;
+    for (at, c) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        let part = c.is_ascii_alphanumeric() || c == '_';
+        match (part, start) {
+            (true, None) => start = Some(at),
+            (false, Some(from)) => {
+                found.extend(text.get(from..at).map(|name| (from, name)));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The first variable a command may not set or clear that `text` names as
+/// a whole word, as in `R=GH_TOKEN` or `x=GH_TOKEN=0`. Case counts; pass
+/// uppercased text to match in any case.
+fn guarded_in(text: &str) -> Option<&str> {
+    names_at(text)
+        .into_iter()
+        .map(|(_, name)| name)
+        .find(|name| is_guarded(name))
 }
 
 fn identity_var(name: &str) -> String {
@@ -1962,10 +2019,7 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     }
     if name != "unset"
         && args.iter().any(|w| short_flag(w, 'n'))
-        && SESSION_VARS
-            .iter()
-            .chain(IDENTITY_VARS)
-            .any(|v| raw_lower.contains(&v.to_ascii_lowercase()))
+        && guarded_in(&raw_lower.to_ascii_uppercase()).is_some()
     {
         return Some(format!(
             "{name} -n makes a name reference, on a line that names a variable \
@@ -2013,30 +2067,27 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
 /// (`${(P)...}`, `${=...}`); and any `::=` on a line naming one, since
 /// zsh's `(P)` flag assigns through a name held in another variable.
 fn assigns_in_expansion(lower: &str) -> Verdict {
-    let guarded: Vec<String> = SESSION_VARS
-        .iter()
-        .chain(IDENTITY_VARS)
-        .map(|v| v.to_ascii_lowercase())
-        .collect();
+    let upper = lower.to_ascii_uppercase();
     let flags = |seg: &str| {
         seg.chars().all(|c| "=~^+".contains(c))
             || (seg.starts_with('(') && seg.ends_with(')') && !seg.contains('}'))
     };
-    for var in &guarded {
-        for (at, _) in lower.match_indices(var.as_str()) {
-            let before = lower.get(..at).unwrap_or_default();
-            let after = lower.get(at + var.len()..).unwrap_or_default();
-            let opened = before
-                .rfind("${")
-                .and_then(|open| before.get(open + 2..))
-                .is_some_and(flags);
-            if opened && (after.starts_with('=') || after.starts_with(":=")) {
-                return Some(expansion_reason(var));
-            }
+    for (at, var) in names_at(&upper) {
+        if !is_guarded(var) {
+            continue;
+        }
+        let before = upper.get(..at).unwrap_or_default();
+        let after = upper.get(at + var.len()..).unwrap_or_default();
+        let opened = before
+            .rfind("${")
+            .and_then(|open| before.get(open + 2..))
+            .is_some_and(flags);
+        if opened && (after.starts_with('=') || after.starts_with(":=")) {
+            return Some(expansion_reason(var));
         }
     }
-    if lower.contains("::=")
-        && let Some(var) = guarded.iter().find(|v| lower.contains(v.as_str()))
+    if upper.contains("::=")
+        && let Some(var) = guarded_in(&upper)
     {
         return Some(expansion_reason(var));
     }
@@ -2076,11 +2127,18 @@ fn var_name(text: &str) -> &str {
 /// name, cut at an underscore (`GH_"$X"=x`, `"$P"_TOKEN=x`, `GIT_"$X"=x`).
 /// A whole name, as in `DIR="$1"`, has only its value built.
 fn computed_name(var: &str) -> bool {
-    let mut guarded = SESSION_VARS.iter().chain(IDENTITY_VARS);
+    let mut guarded = SESSION_VARS
+        .iter()
+        .chain(IDENTITY_VARS)
+        .chain(GIT_IDENTITY_VARS);
+    // `"$P"_0` or `"$P"_KEY_0` could end a `GIT_CONFIG_KEY_<n>` slot.
+    let slot_end = var
+        .rsplit_once('_')
+        .is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
     var.is_empty()
         || (var.ends_with('_') && var.starts_with("GIT_"))
         || (var.ends_with('_') && guarded.clone().any(|g| g.starts_with(var)))
-        || (var.starts_with('_') && guarded.any(|g| g.ends_with(var)))
+        || (var.starts_with('_') && (slot_end || guarded.any(|g| g.ends_with(var))))
 }
 
 fn computed_reason(name: &str) -> String {
@@ -2099,14 +2157,7 @@ fn short_flag(word: &Word, flag: char) -> bool {
 /// Whether `text` names one of the guarded variables as a whole word, as in
 /// `R=GH_TOKEN` or `x=GH_TOKEN=0`.
 fn holds_guarded(text: &str) -> bool {
-    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    SESSION_VARS.iter().chain(IDENTITY_VARS).any(|var| {
-        text.match_indices(var).any(|(at, _)| {
-            let before = text.get(..at).and_then(|t| t.chars().next_back());
-            let after = text.get(at + var.len()..).and_then(|t| t.chars().next());
-            !before.is_some_and(ident) && !after.is_some_and(ident)
-        })
-    })
+    guarded_in(text).is_some()
 }
 
 /// The words a builtin's `args` name as variables: each word that is not
@@ -3700,6 +3751,38 @@ mod tests {
             "git credential fill",
             "git help credential",
             "man git-credential",
+        ]);
+    }
+
+    #[test]
+    fn refuses_clearing_the_identitys_git_settings() {
+        // The agent's credential helpers live in GIT_CONFIG_* slots;
+        // without them git falls back to the owner's Keychain login.
+        assert_refused(&[
+            "unset GIT_CONFIG_COUNT; printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill",
+            "GIT_CONFIG_COUNT= git credential fill",
+            "GIT_CONFIG_COUNT=0 git credential fill",
+            "env GIT_CONFIG_COUNT= git credential fill",
+            "env -u GIT_CONFIG_COUNT git credential fill",
+            "unset GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; git credential fill",
+            "unset GIT_CONFIG_PARAMETERS",
+            "unset GIT_CONFIG_COUNT; git push origin feature",
+            "export -n GIT_CONFIG_COUNT",
+            "typeset +x GIT_CONFIG_COUNT",
+            "GIT_CONFIG_VALUE_1= git fetch",
+            "export GIT_CONFIG_KEY_7=x",
+            "read GIT_CONFIG_COUNT < /dev/null",
+            ": ${GIT_CONFIG_COUNT:=0}",
+            "declare -n R=GIT_CONFIG_COUNT; R=",
+            "export \"$P\"_0=",
+            "export \"$P\"_COUNT=",
+        ]);
+        assert_allowed(&[
+            "git credential fill",
+            "echo \"$GIT_CONFIG_COUNT\"",
+            "GIT_CONFIG_GLOBAL=/dev/null git status",
+            "GIT_CONFIG_NOSYSTEM=1 git log",
+            "export RUN_0=x",
         ]);
     }
 
