@@ -612,7 +612,10 @@ fn base_deny_rules() -> serde_json::Value {
         "Read(~/.claude.json)",
         "Read(~/.claude/settings.json)",
         "Edit(~/.claude/session-env/**)",
+        "Edit(~/.cargo/registry/index/**)",
+        "Edit(~/.cargo/registry/cache/**)",
         "Edit(~/.cargo/registry/src/**)",
+        "Edit(~/.cargo/git/db/**)",
         "Edit(~/.cargo/git/checkouts/**)"
     ])
 }
@@ -623,7 +626,10 @@ fn base_deny_write() -> serde_json::Value {
         "./.claude/settings.local.json",
         "./.claude/ostinato-session",
         "./.claude/settings.json",
+        "~/.cargo/registry/index",
+        "~/.cargo/registry/cache",
         "~/.cargo/registry/src",
+        "~/.cargo/git/db",
         "~/.cargo/git/checkouts"
     ])
 }
@@ -649,7 +655,10 @@ fn sandbox_block() -> serde_json::Value {
                 "./.claude/settings.local.json",
                 "./.claude/ostinato-session",
                 "./.claude/settings.json",
+                "~/.cargo/registry/index",
+                "~/.cargo/registry/cache",
                 "~/.cargo/registry/src",
+                "~/.cargo/git/db",
                 "~/.cargo/git/checkouts",
                 "./.git/config",
                 "./.git/config.worktree",
