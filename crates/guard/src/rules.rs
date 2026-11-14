@@ -1027,10 +1027,10 @@ impl Walk<'_> {
                 Some("an Ostinato session never merges: every merge is the owner's.".to_owned())
             }
             ("api", _) => api::check(args),
-            ("auth", Some(sub)) if sub != "status" => Some(format!(
+            ("auth", Some(sub)) if sub != "status" || shows_token(args) => Some(format!(
                 "gh auth {sub} would show or change which GitHub account gh \
                  acts as, and this Ostinato session acts as the agent account \
-                 it was given. gh auth status is fine."
+                 it was given. gh auth status without --show-token is fine."
             )),
             ("alias", Some("set" | "import")) => Some(
                 "an Ostinato session sets no gh aliases: an alias can run \
@@ -1443,6 +1443,17 @@ fn env_clears(args: &[Word]) -> Verdict {
         }
     }
     None
+}
+
+/// Whether a gh auth command asks for the token to be shown: `-t`,
+/// `--show-token` in any spelling, or a short cluster holding `t`
+/// (`-at`). gh auth status's other flags take no `t`.
+fn shows_token(args: &[Word]) -> bool {
+    args.iter().any(|w| {
+        let text = w.text.as_str();
+        text.starts_with("--show-token")
+            || (text.starts_with('-') && !text.starts_with("--") && text.contains('t'))
+    })
 }
 
 fn env_clears_all() -> String {
@@ -2886,6 +2897,15 @@ mod tests {
             "gh auth setup-git",
             "gh auth TOKEN",
             "/opt/homebrew/bin/gh auth token",
+            "gh auth status --show-token",
+            "gh auth status -t",
+            "gh auth status --show-token=true",
+            "gh auth status -at",
+            "gh auth status --json hosts --show-token",
+            // A variable set for the command through env.
+            "env GH_TOKEN=x gh pr list",
+            "env GH_TOKEN= gh pr list",
+            "env -C /tmp GITHUB_TOKEN=x gh pr list",
             // The Keychain, where the owner's own login lives.
             "security find-generic-password -s gh:github.com -w",
             "security dump-keychain",

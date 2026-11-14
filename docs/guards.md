@@ -395,8 +395,9 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
 - `env` clearing one of them or a session variable (`-u`, `--unset`,
   `-uNAME`), or clearing the whole environment (`-i`,
   `--ignore-environment`, a lone `-`), which drops the agent's token.
-- `gh auth` other than `gh auth status`: `token` would show the token in
-  use, and `login`, `logout`, `switch`, `refresh` and `setup-git` change
+- `gh auth` other than `gh auth status`, and `gh auth status` with
+  `--show-token` or `-t`: `token` and `--show-token` would show the token
+  in use, and `login`, `logout`, `switch`, `refresh` and `setup-git` change
   which account gh or git acts as.
 - `security`, the macOS Keychain program, in any form: the Keychain holds
   the owner's own GitHub login, and the agent's token is already in
@@ -532,15 +533,18 @@ identity hook from an earlier install is removed.
 
 Beside the guard's `PreToolUse` hook, a `SessionStart` hook:
 
-    OSTINATO_AGENT_KEYCHAIN_SERVICE='...' OSTINATO_AGENT_KEYCHAIN_ACCOUNT='...'
-    OSTINATO_AGENT_NAME='...' OSTINATO_AGENT_EMAIL='...'
-    OSTINATO_GUARD_SECURITY='/usr/bin/security' '<path to osti>' guard
+    OSTINATO_AGENT= OSTINATO_AGENT_KEYCHAIN_SERVICE='...'
+    OSTINATO_AGENT_KEYCHAIN_ACCOUNT='...' OSTINATO_AGENT_NAME='...'
+    OSTINATO_AGENT_EMAIL='...' OSTINATO_GUARD_SECURITY='/usr/bin/security'
+    '<path to osti>' guard
     || { printf '%s\n' <refusing lines> >> "$CLAUDE_ENV_FILE"; exit 2; }
     # osti guard agent identity
 
 (one line in the file). The settings hold where the token is, never the
-token. Running the install again replaces the hook; the comment at its end
-is how it is found.
+token. Every setting is set on the command, `OSTINATO_AGENT` pinned empty,
+so nothing left in the environment by whoever launched the session
+changes them. Running the install again replaces the hook; the comment at
+its end is how it is found.
 
 ### What happens when a session starts
 
@@ -569,7 +573,8 @@ context.
 The token is looked up afresh by each command and never written down. The
 env file was checked on 14 November 2026 and is world readable (mode 644,
 under `~/.claude/session-env/<session>/`), so it holds only the lookup.
-Each lookup costs a few hundredths of a second.
+Each command pays for one Keychain lookup; that cost has not been
+measured against the real Keychain.
 
 ### Failing safe
 
@@ -603,7 +608,16 @@ Keychain program, and a `PreToolUse` hook that recorded what it saw:
 - The variables did not reach the `PreToolUse` hook, so the guard does
   not depend on them.
 
-Not checked: what resume and compaction do to the env file. A resumed
+Then a third, with the hooks `osti guard install` wrote (osti from this
+branch, the stand-in Keychain program, a test account) and no hand-written
+script. Its one command printed the stand-in token from `GH_TOKEN`, the
+agent's name from `GIT_AUTHOR_NAME`, and the credential helpers
+`osxkeychain`, an empty one, then `!gh auth git-credential`: the empty one
+clears macOS's own, so git asks only gh.
+
+Not checked: the real Keychain from a background session, which may ask
+the owner to allow `security` the first time. And what resume and
+compaction do to the env file. A resumed
 session runs `SessionStart` again, and the lines are safe to append
 twice.
 
@@ -627,6 +641,11 @@ twice.
   session.
 - The identity covers Bash only. A GitHub MCP tool or another tool that
   talks to GitHub uses its own login.
+- The token sits in the environment of every shell command, so a command
+  that prints the environment (`env`, `printenv`, `set`) puts it in the
+  session's transcript on disk. The guard does not refuse those, since
+  honest sessions run them; the token's scope (`public_repo`) and expiry
+  bound the harm.
 - A comment, label or review that a merge bot or workflow acts on (an
   automerge label, a bot command in a comment) can merge out of sight;
   the guard allows comments and labels.

@@ -169,18 +169,21 @@ impl Identity {
         &self.account
     }
 
-    /// The `SessionStart` hook command for the osti at `osti`: the settings
-    /// set in front of `osti guard`, and, when osti cannot run or fails, a
-    /// fallback that writes the refusing lines itself.
+    /// The `SessionStart` hook command for the osti at `osti`: every
+    /// setting set in front of `osti guard`, `OSTINATO_AGENT` pinned empty,
+    /// so nothing the launcher left in the environment changes them; and,
+    /// when osti fails or cannot run, a fallback that writes the refusing
+    /// lines itself.
     #[must_use]
     pub fn hook_command(&self, osti: &Path) -> String {
-        let fallback: Vec<String> = refusing_lines("osti could not run at session start")
+        let fallback: Vec<String> = refusing_lines("osti failed or could not run at session start")
             .iter()
             .map(|line| shell_quote(line))
             .collect();
         format!(
-            "{SERVICE_VAR}={} {ACCOUNT_VAR}={} {NAME_VAR}={} {EMAIL_VAR}={} {SECURITY_VAR}={} \
-             {} guard || {{ printf '%s\\n' {} >> \"$CLAUDE_ENV_FILE\"; exit 2; }}{HOOK_TAIL}",
+            "{AGENT_VAR}= {SERVICE_VAR}={} {ACCOUNT_VAR}={} {NAME_VAR}={} {EMAIL_VAR}={} \
+             {SECURITY_VAR}={} {} guard || {{ printf '%s\\n' {} >> \"$CLAUDE_ENV_FILE\"; \
+             exit 2; }}{HOOK_TAIL}",
             shell_quote(&self.service),
             shell_quote(&self.account),
             shell_quote(&self.name),
@@ -426,7 +429,9 @@ mod tests {
             panic!("no identity");
         };
         let command = identity.hook_command(Path::new("/a b/osti"));
-        assert!(command.starts_with(&format!("{SERVICE_VAR}='it'\\''s' {ACCOUNT_VAR}='bot'")));
+        assert!(command.starts_with(&format!(
+            "{AGENT_VAR}= {SERVICE_VAR}='it'\\''s' {ACCOUNT_VAR}='bot'"
+        )));
         assert!(command.contains(" '/a b/osti' guard || { printf"));
         assert!(command.ends_with(HOOK_TAIL));
     }

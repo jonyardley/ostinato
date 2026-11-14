@@ -1489,7 +1489,12 @@ fn start_command(settings: &serde_json::Value) -> Result<String, Box<dyn Error>>
 /// `SessionStart` event on standard input and `CLAUDE_ENV_FILE` set to
 /// `env_file` (left unset when `None`). The agent settings are cleared, so
 /// only what the command sets reaches osti.
-fn run_start(command: &str, dir: &Path, env_file: Option<&Path>) -> Result<Output, Box<dyn Error>> {
+fn run_start(
+    command: &str,
+    dir: &Path,
+    env_file: Option<&Path>,
+    extra: &[(&str, &str)],
+) -> Result<Output, Box<dyn Error>> {
     let mut sh = Command::new("sh");
     sh.arg("-c")
         .arg(command)
@@ -1508,6 +1513,7 @@ fn run_start(command: &str, dir: &Path, env_file: Option<&Path>) -> Result<Outpu
     if let Some(file) = env_file {
         sh.env("CLAUDE_ENV_FILE", file);
     }
+    sh.envs(extra.iter().copied());
     let mut child = sh.spawn()?;
     let event = serde_json::json!({
         "session_id": "00000000-0000-0000-0000-000000000000",
@@ -1639,7 +1645,15 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
     let command = start_command(&settings)?;
     let env_file = dir.join("env.sh");
 
-    let out = run_start(&command, &dir, Some(&env_file))?;
+    // Agent settings left in the environment by whoever launched the
+    // session change nothing: the hook sets every one itself.
+    let stray = [
+        (AGENT_VAR, "none"),
+        (SERVICE_VAR, "someone-else"),
+        (ACCOUNT_VAR, "someone-else"),
+        (SECURITY_VAR, "/bin/false"),
+    ];
+    let out = run_start(&command, &dir, Some(&env_file), &stray)?;
     let said = String::from_utf8(out.stderr)?;
     assert_eq!(out.status.code(), Some(0), "{said}");
     // Standard output lands in the session's context, so nothing goes there.
@@ -1694,7 +1708,7 @@ fn a_failed_lookup_at_start_refuses_every_command() -> TestResult {
     let env_file = dir.join("env.sh");
     std::fs::write(dir.join("fail"), "")?;
 
-    let out = run_start(&command, &dir, Some(&env_file))?;
+    let out = run_start(&command, &dir, Some(&env_file), &[])?;
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(String::from_utf8(out.stdout)?, "");
     let said = String::from_utf8(out.stderr)?;
@@ -1722,11 +1736,11 @@ fn a_missing_osti_at_start_refuses_every_command() -> TestResult {
     let command = start_command(&settings)?;
     let env_file = dir.join("env.sh");
 
-    let out = run_start(&command, &dir, Some(&env_file))?;
+    let out = run_start(&command, &dir, Some(&env_file), &[])?;
     assert_eq!(out.status.code(), Some(2));
     let out = after_env(&env_file, "touch ran", &dir)?;
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8(out.stderr)?.contains("osti could not run"));
+    assert!(String::from_utf8(out.stderr)?.contains("osti failed or could not run"));
     assert!(!dir.join("ran").exists());
     std::fs::remove_dir_all(&dir)?;
     Ok(())
@@ -1738,7 +1752,7 @@ fn a_start_with_no_env_file_or_no_settings_exits_2() -> TestResult {
     let security = fake_security(&dir)?;
     let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
     let command = start_command(&settings)?;
-    let out = run_start(&command, &dir, None)?;
+    let out = run_start(&command, &dir, None, &[])?;
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8(out.stderr)?.contains("CLAUDE_ENV_FILE"));
 
@@ -1746,7 +1760,7 @@ fn a_start_with_no_env_file_or_no_settings_exits_2() -> TestResult {
     // writes the refusing lines.
     let env_file = dir.join("env.sh");
     let quoted = format!("'{}' guard", env!("CARGO_BIN_EXE_osti"));
-    let out = run_start(&quoted, &dir, Some(&env_file))?;
+    let out = run_start(&quoted, &dir, Some(&env_file), &[])?;
     assert_eq!(out.status.code(), Some(2));
     let out = after_env(&env_file, "touch ran", &dir)?;
     assert_eq!(out.status.code(), Some(2));
