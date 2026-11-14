@@ -291,6 +291,20 @@ fn the_settings_hook_runs_the_tool() -> TestResult {
     let out = run_settings(Some(&root), &bin, "{}")?;
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8(out.stderr)?.contains(PREFIX));
+    // The build is locked to Cargo.lock and offline.
+    let args = root.join("cargo-args");
+    script(
+        &bin.join("cargo"),
+        &format!("echo \"$@\" > '{}'; exit 0", args.display()),
+    )?;
+    assert_eq!(
+        run_settings(Some(&root), &bin, EDIT)?.status.code(),
+        Some(0)
+    );
+    let given = std::fs::read_to_string(&args)?;
+    for flag in ["build", "--locked", "--offline", "-p ostinato-repo-tools"] {
+        assert!(given.contains(flag), "{flag} missing from: {given}");
+    }
     // A failed build runs the last good one.
     script(&bin.join("cargo"), "echo broken >&2; exit 101")?;
     assert_eq!(

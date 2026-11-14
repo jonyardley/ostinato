@@ -95,9 +95,11 @@ version in the workspace Cargo.toml is still the foundation's: ask for it.
    run yet" and the like count as placeholders); CI's PR description job
    checks the same on every event once it leaves draft. In a command that
    mentions gh and ready or merge, the hook also refuses anything that
-   hides what runs: `$(...)`, backticks, subshells, `bash -c`, `eval`,
-   `xargs` and other wrappers, and variables where gh's subcommand goes.
-   Pass long text by file (`git commit -F`, `--body-file`) instead.
+   hides what runs: `$(...)`, backticks, subshells, `((` and `[[`, text
+   holding a `$`, `bash -c`, `eval`, `let`, `xargs` and other wrappers,
+   and variables where gh's subcommand goes. It reads Monitor commands as
+   it reads Bash ones. Pass long text by file (`git commit -F`,
+   `--body-file`) instead.
 5. The owner merges. Agents never do.
 
 ## Commands
@@ -115,11 +117,18 @@ version in the workspace Cargo.toml is still the foundation's: ask for it.
 
 - The `gh pr ready` hook (scripts/hooks/guard-ready.sh, running
   `ostinato-repo-tools ready-hook`) builds the tool into target/repo-tools
-  on every Bash call, so the first call in a fresh clone waits for that
-  build. When a later build fails, it runs the last good build, which may
-  be older than the source. With no build at all it refuses every command
-  until one succeeds; build it by hand with
-  `CARGO_TARGET_DIR=target/repo-tools cargo build -p ostinato-repo-tools`.
+  on every Bash and Monitor call, with `--locked` and `--offline`, so the
+  first call in a fresh clone waits for that build. When a later build
+  fails, it runs the last good build, which may be older than the source.
+  With no build at all, crates not yet downloaded included, it refuses
+  every command until one succeeds; build it by hand with
+  `cargo fetch --locked` and then
+  `CARGO_TARGET_DIR=target/repo-tools cargo build --locked --offline -p ostinato-repo-tools`.
+- The hook trusts the working tree and target/repo-tools. A session can
+  edit the hook's source, or swap the built tool under target/repo-tools
+  (gitignored) so that the next build reports it fresh and the hook lets
+  everything through. CI's PR description job is the backstop; the real
+  lock is issue #11, a GitHub identity for agents that cannot merge.
 - The hook fails closed: a missing script, tool or cargo, a crash and any
   exit but 0 or 2 all refuse, through `|| exit 2` and `onFailure: "block"`
   in the settings. `onFailure` needs Claude Code 2.1.295 or later; before
