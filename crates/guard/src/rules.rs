@@ -715,13 +715,14 @@ impl Walk<'_> {
         if let Some(reason) = self.runs_inside(&name, args, &assigned, cmd) {
             return Some(reason);
         }
-        // gh or git among the arguments of a command that is not a wrapper
-        // the guard knows, such as a name an alias or a runner gives: what
-        // follows is read as a command of its own.
+        // gh, git or the Keychain program among the arguments of a command
+        // that is not a wrapper the guard knows, such as a name an alias or
+        // a runner gives (`xcrun security ...`): what follows is read as a
+        // command of its own.
         if !is_wrapper(&name)
             && !is_gh_or_git(head)
             && !TEXT_ONLY.contains(&name.as_str())
-            && let Some(at) = args.iter().position(is_gh_or_git)
+            && let Some(at) = first_run(args, false)
             && let Some(reason) = self.inner(cmd, args.get(at..).unwrap_or_default().to_vec())
         {
             return Some(reason);
@@ -906,10 +907,7 @@ impl Walk<'_> {
                 return Some(reason);
             }
         }
-        if let Some(at) = args
-            .iter()
-            .position(|w| is_gh_or_git(w) || is_wrapper(&w.base()))
-        {
+        if let Some(at) = first_run(args, true) {
             if matches!(bare, "xargs" | "parallel") && args.get(at).is_some_and(is_gh_or_git) {
                 return Some(format!(
                     "{name} builds the rest of a gh or git command from its \
@@ -2819,6 +2817,113 @@ fn assignment(text: &str) -> Option<&str> {
     valid.then_some(name)
 }
 
+/// Where the command a wrapper or a runner is given starts among `args`:
+/// the first gh or git, the Keychain program given a subcommand
+/// ([`runs_keychain`]), or with `wrappers`, the first wrapper.
+fn first_run(args: &[Word], wrappers: bool) -> Option<usize> {
+    (0..args.len()).find(|&at| {
+        args.get(at).is_some_and(|w| {
+            is_gh_or_git(w) || (wrappers && is_wrapper(&w.base())) || runs_keychain(args, at)
+        })
+    })
+}
+
+/// security's own subcommands (macOS 27), any of which runs the Keychain
+/// program rather than naming a folder or a test called security.
+const SECURITY_COMMANDS: &[&str] = &[
+    "help",
+    "list-keychains",
+    "list-smartcards",
+    "default-keychain",
+    "login-keychain",
+    "create-keychain",
+    "delete-keychain",
+    "lock-keychain",
+    "unlock-keychain",
+    "set-keychain-settings",
+    "set-keychain-password",
+    "show-keychain-info",
+    "dump-keychain",
+    "create-keypair",
+    "add-generic-password",
+    "add-internet-password",
+    "add-certificates",
+    "find-generic-password",
+    "delete-generic-password",
+    "set-generic-password-partition-list",
+    "find-internet-password",
+    "delete-internet-password",
+    "set-internet-password-partition-list",
+    "find-key",
+    "set-key-partition-list",
+    "find-certificate",
+    "find-identity",
+    "delete-certificate",
+    "delete-identity",
+    "set-identity-preference",
+    "get-identity-preference",
+    "create-db",
+    "export",
+    "import",
+    "export-smartcard",
+    "cms",
+    "install-mds",
+    "add-trusted-cert",
+    "remove-trusted-cert",
+    "dump-trust-settings",
+    "user-trust-settings-enable",
+    "trust-settings-export",
+    "trust-settings-import",
+    "verify-cert",
+    "authorize",
+    "authorizationdb",
+    "execute-with-privileges",
+    "leaks",
+    "error",
+    "create-filevaultmaster-keychain",
+    "smartcards",
+    "translocate-policy-check",
+    "translocate-status-check",
+    "translocate-original-path",
+    "requirement-evaluate",
+    "filevault",
+    "platformsso",
+];
+
+/// Whether `args[at]` runs the Keychain program: a word named security
+/// whose next word past security's own options is one of its subcommands
+/// or is built from a variable, or that has `-i`, which reads subcommands
+/// from standard input. A plain `security` word with neither, as in `cd
+/// security` or `cargo test security`, is a name.
+fn runs_keychain(args: &[Word], at: usize) -> bool {
+    if args.get(at).is_none_or(|w| w.base() != "security") {
+        return false;
+    }
+    let mut rest = args.iter().skip(at + 1);
+    while let Some(word) = rest.next() {
+        let text = word.text.as_str();
+        if word.dynamic {
+            return true;
+        }
+        if text == "--" || !text.starts_with('-') || text == "-" {
+            return SECURITY_COMMANDS.contains(&text);
+        }
+        // Anything but a cluster of security's own options (-h, -i, -l,
+        // -p, -q, -v), such as find's `-print`, means this is a name.
+        if text.starts_with("--") || !text.chars().skip(1).all(|c| "hilpqv".contains(c)) {
+            return false;
+        }
+        if text.contains('i') {
+            return true;
+        }
+        // -p takes the prompt as its value.
+        if text.ends_with('p') {
+            rest.next();
+        }
+    }
+    false
+}
+
 fn is_gh_or_git(word: &Word) -> bool {
     let base = word.base();
     base == "gh" || base == "git" || base.starts_with("git-")
@@ -3783,6 +3888,30 @@ mod tests {
             "GIT_CONFIG_GLOBAL=/dev/null git status",
             "GIT_CONFIG_NOSYSTEM=1 git log",
             "export RUN_0=x",
+        ]);
+    }
+
+    #[test]
+    fn refuses_the_keychain_program_behind_another() {
+        assert_refused(&[
+            "timeout 5 security find-generic-password -s gh:github.com -w",
+            "nice security find-generic-password -s gh:github.com -w",
+            "caffeinate -i security find-generic-password -s gh:github.com -w",
+            "xcrun security find-generic-password -s gh:github.com -w",
+            "arch -arm64 security dump-keychain",
+            "sudo -u jon security find-internet-password -s github.com",
+            "xcrun /usr/bin/security -q find-generic-password -w",
+            "nohup security -i",
+            "xcrun security \"$SUB\" -w",
+        ]);
+        assert_allowed(&[
+            "cd security",
+            "ls security",
+            "mkdir -p docs/security",
+            "find . -name security -print",
+            "cargo test security",
+            "timeout 60 cargo test security",
+            "grep -r security docs",
         ]);
     }
 

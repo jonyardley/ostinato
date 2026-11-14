@@ -477,8 +477,12 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
   `--show-token` or `-t`: `token` and `--show-token` would show the token
   in use, and `login`, `logout`, `switch`, `refresh` and `setup-git` change
   which account gh or git acts as.
-- `security`, the macOS Keychain program, in any form: the Keychain holds
-  the owner's own GitHub login. Where the project has an agent account,
+- `security`, the macOS Keychain program: as the command, behind a
+  wrapper (`timeout 5 security ...`, `nice`, `caffeinate`), or as another
+  program's argument (`xcrun security ...`) when one of its subcommands,
+  `-i` or a computed word follows it. A plain `security` word with neither
+  (`cd security`, `cargo test security`) is a name and runs. The Keychain
+  holds the owner's own GitHub login. Where the project has an agent account,
   each command already gets its token in `GH_TOKEN`, so the session never
   needs to run `security` itself.
 - git's credential helpers run directly, `git credential-<name>` or
