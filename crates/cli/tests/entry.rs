@@ -68,7 +68,8 @@ fn check_file_wins_over_the_loops_project() -> TestResult {
     )?;
     let stderr = String::from_utf8(out.stderr)?;
     assert!(!stderr.contains("cannot be used with"), "{stderr}");
-    // The stub's "not built yet" error, not clap's usage error (exit 2).
+    // check's own error for the missing record file, not clap's usage
+    // error (exit 2).
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     Ok(())
 }

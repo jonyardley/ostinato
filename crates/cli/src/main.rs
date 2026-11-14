@@ -222,7 +222,9 @@ pub struct PriceArgs {
     /// The Claude Code session id.
     #[arg(long)]
     pub session: String,
-    /// The session's working directory, to narrow the search.
+    /// The session's working directory, as a hint: its project folder is
+    /// searched first, and the search widens to every project folder when
+    /// the session is not there.
     #[arg(long)]
     pub cwd: Option<PathBuf>,
     /// Look for transcripts here in place of ~/.claude/projects.
