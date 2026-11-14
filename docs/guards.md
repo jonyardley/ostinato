@@ -1505,7 +1505,22 @@ after.
   renamed aside, its config rewritten, and renamed back, as an admin
   folder added later can; one deeper, a submodule of a submodule
   (`modules/a/modules/b`) or one named after a path with a slash
-  (`modules/vendor/lib`), is not covered at all.
+  (`modules/vendor/lib`), is not covered at all. The ones there at
+  install time, at any depth, are named and covered.
+- A submodule's own `.git` file inside the worktree (`vendor/lib/.git`,
+  say) has no entry, and the index, where git records which commit a
+  submodule is at, stays writable. A session could point that file, or
+  a submodule it adds to the index, at a git folder it made in the
+  worktree, whose config git would then read on the owner's next
+  unsandboxed `git status` there. That would sidestep every `modules`
+  entry above. Not tried live.
+- So the git folder entries narrow the ways a session can plant git
+  config that the owner's own git then runs; they do not close them
+  all. The owner's own tools should not run git in a loop worktree with
+  that worktree's config trusted. Running git there with
+  `-c core.fsmonitor=false -c core.hooksPath=/dev/null` closes the
+  routes above and any not yet found; that is a change to the owner's
+  tools and the foundation's hooks, not to this install.
 - Admin folders of a submodule's own linked worktrees
   (`modules/<name>/worktrees/<other>`) there at install time get the
   four entries, since each has a git folder's shape, but not `gitdir`;
