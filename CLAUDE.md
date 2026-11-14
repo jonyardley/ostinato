@@ -84,11 +84,15 @@ version in the workspace Cargo.toml is still the foundation's: ask for it.
 
 1. Every pull request opens as a draft, with "## Look at" saying what to
    check by hand.
-2. A fresh Opus agent, which did not write it, runs a high level code review
-   (`/code-review high`) and reports each finding with file and line.
-3. Each finding is fixed (by another fresh agent) or answered in the pull
-   request, and "## Review" records who reviewed, what it found and what
-   happened to each finding.
+2. Review follows the global rules in ~/.claude/CLAUDE.md, section
+   "Subagents, review and lane size": who reviews, at what level, and when
+   a second reviewer joins. The one local fact: Ostinato's guard and hook
+   code is a sensitive surface, so a change there always gets the second
+   reviewer. That code is crates/guard, crates/cli/src/cmd/guard.rs,
+   crates/repo-tools, scripts/hooks and the hooks in .claude/settings.json.
+3. Each finding is fixed or answered in the pull request, and "## Review"
+   records who reviewed, what it found and what happened to each finding.
+   The ready hook and CI's PR description job rely on it.
 4. Only when every check is green on the last commit does it go ready with
    `gh pr ready`. The hook in .claude/settings.json refuses `gh pr ready`
    while "Look at" or "Review" is empty or a placeholder ("pending", "not

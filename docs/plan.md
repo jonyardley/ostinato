@@ -17,9 +17,9 @@ command is `osti`; the project, crates and repo stay Ostinato.
 | E. The Ostinato card | Show a run on its workspace's card | Opus, high, a Cockpit session | A merged; the Needs you waits work merged | Filed in the Cockpit |
 | F. Weekly report | `osti report`, trends across the records | Sonnet, medium; Opus, high to review | Weeks of records | #4 |
 
-Each lane's pull request gets a high level code review from a fresh Opus
-agent (high effort) before it goes ready; a fix round goes to another fresh
-agent.
+Each lane's pull request is reviewed before it goes ready, as the global
+rules in ~/.claude/CLAUDE.md, section "Subagents, review and lane size", set
+it. CLAUDE.md, "Draft, review, ready", names the local sensitive surfaces.
 
 ## Who owns which files
 
