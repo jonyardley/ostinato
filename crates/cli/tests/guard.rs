@@ -1242,11 +1242,11 @@ fn install_fails_closed_on_a_marker_above_it_cannot_read() -> TestResult {
     let worktree_arg = worktree.to_string_lossy().into_owned();
     let settings = worktree.join(".claude/settings.local.json");
 
-    // A marker above that is a folder cannot be read.
+    // A marker above that is a folder is not read.
     std::fs::create_dir_all(dir.join(".claude/ostinato-session"))?;
     let out = install_branch(&dir, &worktree_arg, "stable")?;
     assert_ne!(code(&out), Some(0));
-    assert!(String::from_utf8(out.stderr)?.contains("marker above"));
+    assert!(String::from_utf8(out.stderr)?.contains("not a plain file"));
     assert!(!settings.exists());
     std::fs::remove_dir_all(dir.join(".claude"))?;
 
@@ -1309,6 +1309,78 @@ fn install_never_follows_a_link_at_the_partial_file() -> TestResult {
         "default_branch=stable\n"
     );
     assert!(!partial.exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_never_writes_through_a_linked_folder_or_marker() -> TestResult {
+    let dir = scratch("install-linked-marker")?;
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside)?;
+    let worktree = dir.join("w");
+    std::fs::create_dir_all(&worktree)?;
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    let settings = worktree.join(".claude/settings.local.json");
+
+    // A .claude folder that is a link to a folder outside the worktree.
+    std::os::unix::fs::symlink(&outside, worktree.join(".claude"))?;
+    let out = install_branch(&dir, &worktree_arg, "stable")?;
+    assert_ne!(code(&out), Some(0));
+    assert!(String::from_utf8(out.stderr)?.contains("not a folder"));
+    assert!(!outside.join("ostinato-session").exists());
+    assert!(!outside.join("settings.local.json").exists());
+    std::fs::remove_file(worktree.join(".claude"))?;
+
+    // A marker that is a link to a file outside, whose lines are not read.
+    std::fs::create_dir_all(worktree.join(".claude"))?;
+    let target = outside.join("marker");
+    std::fs::write(&target, "default_branch=secret\n")?;
+    let marker = worktree.join(".claude/ostinato-session");
+    std::os::unix::fs::symlink(&target, &marker)?;
+    let out = install_branch(&dir, &worktree_arg, "stable")?;
+    assert_ne!(code(&out), Some(0));
+    assert!(String::from_utf8(out.stderr)?.contains("not a plain file"));
+    assert_eq!(std::fs::read_to_string(&target)?, "default_branch=secret\n");
+    assert!(std::fs::symlink_metadata(&marker)?.file_type().is_symlink());
+    assert!(!settings.exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_seeds_only_the_branch_lines_from_a_marker_above() -> TestResult {
+    let dir = scratch("install-seed-lines")?;
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    let above = dir.join(".claude/ostinato-session");
+    std::fs::write(
+        &above,
+        b"# notes for the loop\nsecret=\xff token\n  default_branch = release \ndefault_branch=\n",
+    )?;
+    let worktree = dir.join("w");
+    std::fs::create_dir_all(&worktree)?;
+    let out = install_branch(&dir, &worktree.to_string_lossy(), "stable")?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join(".claude/ostinato-session"))?,
+        "default_branch=release\ndefault_branch=stable\n"
+    );
+
+    // A marker above that is a link is refused, not followed.
+    let worktree = dir.join("v");
+    std::fs::create_dir_all(&worktree)?;
+    let real = dir.join("real-marker");
+    std::fs::rename(&above, &real)?;
+    std::os::unix::fs::symlink(&real, &above)?;
+    let out = install_branch(&dir, &worktree.to_string_lossy(), "stable")?;
+    assert_ne!(code(&out), Some(0));
+    assert!(String::from_utf8(out.stderr)?.contains("not a plain file"));
+    assert!(!worktree.join(".claude").exists());
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

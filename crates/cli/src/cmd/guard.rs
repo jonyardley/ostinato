@@ -104,36 +104,51 @@ fn check_branch_name(name: &str) -> Result<(), String> {
 }
 
 /// A marker file, or a folder that might hold one, that could not be
-/// checked, read or written. The install stops at the first.
+/// checked, read or written, or that is not what it should be. The install
+/// stops at the first.
 #[derive(Debug)]
 struct MarkerError {
     path: PathBuf,
     what: &'static str,
-    source: std::io::Error,
+    source: Option<std::io::Error>,
 }
 
 impl MarkerError {
+    /// An error from the file system at `path`.
     fn at(path: &Path, what: &'static str) -> impl FnOnce(std::io::Error) -> Self {
         let path = path.to_path_buf();
-        move |source| Self { path, what, source }
+        move |source| Self {
+            path,
+            what,
+            source: Some(source),
+        }
+    }
+
+    /// `path` is there but is the wrong kind of thing.
+    fn wrong(path: &Path, what: &'static str) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            what,
+            source: None,
+        }
     }
 }
 
 impl std::fmt::Display for MarkerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}: {}: {}; nothing written to the marker",
-            self.path.display(),
-            self.what,
-            self.source
-        )
+        write!(f, "{}: {}", self.path.display(), self.what)?;
+        if let Some(source) = &self.source {
+            write!(f, ": {source}")?;
+        }
+        write!(f, "; nothing written to the marker")
     }
 }
 
 impl std::error::Error for MarkerError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
+        self.source
+            .as_ref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
     }
 }
 
@@ -143,13 +158,15 @@ const PARTIAL: &str = ".ostinato-session.osti-partial";
 
 /// The worktree's marker file and its new contents, with a
 /// `default_branch=<name>` line added for each name it does not already
-/// hold; `None` when there is nothing to add. Lines already there are kept
-/// byte for byte. When the worktree has no marker of its own but a folder
-/// above it has one, the new marker starts from that one's lines: the guard
-/// reads only the nearest marker, so a new one that left them out would
-/// stop protecting the branches they name. Any marker that cannot be
-/// checked or read, or a partial file in the way, fails here, before
-/// anything is written.
+/// hold; `None` when there is nothing to add. The worktree's own marker is
+/// kept byte for byte. When the worktree has no marker of its own but a
+/// folder above it has one, the new marker starts from that one's
+/// `default_branch` lines, and only those: the guard reads only the
+/// nearest marker, so a new one that left them out would stop protecting
+/// the branches they name, and the new file alone marks the session. A
+/// marker or `.claude` folder that is a link or the wrong kind of thing,
+/// one that cannot be checked or read, or a partial file in the way, fails
+/// here, before anything is written.
 fn marker_with_branches(
     worktree: &Path,
     names: &[String],
@@ -162,22 +179,20 @@ fn marker_with_branches(
     let worktree = fs::canonicalize(worktree)
         .map_err(MarkerError::at(worktree, "could not find the worktree"))?;
     let marker = worktree.join(ostinato_guard::MARKER);
-    let mut bytes = match read_if_there(&marker)? {
+    let folder = marker.parent().unwrap_or(&worktree).to_path_buf();
+    check_folder(&folder)?;
+    let mut bytes = match read_plain(&marker, "could not read the marker")? {
         Some(bytes) => bytes,
         None => match marker_above(&worktree)? {
-            Some(above) => fs::read(&above)
-                .map_err(MarkerError::at(&above, "could not read the marker above"))?,
+            Some(above) => {
+                let seed =
+                    read_plain(&above, "could not read the marker above")?.unwrap_or_default();
+                branch_lines(&seed)
+            }
             None => Vec::new(),
         },
     };
-    // Read as the guard reads it: bytes that are not UTF-8 do not stop the
-    // lines around them counting.
-    let mut known: Vec<String> = String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .filter(|(key, _)| key.trim() == DEFAULT_BRANCH_KEY)
-        .map(|(_, value)| value.trim().to_owned())
-        .collect();
+    let mut known = branches(&bytes);
     let mut added = false;
     for name in names {
         if known.iter().any(|have| have == name) {
@@ -193,18 +208,60 @@ fn marker_with_branches(
     if !added {
         return Ok(None);
     }
-    if let Some(folder) = marker.parent() {
-        check_partial(&folder.join(PARTIAL))?;
-    }
+    check_partial(&folder.join(PARTIAL))?;
     Ok(Some((marker, bytes)))
 }
 
-/// The file's bytes, or `None` when it does not exist.
-fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>, MarkerError> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
+/// The default branches a marker's bytes name, read as the guard reads
+/// them: bytes that are not UTF-8 do not stop the lines around them
+/// counting.
+fn branches(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == DEFAULT_BRANCH_KEY)
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+/// A marker holding only the default branches `bytes` names, one line each.
+fn branch_lines(bytes: &[u8]) -> Vec<u8> {
+    let mut lines = Vec::new();
+    for name in branches(bytes) {
+        lines.extend_from_slice(format!("{DEFAULT_BRANCH_KEY}={name}\n").as_bytes());
+    }
+    lines
+}
+
+/// Refuses a `.claude` folder that is a link or not a folder, so the
+/// marker is never written outside the worktree. A missing one is fine.
+fn check_folder(folder: &Path) -> Result<(), MarkerError> {
+    match fs::symlink_metadata(folder) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(MarkerError::wrong(
+            folder,
+            "is a link or not a folder; left as it is",
+        )),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MarkerError::at(folder, "could not check the folder")(err)),
+    }
+}
+
+/// The bytes of the plain file at `path`, or `None` when nothing is there.
+/// A link, or anything else that is not a plain file, is refused and not
+/// followed.
+fn read_plain(path: &Path, what: &'static str) -> Result<Option<Vec<u8>>, MarkerError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => fs::read(path)
+            .map(Some)
+            .map_err(MarkerError::at(path, what)),
+        Ok(_) => Err(MarkerError::wrong(
+            path,
+            "is a link or not a plain file, so it is not read; left as it is",
+        )),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(MarkerError::at(path, "could not read the marker")(err)),
+        Err(err) => Err(MarkerError::at(path, what)(err)),
     }
 }
 
@@ -240,22 +297,35 @@ fn check_partial(partial: &Path) -> Result<(), MarkerError> {
         Ok(meta) if meta.file_type().is_file() => fs::remove_file(partial).map_err(
             MarkerError::at(partial, "could not remove an old partial file"),
         ),
-        Ok(_) => Err(MarkerError::at(
+        Ok(_) => Err(MarkerError::wrong(
             partial,
             "is in the way and is not a plain file; left as it is",
-        )(std::io::Error::from(ErrorKind::AlreadyExists))),
+        )),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(MarkerError::at(partial, "could not check the partial file")(err)),
     }
 }
 
 /// Writes the marker beside itself, then renames it over the old one, so a
-/// session never reads half a file. The partial file is created new, so a
-/// link planted in its place is never followed. The new file keeps the old
-/// one's permissions.
+/// session never reads half a file. The folder and the marker are checked
+/// again first, and the partial file is created new, so no link planted in
+/// the way is followed. The new file keeps the old one's permissions.
 fn write_marker(marker: &Path, bytes: &[u8]) -> Result<(), MarkerError> {
     let folder = marker.parent().unwrap_or(marker);
+    check_folder(folder)?;
     fs::create_dir_all(folder).map_err(MarkerError::at(folder, "could not create the folder"))?;
+    check_folder(folder)?;
+    let old = match fs::symlink_metadata(marker) {
+        Ok(meta) if meta.file_type().is_file() => Some(meta.permissions()),
+        Ok(_) => {
+            return Err(MarkerError::wrong(
+                marker,
+                "is a link or not a plain file; left as it is",
+            ));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(MarkerError::at(marker, "could not check the marker")(err)),
+    };
     let partial = folder.join(PARTIAL);
     check_partial(&partial)?;
     let mut file = fs::OpenOptions::new()
@@ -272,8 +342,8 @@ fn write_marker(marker: &Path, bytes: &[u8]) -> Result<(), MarkerError> {
             &partial,
             "could not write the partial file",
         ))?;
-    if let Ok(meta) = fs::metadata(marker) {
-        fs::set_permissions(&partial, meta.permissions())
+    if let Some(permissions) = old {
+        fs::set_permissions(&partial, permissions)
             .map_err(MarkerError::at(&partial, "could not set its permissions"))?;
     }
     fs::rename(&partial, marker).map_err(MarkerError::at(marker, "could not replace the marker"))
