@@ -33,10 +33,10 @@ price crate's `price_session` signature is frozen: lane A calls it.
 
 Only cargo writes Cargo.lock. A lane may add a dependency to its own crate's
 Cargo.toml and commit the resulting Cargo.lock in the same pull request. The
-pull request that merges second rebases onto main and reruns cargo (`cargo
-check` or `cargo update -w`) rather than merging a Cargo.lock conflict by
-hand. A shared version in the workspace Cargo.toml is the foundation's: ask
-for it.
+pull request that merges second rebases onto main in merge order and reruns
+cargo (`cargo check` or `cargo update -w`) rather than merging a Cargo.lock
+conflict by hand. A shared version in the workspace Cargo.toml is the
+foundation's: ask for it.
 
 ## Never
 
@@ -72,25 +72,29 @@ for it.
 
 ## Definition of done
 
-- `just check` passes locally (CI runs exactly this).
+- `just check` passes locally (CI runs exactly this; the justfile lists its
+  checks).
 - New behaviour has tests; a format change updates its fixtures in the same
   pull request.
 - Only the lane's owned files changed.
-- CI is green on the last commit, and "## Look at" and "## Review" are filled in.
+- CI is green on the last commit, and "## Look at" and "## Review" are
+  filled in.
 
 ## Draft, review, ready
 
 Review, draft and ready follow ~/.claude/CLAUDE.md, "Subagents, review and
 lane size". Local to Ostinato:
 
-- "## Look at" says what to check by hand, and "## Review" records who
+- A pull request opens as a draft with "## Look at" saying what to check by
+  hand, and "## Review" records who
   reviewed, what they found and what happened to each finding.
 - The guard and hook code is a sensitive surface, so a change there always
   gets the second reviewer: crates/guard, crates/cli/src/cmd/guard.rs,
   crates/repo-tools, scripts/hooks, .claude/settings.json (its hooks, and any
   setting there that turns them off) and CI's PR description job,
   .github/workflows/pr-body.yml.
-- The hook in .claude/settings.json and CI's PR description job refuse
+- The hook in .claude/settings.json, on Bash and Monitor commands, and CI's
+  PR description job refuse
   `gh pr ready` while "Look at" or "Review" is empty or a placeholder. In a
   command that mentions gh and ready or merge, the hook also refuses anything
   that hides what runs, such as `$(...)`, backticks, subshells, `bash -c` or
@@ -100,8 +104,8 @@ lane size". Local to Ostinato:
 ## Commands
 
 `just check` is everything a pull request must pass. `just pre-commit` is what
-the pre-commit hook runs (secrets in staged files only, no cargo deny
-advisories offline), `just install` puts osti on your PATH,
+the pre-commit hook runs (the same checks, but secrets in staged files only
+and no cargo deny advisories offline), `just install` puts osti on your PATH,
 `just install-hooks` points git at scripts/hooks (once per clone) and
 `just pr-body [PR]` checks a description by hand. The justfile comments hold
 the detail.
