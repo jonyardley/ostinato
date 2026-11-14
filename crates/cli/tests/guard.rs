@@ -1054,3 +1054,95 @@ fn install_refuses_a_default_branch_that_is_not_one_word() -> TestResult {
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+#[test]
+fn install_fails_before_writing_when_the_marker_cannot_be_read() -> TestResult {
+    let dir = scratch("install-bad-marker")?;
+    // A folder where the marker file should be cannot be read as one.
+    std::fs::create_dir_all(dir.join(".claude/ostinato-session"))?;
+    let worktree = dir.to_string_lossy().into_owned();
+    let out = osti(
+        &[
+            "guard",
+            "install",
+            "--worktree",
+            &worktree,
+            "--default-branch",
+            "stable",
+        ],
+        "",
+        &dir,
+        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+    )?;
+    assert_ne!(code(&out), Some(0));
+    assert!(
+        String::from_utf8(out.stderr)?.contains("ostinato-session"),
+        "the error names the marker"
+    );
+    assert!(!dir.join(".claude/settings.local.json").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_keeps_a_marker_above_and_bytes_that_are_not_utf8() -> TestResult {
+    let dir = scratch("install-marker-above")?;
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    std::fs::write(
+        dir.join(".claude/ostinato-session"),
+        "default_branch=release\n",
+    )?;
+    let worktree = dir.join("w");
+    std::fs::create_dir_all(&worktree)?;
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    let install = |name: &str| {
+        osti(
+            &[
+                "guard",
+                "install",
+                "--worktree",
+                &worktree_arg,
+                "--default-branch",
+                name,
+            ],
+            "",
+            &dir,
+            &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+        )
+    };
+
+    // The worktree's new marker starts from the one above, so release
+    // stays protected once the nearer marker hides the one above.
+    let out = install("stable")?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let marker = worktree.join(".claude/ostinato-session");
+    assert_eq!(
+        std::fs::read_to_string(&marker)?,
+        "default_branch=release\ndefault_branch=stable\n"
+    );
+
+    // A marker that is not all UTF-8 is read as the guard reads it, and
+    // its bytes are kept as they are.
+    std::fs::write(&marker, b"# \xff\ndefault_branch=stable\n")?;
+    let out = install("stable")?;
+    assert_eq!(code(&out), Some(0));
+    assert_eq!(std::fs::read(&marker)?, b"# \xff\ndefault_branch=stable\n");
+    let out = install("next")?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&marker)?,
+        b"# \xff\ndefault_branch=stable\ndefault_branch=next\n"
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}

@@ -32,9 +32,13 @@ pub fn run(args: &GuardArgs) -> CmdResult {
                 check_branch_name(name)?;
             }
             let osti = osti_for_hook(*force)?;
+            // The marker is read and its new text built before anything is
+            // written, so a marker that cannot be read fails the install
+            // with the hook still unwritten.
+            let marker = marker_with_branches(worktree, default_branches)?;
             let written = ostinato_guard::install(worktree, &osti)?;
-            if !default_branches.is_empty() {
-                add_default_branches(worktree, default_branches)?;
+            if let Some((path, bytes)) = marker {
+                write_marker(&path, &bytes)?;
             }
             println!("{}", written.display());
             Ok(ExitCode::SUCCESS)
@@ -99,19 +103,31 @@ fn check_branch_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Adds a `default_branch=<name>` line to the worktree's marker file for
-/// each name it does not already hold, creating the file when it is
-/// missing. Lines already there are kept as they are.
-fn add_default_branches(worktree: &Path, names: &[String]) -> Result<(), String> {
+/// The worktree's marker file and its new contents, with a
+/// `default_branch=<name>` line added for each name it does not already
+/// hold; `None` when there is nothing to add. Lines already there are kept
+/// byte for byte. When the worktree has no marker of its own but a folder
+/// above it has one, the new marker starts from that one's lines: the guard
+/// reads only the nearest marker, so a new one that left them out would
+/// stop protecting the branches they name. Nothing is written here.
+fn marker_with_branches(
+    worktree: &Path,
+    names: &[String],
+) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
+    if names.is_empty() {
+        return Ok(None);
+    }
     let marker = worktree.join(ostinato_guard::MARKER);
-    let marker_err = |err: std::io::Error| format!("{}: {err}", marker.display());
-    let mut text = match fs::read(&marker) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map_err(|_| format!("{} is not UTF-8 text; left as it is", marker.display()))?,
-        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(marker_err(err)),
+    let mut bytes = match read_if_there(&marker)? {
+        Some(bytes) => bytes,
+        None => match marker_above(worktree) {
+            Some(above) => read_if_there(&above)?.unwrap_or_default(),
+            None => Vec::new(),
+        },
     };
-    let mut known: Vec<String> = text
+    // Read as the guard reads it: bytes that are not UTF-8 do not stop the
+    // lines around them counting.
+    let mut known: Vec<String> = String::from_utf8_lossy(&bytes)
         .lines()
         .filter_map(|line| line.split_once('='))
         .filter(|(key, _)| key.trim() == DEFAULT_BRANCH_KEY)
@@ -122,22 +138,57 @@ fn add_default_branches(worktree: &Path, names: &[String]) -> Result<(), String>
         if known.iter().any(|have| have == name) {
             continue;
         }
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
         }
-        for part in [DEFAULT_BRANCH_KEY, "=", name, "\n"] {
-            text.push_str(part);
-        }
+        bytes.extend_from_slice(format!("{DEFAULT_BRANCH_KEY}={name}\n").as_bytes());
         known.push(name.clone());
         added = true;
     }
-    if !added {
-        return Ok(());
+    Ok(added.then_some((marker, bytes)))
+}
+
+/// The file's bytes, or `None` when it does not exist.
+fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("{}: {err}", path.display())),
     }
-    if let Some(folder) = marker.parent() {
-        fs::create_dir_all(folder).map_err(marker_err)?;
+}
+
+/// The nearest marker in a folder above `worktree`, stopping below the home
+/// folder, as the guard looks for one. A folder that cannot be checked is
+/// passed over. This copies the guard's own search, which it does not
+/// expose.
+fn marker_above(worktree: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    worktree
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| !home.as_deref().is_some_and(|home| home.starts_with(folder)))
+        .map(|folder| folder.join(ostinato_guard::MARKER))
+        .find(|path| path.try_exists().unwrap_or(false))
+}
+
+/// Writes the marker beside itself, then renames it over the old one, so a
+/// session never reads half a file. The new file keeps the old one's
+/// permissions.
+fn write_marker(marker: &Path, bytes: &[u8]) -> Result<(), String> {
+    let marker_err = |path: &Path, err: std::io::Error| format!("{}: {err}", path.display());
+    let folder = marker
+        .parent()
+        .ok_or_else(|| format!("{} has no folder", marker.display()))?;
+    fs::create_dir_all(folder).map_err(|err| marker_err(folder, err))?;
+    let partial = folder.join(".ostinato-session.osti-partial");
+    fs::write(&partial, bytes).map_err(|err| marker_err(&partial, err))?;
+    if let Ok(meta) = fs::metadata(marker) {
+        fs::set_permissions(&partial, meta.permissions())
+            .map_err(|err| marker_err(&partial, err))?;
     }
-    fs::write(&marker, text).map_err(marker_err)
+    fs::rename(&partial, marker).map_err(|err| marker_err(marker, err))
 }
 
 /// Whether `path` sits in a cargo build folder.
