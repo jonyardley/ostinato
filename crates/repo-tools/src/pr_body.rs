@@ -5,12 +5,16 @@
 //! the code review before the owner's. A section counts as filled only when
 //! it has at least one content line: a line that is not a sub-heading, a
 //! code fence, punctuation alone, or a placeholder. A placeholder is a line
-//! such as "Pending.", "TBD" or "Review pending", or any line that starts
-//! with pending, not run, to be done, tbd or todo, so "Pending review by
-//! Opus" and "Not run yet" hold a section's place without filling it. HTML
-//! comments and the Claude Code attribution footer are ignored, and
-//! headings inside code fences do not end a section. The same shape as the
-//! Cockpit's PR description check.
+//! such as "Pending.", "TBD" or "Review pending"; any line that starts with
+//! pending, not run, not yet reviewed, to be done, tbd or todo, after a
+//! label such as "Review:" or "Reviewer:"; and any line that ends with
+//! pending, not run yet, not yet, tbd, to follow or awaiting review. So
+//! "Pending review by Opus", "Code review not run yet." and "Reviewer:
+//! TBD" hold a section's place without filling it. HTML comments are
+//! ignored, and an unclosed `<!--` hides the rest, as on GitHub; so is
+//! the Claude Code attribution footer, and headings inside code fences do
+//! not end a section. The same shape as the Cockpit's PR description
+//! check.
 //!
 //! Three ways to run it: in CI, it reads the event GitHub hands the job
 //! (`GITHUB_EVENT_PATH`); by hand, `ostinato-repo-tools pr-body [PR]` (or
@@ -69,17 +73,18 @@ fn is_sub_heading(line: &str) -> bool {
     (1..=6).contains(&hashes) && line.chars().nth(hashes).is_some_and(char::is_whitespace)
 }
 
-/// HTML comments removed, `<!--` to the next `-->`; an unclosed one stays.
+/// HTML comments removed, `<!--` to the next `-->`. An unclosed one hides
+/// everything after it, as it does when GitHub shows the description.
 fn strip_comments(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
     while let Some(open) = rest.find("<!--") {
-        let after = rest.get(open + 4..).unwrap_or_default();
-        let Some(close) = after.find("-->") else {
-            break;
-        };
         out.push_str(rest.get(..open).unwrap_or_default());
-        rest = after.get(close + 3..).unwrap_or_default();
+        let after = rest.get(open + 4..).unwrap_or_default();
+        rest = after
+            .find("-->")
+            .and_then(|close| after.get(close + 3..))
+            .unwrap_or_default();
     }
     out.push_str(rest);
     out
@@ -96,10 +101,76 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Leading list markers, quotes, emphasis and numbering removed.
+/// Leading list markers, quotes, emphasis and list numbers (`1.` or `1)`)
+/// removed. Other leading digits stay, so "3 pending issues" keeps its 3.
 fn strip_leading_markup(line: &str) -> &str {
-    line.trim_start_matches(|c: char| {
-        c.is_whitespace() || c.is_numeric() || "-*+>#.()[]_`~|:".contains(c)
+    let mut text = line;
+    loop {
+        let trimmed =
+            text.trim_start_matches(|c: char| c.is_whitespace() || "-*+>#.()[]_`~|:".contains(c));
+        let digits = trimmed
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(trimmed.len());
+        let numbered = digits > 0
+            && trimmed
+                .get(digits..)
+                .is_some_and(|rest| rest.starts_with(['.', ')']));
+        let next = if numbered {
+            trimmed.get(digits + 1..).unwrap_or_default()
+        } else {
+            trimmed
+        };
+        if next.len() == text.len() {
+            return text;
+        }
+        text = next;
+    }
+}
+
+/// Labels a placeholder line may open with, longest first, as in
+/// "Code review: not run yet" or "Reviewer: TBD".
+const LABELS: &[&[&str]] = &[
+    &["code", "review"],
+    &["opus", "review"],
+    &["reviewer"],
+    &["review"],
+];
+
+/// `text`, lower cased, with leading markup and one label removed.
+fn strip_label(text: &str) -> String {
+    let text = strip_leading_markup(text).to_lowercase();
+    for label in LABELS {
+        if opens_with(&text, label) {
+            let mut rest = text.as_str();
+            for word in *label {
+                rest = rest.trim_start();
+                rest = rest.get(word.len()..).unwrap_or_default();
+            }
+            return strip_leading_markup(rest).to_owned();
+        }
+    }
+    text
+}
+
+/// Endings that leave a line a placeholder, as in "Opus review pending."
+/// or "Awaiting review.".
+const PLACEHOLDER_ENDINGS: &[&str] = &[
+    "pending",
+    "not run yet",
+    "not yet",
+    "tbd",
+    "to follow",
+    "awaiting review",
+];
+
+/// Whether the line, trailing punctuation and markup trimmed, ends with a
+/// placeholder ending as whole words.
+fn ends_with_placeholder(line: &str) -> bool {
+    let text = line.to_lowercase();
+    let text = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+    PLACEHOLDER_ENDINGS.iter().any(|ending| {
+        text.strip_suffix(ending)
+            .is_some_and(|before| before.is_empty() || before.ends_with(char::is_whitespace))
     })
 }
 
@@ -123,14 +194,16 @@ fn opens_with(text: &str, words: &[&str]) -> bool {
     !rest.starts_with(is_word_char)
 }
 
-/// A line that opens with pending, not run, to be done, tbd or todo is a
-/// placeholder whatever follows, so "Pending: high level code review" does
-/// not count as a review.
+/// A line that opens with pending, not run, to be done, tbd, todo or not
+/// yet reviewed, after any label such as "Review:", is a placeholder
+/// whatever follows, so "Pending: high level code review" does not count
+/// as a review.
 fn opens_with_placeholder(line: &str) -> bool {
-    let text = strip_leading_markup(line).to_lowercase();
+    let text = strip_label(line);
     [
         &["pending"][..],
         &["not", "run"],
+        &["not", "yet", "reviewed"],
         &["to", "be", "done"],
         &["tbd"],
         &["todo"],
@@ -143,7 +216,9 @@ fn opens_with_placeholder(line: &str) -> bool {
 /// True when the line only holds a section's place.
 #[must_use]
 pub fn is_placeholder_line(line: &str) -> bool {
-    PLACEHOLDERS.contains(&letters(line).as_str()) || opens_with_placeholder(line)
+    PLACEHOLDERS.contains(&letters(line).as_str())
+        || opens_with_placeholder(line)
+        || ends_with_placeholder(line)
 }
 
 /// True when the line says something: not a fence, punctuation alone or a
@@ -408,6 +483,53 @@ pub(crate) mod tests {
         ] {
             assert_eq!(missing_sections(&section(text)), ["Look at"], "{text}");
         }
+    }
+
+    #[test]
+    fn labelled_and_trailing_placeholders_are_not_filled() {
+        for text in [
+            "Code review not run yet.",
+            "Review not run yet.",
+            "Opus review pending.",
+            "Not yet reviewed.",
+            "- Review: not run yet",
+            "Reviewer: TBD",
+            "Awaiting review.",
+            "**Code review:** pending",
+            "The code review is not run yet.",
+            "Opus review to follow",
+            "Review: not yet",
+        ] {
+            assert_eq!(missing_sections(&section(text)), ["Look at"], "{text}");
+        }
+    }
+
+    #[test]
+    fn leading_digits_that_are_not_a_list_number_stay() {
+        for text in [
+            "3 pending issues, each answered in the comments.",
+            "2 findings, both fixed.",
+            "Review found no issues.",
+            "Reviewed by a fresh Opus agent: no findings.",
+            "The review found one pending question, answered in the comments.",
+        ] {
+            assert_eq!(
+                missing_sections(&section(text)),
+                Vec::<&str>::new(),
+                "{text}"
+            );
+        }
+        for text in ["1. pending", "(2) TBD", "3) not run yet"] {
+            assert_eq!(missing_sections(&section(text)), ["Look at"], "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unclosed_comment_hides_the_rest() {
+        let body = "## Look at\n\nThe help text.\n\n## Review\n\n<!-- Required.\n\nNo findings.\n";
+        assert_eq!(missing_sections(body), ["Review"]);
+        let body = "## Look at\n\n<!-- Required.\n\n## Review\n\nNo findings.\n";
+        assert_eq!(missing_sections(body), ["Look at", "Review"]);
     }
 
     #[test]
