@@ -1111,14 +1111,18 @@ checkout with no linked worktrees:
 with the three `<name>` entries once for each admin folder under
 `.git/worktrees` at install time, in name order, and the four
 `<submodule>` entries once for each submodule git folder there at
-install time, at any depth, in path order: `modules/a`,
+install time, at any depth, sorted as text: `modules/a`,
 `modules/a/modules/b` for a submodule of a submodule,
 `modules/vendor/lib` for a submodule named after its path `vendor/lib`,
-and `worktrees/<name>/modules/<path>` for one a linked worktree
-checked out. A submodule git folder is a folder under `modules` holding
-a `HEAD` file; any other folder there is looked through as part of a
-submodule's name, and a git folder is looked through only for its own
-`modules`.
+and `worktrees/<name>/modules/<path>` for one a linked worktree checked
+out. Every folder under `modules` is looked through, a git folder's
+included, since a submodule named `a/b` keeps its git folder inside
+`a`'s, and each with a git folder's shape is named: a `HEAD` that is not
+a folder (a file, or a symbolic link as `core.preferSymlinkRefs`
+writes), and an `objects` folder or a `commondir`. So a `HEAD` planted
+in a folder hides nothing below it, and a `logs` folder, which holds a
+`HEAD` file, is not named. A symbolic link to a folder there fails the
+install; one to a file, such as a hook, is left alone.
 
 In a linked git worktree (one whose `.git` is a file, as `git worktree
 add` makes):
@@ -1251,13 +1255,14 @@ sets `"blockWritesOutsideWorkingDirectories": true`.
   that has no `commondir` and no `HEAD` file (so is no git folder), and
   a `worktrees` or `modules` folder, or a folder looked through under
   `modules`, that is a symbolic link, cannot be listed, or holds a
-  symbolic link or a folder whose name holds such a character, and a
-  folder more than 32 folders below a `modules` folder, each fail the
-  install, since skipping the entries would leave the way open. The
-  message names the file or folder at fault, once: the `.git` file for a
-  fault in it, `commondir` for a fault there, the folder for the rest.
-  The unit test for an admin folder that cannot be searched assumes the
-  tests do not run as root, who could search it.
+  symbolic link to a folder, an admin folder or submodule git folder
+  whose path holds such a character, and a folder more than 32 folders
+  below a `modules` folder, each fail the install, since skipping the
+  entries would leave the way open. The message names the file or folder
+  at fault, once: the `.git` file for a fault in it, `commondir` for a
+  fault there, the folder for the rest. The unit test for an admin
+  folder that cannot be searched assumes the tests do not run as root,
+  who could search it.
 - `blockWritesOutsideWorkingDirectories` makes the Write, Edit and
   NotebookEdit tools, which run outside the sandbox, refuse any path
   outside the session's working folders in every permission mode,
@@ -1502,7 +1507,9 @@ after.
   (`modules/a/modules/b`) or one named after a path with a slash
   (`modules/vendor/lib`), is not covered at all.
 - Admin folders of a submodule's own linked worktrees
-  (`modules/<name>/worktrees/<other>`) get no entries.
+  (`modules/<name>/worktrees/<other>`) there at install time get the
+  four entries, since each has a git folder's shape, but not `gitdir`;
+  ones made later get none.
 - The named entries for an admin folder or a submodule stay in the file
   after it is removed, as other entries an earlier install wrote do.
 - Renaming `.git` in a plain checkout (`mv .git .git.old`, then

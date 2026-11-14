@@ -297,20 +297,19 @@ fn literal(path: &Path, text: &str) -> Result<(), CheckoutError> {
 ///
 /// # Errors
 ///
-/// A [`CheckoutError`] naming the folder at fault when `worktrees` is a
-/// symbolic link or cannot be listed, when it holds a symbolic link or a
-/// folder whose name is not UTF-8 or holds a character a rule would read
-/// as a pattern, or when [`module_folders`] fails.
+/// A [`CheckoutError`] naming the folder at fault when [`folder_entries`]
+/// fails for `worktrees`, when a folder there has a name that holds a
+/// character a rule would read as a pattern, or when [`module_folders`]
+/// fails.
 fn existing(git_dir: &Path, own: Option<&Path>) -> Result<Existing, CheckoutError> {
     let worktrees = git_dir.join(WORKTREES);
-    let admin_folders = match folder_entries(&worktrees)? {
-        None => Vec::new(),
-        Some(entries) => entries
-            .into_iter()
-            .filter(|(_, path)| own != Some(path.as_path()))
-            .map(|(name, _)| name)
-            .collect(),
-    };
+    let mut admin_folders = Vec::new();
+    for (name, path) in folder_entries(&worktrees)?.unwrap_or_default() {
+        if own != Some(path.as_path()) {
+            literal(&path, &name)?;
+            admin_folders.push(name);
+        }
+    }
     let mut modules = module_folders(git_dir)?;
     for name in &admin_folders {
         let rel = format!("{WORKTREES}/{name}");
@@ -325,14 +324,15 @@ fn existing(git_dir: &Path, own: Option<&Path>) -> Result<Existing, CheckoutErro
 
 /// The name and path of each folder in `folder`, in name order, leaving
 /// out what is not a folder; `None` when `folder` is not there. The
-/// sandbox matches real paths, so a symbolic link is not followed.
+/// sandbox matches real paths, so a symbolic link to a folder, whose
+/// files a path through the link would not cover, is refused, and one to
+/// anything else, or to nothing, is left out with the other files.
 ///
 /// # Errors
 ///
 /// A [`CheckoutError`] naming the folder at fault when `folder` cannot be
-/// looked at or listed, is a symbolic link or not a folder, or holds a
-/// symbolic link or a folder whose name is not UTF-8 or holds a character
-/// a rule would read as a pattern.
+/// looked at or listed or is a symbolic link or not a folder, or when it
+/// holds a symbolic link to a folder or a folder whose name is not UTF-8.
 fn folder_entries(folder: &Path) -> Result<Option<Vec<(String, PathBuf)>>, CheckoutError> {
     match std::fs::symlink_metadata(folder) {
         Ok(meta) if meta.is_symlink() => return Err(unprotected(folder, "is a symbolic link")),
@@ -356,7 +356,10 @@ fn folder_entries(folder: &Path) -> Result<Option<Vec<(String, PathBuf)>>, Check
             .file_type()
             .map_err(|err| unprotected(&path, &format!("could not be looked at ({err})")))?;
         if kind.is_symlink() {
-            return Err(unprotected(&path, "is a symbolic link"));
+            if std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                return Err(unprotected(&path, "is a symbolic link to a folder"));
+            }
+            continue;
         }
         if !kind.is_dir() {
             continue;
@@ -365,7 +368,6 @@ fn folder_entries(folder: &Path) -> Result<Option<Vec<(String, PathBuf)>>, Check
             .file_name()
             .into_string()
             .map_err(|_| unprotected(&path, "has a name that is not UTF-8"))?;
-        literal(&path, &name)?;
         found.push((name, path));
     }
     found.sort();
@@ -373,15 +375,16 @@ fn folder_entries(folder: &Path) -> Result<Option<Vec<(String, PathBuf)>>, Check
 }
 
 /// The path, relative to `git_dir`, of each submodule git folder under its
-/// `modules`, at any depth, in order: each folder there holding a `HEAD`
-/// file is one, and is looked through for its own `modules`; any other
-/// folder is looked through as part of a submodule's name, which may hold
-/// a `/`.
+/// `modules`, at any depth, in order: every folder there is looked
+/// through, a git folder's included, since a submodule's name may hold a
+/// `/` and so sit inside another's git folder, and each folder that
+/// [`may_be_git_folder`] is taken as one.
 ///
 /// # Errors
 ///
-/// As [`folder_entries`], for any folder looked through, and when a
-/// folder is more than [`MAX_DEPTH`] folders below `modules`.
+/// As [`folder_entries`], for any folder looked through; when a git folder
+/// found has a path that holds a character a rule would read as a pattern;
+/// and when a folder is more than [`MAX_DEPTH`] folders below `modules`.
 fn module_folders(git_dir: &Path) -> Result<Vec<String>, CheckoutError> {
     let mut found = Vec::new();
     let mut to_look = vec![(git_dir.join(MODULES), MODULES.to_owned(), 0)];
@@ -397,16 +400,28 @@ fn module_folders(git_dir: &Path) -> Result<Vec<String>, CheckoutError> {
                 ));
             }
             let rel = format!("{rel}/{name}");
-            if is_git_folder(&path) {
-                to_look.push((path.join(MODULES), format!("{rel}/{MODULES}"), depth + 1));
-                found.push(rel);
-            } else {
-                to_look.push((path, rel, depth + 1));
+            if may_be_git_folder(&path) {
+                literal(&path, &rel)?;
+                found.push(rel.clone());
             }
+            to_look.push((path, rel, depth + 1));
         }
     }
     found.sort();
     Ok(found)
+}
+
+/// Whether `folder` has the shape git looks for in a git folder, loosely,
+/// so as to name a folder too many rather than one too few: a `HEAD` that
+/// is not a folder (a symbolic link counts, as git writes one under
+/// `core.preferSymlinkRefs`), and an `objects` folder or, for a linked
+/// worktree's admin folder, a `commondir`. A `logs` folder, which holds a
+/// `HEAD` file too, has neither.
+fn may_be_git_folder(folder: &Path) -> bool {
+    let is = |name: &str, want_folder: bool| {
+        std::fs::symlink_metadata(folder.join(name)).is_ok_and(|meta| meta.is_dir() == want_folder)
+    };
+    is("HEAD", false) && (is("objects", true) || is("commondir", false))
 }
 
 /// The real path of the folder the first line of `file` names after
@@ -978,9 +993,10 @@ pub(crate) mod tests {
         ]
     }
 
-    /// Makes `folder` look like a git folder: a HEAD file in it.
+    /// Makes `folder` look like a git folder: a HEAD file and an objects
+    /// folder in it.
     fn git_folder(folder: &Path) {
-        std::fs::create_dir_all(folder).unwrap();
+        std::fs::create_dir_all(folder.join("objects")).unwrap();
         std::fs::write(folder.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     }
 
@@ -1109,9 +1125,34 @@ pub(crate) mod tests {
         // A submodule named after its path, vendor/lib: vendor is no git
         // folder, so it is looked through.
         git_folder(&git.join("modules/vendor/lib"));
-        // A git folder's other folders hold no submodules and are not
-        // looked through: an odd name there does not fail.
+        // Submodules a and a/c: a/c sits inside a's git folder, which is
+        // looked through as well as its modules.
+        git_folder(&git.join("modules/a/c"));
+        // A HEAD planted above a real submodule git folder hides nothing.
+        git_folder(&git.join("modules/x"));
+        git_folder(&git.join("modules/x/y/z"));
+        // A git folder whose HEAD is a symbolic link counts as one.
+        std::fs::create_dir_all(git.join("modules/linked/objects")).unwrap();
+        std::os::unix::fs::symlink(git.join("modules/a/HEAD"), git.join("modules/linked/HEAD"))
+            .unwrap();
+        // An odd name that is no git folder and holds none does not fail:
+        // nothing is written for it.
         std::fs::create_dir_all(git.join("modules/a/refs/odd*")).unwrap();
+        // A logs folder holds a HEAD file but is no git folder; a linked
+        // worktree's admin folder, with a commondir and no objects, is.
+        std::fs::create_dir_all(git.join("modules/a/logs")).unwrap();
+        std::fs::write(git.join("modules/a/logs/HEAD"), "").unwrap();
+        let sub_admin = git.join("modules/a/worktrees/w");
+        std::fs::create_dir_all(&sub_admin).unwrap();
+        std::fs::write(sub_admin.join("HEAD"), "").unwrap();
+        std::fs::write(sub_admin.join("commondir"), "../..\n").unwrap();
+        // Nor does a symbolic link to a file, such as a hook.
+        std::fs::create_dir_all(git.join("modules/a/hooks")).unwrap();
+        std::os::unix::fs::symlink(
+            git.join("modules/a/HEAD"),
+            git.join("modules/a/hooks/pre-commit"),
+        )
+        .unwrap();
         // One in an admin folder.
         git_folder(&git.join("worktrees/wt/modules/s"));
         std::fs::write(git.join("modules/stray"), "").unwrap();
@@ -1122,8 +1163,13 @@ pub(crate) mod tests {
                 admin_folders: vec!["wt".to_owned()],
                 modules: vec![
                     "modules/a".to_owned(),
+                    "modules/a/c".to_owned(),
                     "modules/a/modules/b".to_owned(),
+                    "modules/a/worktrees/w".to_owned(),
+                    "modules/linked".to_owned(),
                     "modules/vendor/lib".to_owned(),
+                    "modules/x".to_owned(),
+                    "modules/x/y/z".to_owned(),
                     "worktrees/wt/modules/s".to_owned(),
                 ],
             })
@@ -1135,8 +1181,13 @@ pub(crate) mod tests {
         // can a folder holding one.
         let named: Vec<String> = [
             "./.git/modules/a",
+            "./.git/modules/a/c",
             "./.git/modules/a/modules/b",
+            "./.git/modules/a/worktrees/w",
+            "./.git/modules/linked",
             "./.git/modules/vendor/lib",
+            "./.git/modules/x",
+            "./.git/modules/x/y/z",
             "./.git/worktrees/wt/modules/s",
         ]
         .iter()
@@ -1146,16 +1197,17 @@ pub(crate) mod tests {
         let mut rules = git_edit_rules(&found);
         assert!(rules.any(|rule| rule == "Edit(/.git/modules/a/modules/b/hooks/**)"));
 
-        // A symbolic link anywhere looked through fails, naming it.
+        // A symbolic link to a folder anywhere looked through fails,
+        // naming it.
         let link = git.join("modules/vendor/link");
         std::os::unix::fs::symlink(git.join("modules/a"), &link).unwrap();
         let err = checkout(&dir).unwrap_err();
         assert_eq!(err.path, link);
         assert!(err.why.starts_with("is a symbolic link"), "{err}");
         std::fs::remove_file(&link).unwrap();
-        // So does a name a rule would read as a pattern.
+        // So does a git folder whose path a rule would read as a pattern.
         let odd = git.join("modules/a/modules/odd[1]");
-        std::fs::create_dir_all(&odd).unwrap();
+        git_folder(&odd);
         let err = checkout(&dir).unwrap_err();
         assert_eq!(err.path, odd);
         assert!(err.why.contains("pattern"), "{err}");
