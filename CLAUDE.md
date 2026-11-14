@@ -8,9 +8,11 @@ guards an unattended session against marking ready or merging. Readers such
 as the Cockpit and the weekly report read the record files. GitHub only to
 start; items are host neutral keys such as `intrada#2806`.
 
-The plan: docs/plan.md holds the build plan page's lane table and ownership
-map, plus the foundation's additions to the map, listed there. The page
-stays the source of truth.
+The plan: docs/plan.md is the source of truth for the plan across Ostinato,
+Intrada and the Cockpit: the lane table, the ownership map, the identity work
+and the foundation's additions to the map. The build plan page is history, and
+this file supersedes it. The Build order board
+(https://github.com/users/jonyardley/projects/3) is the plan's live view.
 
 ## Where code goes
 
@@ -89,8 +91,9 @@ version in the workspace Cargo.toml is still the foundation's: ask for it.
    a second reviewer joins. The one local fact: Ostinato's guard and hook
    code is a sensitive surface, so a change there always gets the second
    reviewer. That code is crates/guard, crates/cli/src/cmd/guard.rs,
-   crates/repo-tools, scripts/hooks, the hooks in .claude/settings.json and
-   CI's PR description job, .github/workflows/pr-body.yml.
+   crates/repo-tools, scripts/hooks, .claude/settings.json (its hooks, and
+   any setting there that turns them off) and CI's PR description job,
+   .github/workflows/pr-body.yml.
 3. Each finding is fixed or answered in the pull request, and "## Review"
    records who reviewed, what it found and what happened to each finding.
 4. Only when every check is green on the last commit does it go ready with

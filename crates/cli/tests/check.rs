@@ -74,6 +74,7 @@ fn stdout(out: &Output) -> String {
 fn every_fixture_passes() -> TestResult {
     let sandbox = Sandbox::new()?;
     for (name, lines) in [
+        ("crashed-run.jsonl", 30),
         ("intrada-2806.jsonl", 9),
         ("parked-then-picked.jsonl", 23),
         ("standing-team.jsonl", 29),
@@ -106,6 +107,142 @@ fn torn_and_skipped_lines_are_noted_but_pass() -> TestResult {
     assert!(stdout(&out).starts_with(&format!(
         "{team}:2: skipped by readers: unknown event \"board_synced\"\n"
     )));
+    Ok(())
+}
+
+#[test]
+fn runs_that_never_ended_are_noted_but_pass() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let file = fixture("crashed-run.jsonl")?;
+    let out = sandbox.osti(&["check", "--file", &file])?;
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{file}:1: run \"r-1112\" never ended: closed by run \"r-1113\" starting at line 7, outcome unknown\n\
+             {file}:18: run \"r-1114\" has not ended: still running, or stopped with no run after it yet\n\
+             {file}: 30 lines match version 1 of the format, no problems\n"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_run_that_ended_is_not_noted() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let file = fixture("parked-then-picked.jsonl")?;
+    let out = sandbox.osti(&["check", "--file", &file])?;
+    assert_eq!(
+        stdout(&out),
+        format!("{file}: 23 lines match version 1 of the format, no problems\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_name_used_again_closes_its_own_earlier_run() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let file = sandbox.file(
+        "again.jsonl",
+        concat!(
+            r#"{"v":1,"at":"2026-11-13T10:00:00Z","run":"r-1","event":"run_started","project":"o/r"}"#,
+            "\n",
+            r#"{"v":1,"at":"2026-11-14T10:00:00Z","run":"r-1","event":"run_started","project":"o/r"}"#,
+            "\n",
+            r#"{"v":1,"at":"2026-11-14T10:30:00Z","run":"r-1","event":"run_ended","attempts":1}"#,
+            "\n",
+        ),
+    )?;
+    let out = sandbox.osti(&["check", "--file", &file])?;
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{file}:1: run \"r-1\" never ended: closed when run \"r-1\" started again at line 2, outcome unknown\n\
+             {file}: 3 lines match version 1 of the format, no problems\n"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_run_note_names_a_line_after_its_start_that_could_not_be_read() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let file = sandbox.file(
+        "unread-end.jsonl",
+        concat!(
+            r#"{"v":1,"at":"2026-11-13T10:00:00Z","run":"r-1","event":"run_started","project":"o/r"}"#,
+            "\n",
+            r#"{"v":1,"at":"2026-11-13T10:30:00Z","run":"r-1","event":"run_ended","attempts":"one"}"#,
+            "\n",
+            r#"{"v":1,"at":"2026-11-14T10:00:00Z","run":"r-1","event":"run_started","project":"o/r"}"#,
+            "\n",
+            r#"{"v":1,"at":"2026-11-14T10:30:00Z","run":"r-1","event":"run_ended","attempts":1}"#,
+            "\n",
+        ),
+    )?;
+    let out = sandbox.osti(&["check", "--file", &file])?;
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let printed = stdout(&out);
+    let printed: Vec<&str> = printed.lines().collect();
+    assert_eq!(printed.len(), 3, "{printed:?}");
+    assert!(
+        printed
+            .first()
+            .is_some_and(|line| line.starts_with(&format!("{file}:2: problem: "))),
+        "{printed:?}"
+    );
+    let rest: Vec<String> = printed
+        .iter()
+        .skip(1)
+        .map(|line| (*line).to_owned())
+        .collect();
+    assert_eq!(
+        rest,
+        [
+            format!(
+                "{file}:1: run \"r-1\" never ended: closed when run \"r-1\" started again at line 3, outcome unknown; this may be wrong, since line 2 could not be read"
+            ),
+            format!("{file}: 3 lines match version 1 of the format, 1 problem"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_run_note_counts_unread_lines_past_three() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let start =
+        r#"{"v":1,"at":"2026-11-13T10:00:00Z","run":"r-1","event":"run_started","project":"o/r"}"#;
+    let mut text = format!("{start}\n");
+    for _ in 0..5 {
+        text.push_str("not json\n");
+    }
+    let file = sandbox.file("many.jsonl", &text)?;
+    let out = sandbox.osti(&["check", "--file", &file])?;
+    assert!(
+        stdout(&out).contains(&format!(
+            "{file}:1: run \"r-1\" has not ended: still running, or stopped with no run after it yet; this may be wrong, since lines 2, 3, 4 and 2 more could not be read\n"
+        )),
+        "{}",
+        stdout(&out)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_malformed_fixture_fails_on_its_one_bad_line() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let file = fixture("malformed-line.jsonl")?;
+    let out = sandbox.osti(&["check", "--file", &file])?;
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{file}:3: problem: missing stage\n\
+             {file}: 5 lines match version 1 of the format, 1 problem\n"
+        )
+    );
     Ok(())
 }
 
