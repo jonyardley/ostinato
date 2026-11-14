@@ -1873,7 +1873,13 @@ fn a_repeat_start_adds_no_second_identity_block() -> TestResult {
     assert_eq!(again, first);
     assert_eq!(again.matches("find-generic-password").count(), 1);
     let seen = seen_after("sh", &env_file, &dir)?;
-    assert!(seen.starts_with(&format!("{FAKE_TOKEN}#x|#")), "{seen}");
+    // The machine's own git settings come before the launcher's slot
+    // (GitHub's runners set safe.directory to *), so only the end of each
+    // part is fixed.
+    let (token, rest) = seen.split_once('#').ok_or("no token part")?;
+    let (safe, _) = rest.split_once('#').ok_or("no helper part")?;
+    assert_eq!(token, FAKE_TOKEN, "{seen}");
+    assert!(safe.ends_with("x|"), "{seen}");
     assert!(seen.ends_with("|!gh auth git-credential|"), "{seen}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
