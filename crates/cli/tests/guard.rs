@@ -550,7 +550,8 @@ fn install_leaves_a_broken_settings_file_alone() -> TestResult {
 
 /// Every deny rule the install writes, in order: the `Edit` rules for the
 /// files that keep the guard in place, then the `Read` rules for the
-/// owner's credentials, a folder's contents as well as the folder.
+/// owner's credentials, a folder's contents as well as the folder, then
+/// the `Edit` rule for every session's env file.
 fn deny_rules() -> serde_json::Value {
     serde_json::json!([
         "Edit(/.claude/settings.local.json)",
@@ -568,10 +569,18 @@ fn deny_rules() -> serde_json::Value {
         "Read(~/.gnupg/**)",
         "Read(~/.docker)",
         "Read(~/.docker/**)",
+        "Read(~/.kube)",
+        "Read(~/.kube/**)",
+        "Read(~/.config/gcloud)",
+        "Read(~/.config/gcloud/**)",
         "Read(~/.netrc)",
         "Read(~/.git-credentials)",
+        "Read(~/.config/git/credentials)",
+        "Read(~/.cargo/credentials.toml)",
+        "Read(~/.cargo/credentials)",
         "Read(~/.claude.json)",
-        "Read(~/.claude/settings.json)"
+        "Read(~/.claude/settings.json)",
+        "Edit(~/.claude/session-env/**)"
     ])
 }
 
@@ -586,8 +595,9 @@ fn sandbox_block() -> serde_json::Value {
         "filesystem": {
             "denyRead": [
                 "~/.config/gh", "~/.ssh", "~/Library/Keychains", "~/.aws", "~/.gnupg",
-                "~/.docker", "~/.netrc", "~/.git-credentials", "~/.claude.json",
-                "~/.claude/settings.json"
+                "~/.docker", "~/.kube", "~/.config/gcloud", "~/.netrc", "~/.git-credentials",
+                "~/.config/git/credentials", "~/.cargo/credentials.toml", "~/.cargo/credentials",
+                "~/.claude.json", "~/.claude/settings.json"
             ],
             "allowWrite": ["~/.cargo/advisory-dbs", "~/.cargo/registry", "~/.cargo/git"],
             "denyWrite": [
@@ -599,7 +609,7 @@ fn sandbox_block() -> serde_json::Value {
         "network": {
             "allowedDomains": [
                 "github.com", "api.github.com", "crates.io", "index.crates.io",
-                "static.crates.io", "static.rust-lang.org"
+                "static.crates.io"
             ],
             "strictAllowlist": true
         }

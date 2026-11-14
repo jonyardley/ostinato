@@ -29,15 +29,20 @@ pub const STRICT_ALLOWLIST: &str = "strictAllowlist";
 /// each is a folder. Each also gets `Read` deny rules, since the built-in
 /// file tools run outside the sandbox. `~/.claude` as a whole cannot be
 /// denied: the session's env file lives under it.
-pub const CREDENTIALS: [(&str, bool); 10] = [
+pub const CREDENTIALS: [(&str, bool); 15] = [
     ("~/.config/gh", true),
     ("~/.ssh", true),
     ("~/Library/Keychains", true),
     ("~/.aws", true),
     ("~/.gnupg", true),
     ("~/.docker", true),
+    ("~/.kube", true),
+    ("~/.config/gcloud", true),
     ("~/.netrc", false),
     ("~/.git-credentials", false),
+    ("~/.config/git/credentials", false),
+    ("~/.cargo/credentials.toml", false),
+    ("~/.cargo/credentials", false),
     ("~/.claude.json", false),
     ("~/.claude/settings.json", false),
 ];
@@ -47,15 +52,22 @@ pub const CREDENTIALS: [(&str, bool); 10] = [
 pub const ALLOW_WRITE: [&str; 3] = ["~/.cargo/advisory-dbs", "~/.cargo/registry", "~/.cargo/git"];
 
 /// The hosts a sandboxed command may reach: GitHub, for gh, git and the
-/// advisory database, and the crates and Rust hosts, for cargo.
-pub const ALLOWED_DOMAINS: [&str; 6] = [
+/// advisory database, and the crates hosts, for cargo. Not rustup's: a
+/// sandboxed command may not write `~/.rustup`, whose toolchains run
+/// outside the sandbox too, so the pinned toolchain is installed
+/// beforehand.
+pub const ALLOWED_DOMAINS: [&str; 5] = [
     "github.com",
     "api.github.com",
     "crates.io",
     "index.crates.io",
     "static.crates.io",
-    "static.rust-lang.org",
 ];
+
+/// The folder of every session's env file, which holds the agent's token
+/// and is run before each shell command, so the file tools may not change
+/// it (docs/guards.md, "Why the token is written down").
+pub const SESSION_ENV: &str = "~/.claude/session-env";
 
 /// The sandbox paths of the files the install protects, relative to the
 /// worktree: a leading `./` anchors a sandbox path in the local settings
@@ -66,114 +78,93 @@ pub fn deny_write() -> impl Iterator<Item = String> {
         .map(|path| format!("./{path}"))
 }
 
-/// The `Read` deny rules for [`CREDENTIALS`], so the built-in Read tool,
-/// and Grep and Glob, which Claude Code checks against `Read` rules,
-/// cannot read them either: a folder gets one rule for itself and one for
-/// what it holds, a file one rule.
+/// The deny rules for the file tools, which run outside the sandbox: a
+/// `Read` rule for each of [`CREDENTIALS`], and for a folder a second one
+/// for what it holds, so Read, and Grep and Glob, which Claude Code checks
+/// against `Read` rules, cannot read them; then an `Edit` rule keeping the
+/// file tools off every session's env file.
 pub fn read_deny_rules() -> impl Iterator<Item = String> {
-    CREDENTIALS.iter().flat_map(|(path, folder)| {
-        let mut rules = vec![format!("Read({path})")];
-        if *folder {
-            rules.push(format!("Read({path}/**)"));
-        }
-        rules
-    })
+    CREDENTIALS
+        .iter()
+        .flat_map(|(path, folder)| {
+            let mut rules = vec![format!("Read({path})")];
+            if *folder {
+                rules.push(format!("Read({path}/**)"));
+            }
+            rules
+        })
+        .chain(std::iter::once(format!("Edit({SESSION_ENV}/**)")))
 }
 
 /// Puts the sandbox block into `settings`: each of [`SWITCHES`] and the
 /// strict allowlist set to its value, and each list entry added where the
 /// list lacks it, keeping every entry a project added and the order of
-/// every key. The shape is checked first, so a block of an odd shape
+/// every key. The work is done on a copy, so a block of an odd shape
 /// leaves `settings` as it was.
 pub fn add_sandbox(settings: &mut Json) -> Result<(), String> {
-    check_shape(settings)?;
+    let mut copy = settings.clone();
+    fill(&mut copy)?;
+    *settings = copy;
+    Ok(())
+}
+
+/// [`add_sandbox`]'s work, which may stop part way.
+fn fill(settings: &mut Json) -> Result<(), String> {
     let Json::Object(root) = settings else {
         return Err("does not hold a JSON object; left as it is".to_owned());
     };
-    let Some(Json::Object(sandbox)) = entry(root, "sandbox", || Json::Object(Vec::new())) else {
-        return Err("has a sandbox that is not a JSON object; left as it is".to_owned());
-    };
+    let sandbox = object(root, "sandbox", "sandbox")?;
     for (key, value) in SWITCHES {
         if let Some(have) = entry(sandbox, key, || Json::Bool(value)) {
             *have = Json::Bool(value);
         }
     }
-    let Some(Json::Object(filesystem)) = entry(sandbox, "filesystem", || Json::Object(Vec::new()))
-    else {
-        return Err("has a sandbox.filesystem that is not a JSON object; left as it is".to_owned());
-    };
-    add_all(
-        filesystem,
-        "denyRead",
-        CREDENTIALS.iter().map(|(path, _)| (*path).to_owned()),
-    );
-    add_all(
-        filesystem,
-        "allowWrite",
-        ALLOW_WRITE.iter().map(|path| (*path).to_owned()),
-    );
-    add_all(filesystem, "denyWrite", deny_write());
-    let Some(Json::Object(network)) = entry(sandbox, "network", || Json::Object(Vec::new())) else {
-        return Err("has a sandbox.network that is not a JSON object; left as it is".to_owned());
-    };
-    add_all(
-        network,
-        "allowedDomains",
-        ALLOWED_DOMAINS.iter().map(|host| (*host).to_owned()),
-    );
+    let filesystem = object(sandbox, "filesystem", "sandbox.filesystem")?;
+    let paths = CREDENTIALS.iter().map(|(path, _)| (*path).to_owned());
+    add_all(filesystem, "denyRead", "sandbox.filesystem", paths)?;
+    let paths = ALLOW_WRITE.iter().map(|path| (*path).to_owned());
+    add_all(filesystem, "allowWrite", "sandbox.filesystem", paths)?;
+    add_all(filesystem, "denyWrite", "sandbox.filesystem", deny_write())?;
+    let network = object(sandbox, "network", "sandbox.network")?;
+    let hosts = ALLOWED_DOMAINS.iter().map(|host| (*host).to_owned());
+    add_all(network, "allowedDomains", "sandbox.network", hosts)?;
     if let Some(have) = entry(network, STRICT_ALLOWLIST, || Json::Bool(true)) {
         *have = Json::Bool(true);
     }
     Ok(())
 }
 
-/// Adds each of `wanted` that the list at `key` does not hold to its end,
-/// making the list when there is none. [`check_shape`] has already
-/// refused a value at `key` that is not a list.
-fn add_all(object: &mut Vec<(String, Json)>, key: &str, wanted: impl Iterator<Item = String>) {
-    if let Some(Json::Array(list)) = entry(object, key, || Json::Array(Vec::new())) {
-        for item in wanted {
-            if !list.iter().any(|have| have.as_str() == Some(item.as_str())) {
-                list.push(Json::String(item));
-            }
-        }
+/// The object at `key`, made empty when there is none; `name` is its full
+/// name, for the refusal when it is something else.
+fn object<'a>(
+    entries: &'a mut Vec<(String, Json)>,
+    key: &str,
+    name: &str,
+) -> Result<&'a mut Vec<(String, Json)>, String> {
+    match entry(entries, key, || Json::Object(Vec::new())) {
+        Some(Json::Object(inner)) => Ok(inner),
+        _ => Err(format!(
+            "has a {name} that is not a JSON object; left as it is"
+        )),
     }
 }
 
-/// Refuses a sandbox block whose parts are not what Claude Code reads:
-/// `sandbox`, `sandbox.filesystem` and `sandbox.network` must be objects,
-/// and the lists the install adds to must be lists. A part that is not
-/// there is fine; the switches are replaced whatever they hold.
-fn check_shape(settings: &Json) -> Result<(), String> {
-    let Json::Object(_) = settings else {
-        return Err("does not hold a JSON object; left as it is".to_owned());
+/// Adds each of `wanted` that the list at `key` in the object named
+/// `parent` does not hold to its end, making the list when there is none.
+fn add_all(
+    object: &mut Vec<(String, Json)>,
+    key: &str,
+    parent: &str,
+    wanted: impl Iterator<Item = String>,
+) -> Result<(), String> {
+    let Some(Json::Array(list)) = entry(object, key, || Json::Array(Vec::new())) else {
+        return Err(format!(
+            "has a {parent}.{key} that is not a list; left as it is"
+        ));
     };
-    let Some(sandbox) = settings.get("sandbox") else {
-        return Ok(());
-    };
-    let Json::Object(_) = sandbox else {
-        return Err("has a sandbox that is not a JSON object; left as it is".to_owned());
-    };
-    for (part, lists) in [
-        ("filesystem", &["denyRead", "allowWrite", "denyWrite"][..]),
-        ("network", &["allowedDomains"][..]),
-    ] {
-        let Some(value) = sandbox.get(part) else {
-            continue;
-        };
-        let Json::Object(_) = value else {
-            return Err(format!(
-                "has a sandbox.{part} that is not a JSON object; left as it is"
-            ));
-        };
-        for list in lists {
-            if let Some(have) = value.get(list)
-                && !matches!(have, Json::Array(_))
-            {
-                return Err(format!(
-                    "has a sandbox.{part}.{list} that is not a list; left as it is"
-                ));
-            }
+    for item in wanted {
+        if !list.iter().any(|have| have.as_str() == Some(item.as_str())) {
+            list.push(Json::String(item));
         }
     }
     Ok(())
@@ -207,7 +198,9 @@ mod tests {
                 "filesystem": {
                     "denyRead": [
                         "~/.config/gh", "~/.ssh", "~/Library/Keychains", "~/.aws",
-                        "~/.gnupg", "~/.docker", "~/.netrc", "~/.git-credentials",
+                        "~/.gnupg", "~/.docker", "~/.kube", "~/.config/gcloud",
+                        "~/.netrc", "~/.git-credentials", "~/.config/git/credentials",
+                        "~/.cargo/credentials.toml", "~/.cargo/credentials",
                         "~/.claude.json", "~/.claude/settings.json"
                     ],
                     "allowWrite": ["~/.cargo/advisory-dbs", "~/.cargo/registry", "~/.cargo/git"],
@@ -220,7 +213,7 @@ mod tests {
                 "network": {
                     "allowedDomains": [
                         "github.com", "api.github.com", "crates.io", "index.crates.io",
-                        "static.crates.io", "static.rust-lang.org"
+                        "static.crates.io"
                     ],
                     "strictAllowlist": true
                 }
@@ -339,10 +332,26 @@ mod tests {
         assert!(rules.contains(&"Read(~/Library/Keychains/**)".to_owned()));
         assert!(rules.contains(&"Read(~/.netrc)".to_owned()));
         assert!(!rules.contains(&"Read(~/.netrc/**)".to_owned()));
+        assert!(rules.contains(&"Read(~/.cargo/credentials.toml)".to_owned()));
         let folders = CREDENTIALS.iter().filter(|(_, folder)| *folder).count();
-        assert_eq!(rules.len(), CREDENTIALS.len() + folders);
+        assert_eq!(rules.len(), CREDENTIALS.len() + folders + 1);
+        // The file tools may not change any session's env file, which
+        // holds the token and runs before each command.
+        assert_eq!(rules.last().unwrap(), "Edit(~/.claude/session-env/**)");
         // Grep and Glob rules are accepted but never match, so none is
         // written.
-        assert!(rules.iter().all(|rule| rule.starts_with("Read(~/")));
+        assert!(
+            rules[..rules.len() - 1]
+                .iter()
+                .all(|rule| rule.starts_with("Read(~/"))
+        );
+    }
+
+    #[test]
+    fn rustups_host_is_not_allowed() {
+        // A sandboxed command may not write ~/.rustup, so the host that
+        // serves toolchains would only invite a failing download.
+        assert!(!ALLOWED_DOMAINS.contains(&"static.rust-lang.org"));
+        assert!(!ALLOW_WRITE.iter().any(|path| path.contains("rustup")));
     }
 }

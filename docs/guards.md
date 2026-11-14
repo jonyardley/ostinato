@@ -743,8 +743,9 @@ applies these rules to file commands it recognises in Bash (`sed`, `tee`
 and the like) and to redirections such as
 `> .claude/settings.local.json`.
 
-It also writes 16 `Read` deny rules after those, keeping the built-in
-file tools off the owner's credentials, and the `sandbox` block that
+It also writes 23 `Read` deny rules and one more `Edit` rule after
+those, keeping the built-in file tools off the owner's credentials and
+every session's env file, and the `sandbox` block that
 runs every shell command in Claude Code's sandbox; see "The sandbox"
 below.
 
@@ -820,7 +821,9 @@ install in environment variables, as `OSTINATO_GUARD_OSTI` is:
 
 The service, account and email are required. A project with no agent
 account says so with `OSTINATO_AGENT=none`, and its sessions act as
-whoever runs them; `none` alongside any of the others is refused, so
+whoever runs them, except that the sandbox still denies the owner's gh
+login, Keychain and SSH keys, so in practice they have no GitHub login
+at all: gh and git push fail; `none` alongside any of the others is refused, so
 neither choice can be made by accident. An install that has neither fails
 before writing anything, since a silent skip would leave a forgotten
 setting acting as the owner. The install says on standard error which
@@ -1070,7 +1073,9 @@ Beside the hooks, the install writes this block into the worktree's
       "enableWeakerNetworkIsolation": true,
       "filesystem": {
         "denyRead": ["~/.config/gh", "~/.ssh", "~/Library/Keychains", "~/.aws",
-                     "~/.gnupg", "~/.docker", "~/.netrc", "~/.git-credentials",
+                     "~/.gnupg", "~/.docker", "~/.kube", "~/.config/gcloud",
+                     "~/.netrc", "~/.git-credentials", "~/.config/git/credentials",
+                     "~/.cargo/credentials.toml", "~/.cargo/credentials",
                      "~/.claude.json", "~/.claude/settings.json"],
         "allowWrite": ["~/.cargo/advisory-dbs", "~/.cargo/registry", "~/.cargo/git"],
         "denyWrite": ["./.claude/settings.local.json", "./.claude/ostinato-session",
@@ -1078,13 +1083,17 @@ Beside the hooks, the install writes this block into the worktree's
       },
       "network": {
         "allowedDomains": ["github.com", "api.github.com", "crates.io",
-                           "index.crates.io", "static.crates.io", "static.rust-lang.org"],
+                           "index.crates.io", "static.crates.io"],
         "strictAllowlist": true
       }
     }
 
 and, after its `Edit` rules, a `Read` deny rule for each `denyRead` path,
-with a second one, `Read(<folder>/**)`, for each folder among them.
+with a second one, `Read(<folder>/**)`, for each folder among them, then
+`Edit(~/.claude/session-env/**)`, which keeps the file tools off every
+session's env file: it holds the agent's token and runs before each
+command, so a session that could append to it could hide a shell
+function from the guard.
 
 - `enabled` turns the sandbox on; `failIfUnavailable` makes the session
   refuse to start, rather than run unsandboxed, when the sandbox cannot.
@@ -1100,7 +1109,10 @@ with a second one, `Read(<folder>/**)`, for each folder among them.
   cannot be denied, since the session's env file lives under it.
 - `allowWrite` holds the folders cargo writes to outside the worktree; a
   sandboxed command may otherwise write only to its working folder and
-  the temporary folder.
+  the temporary folder. `~/.rustup` is not among them, since its
+  toolchains run outside the sandbox too, so the toolchain a project
+  pins must be installed before the session, and rustup's host is not
+  on the network list.
 - `denyWrite` holds the files that keep the guard and the sandbox in
   place. A sandboxed command could otherwise rewrite its own settings,
   since the worktree is writable. A leading `./` anchors a sandbox path in
@@ -1202,7 +1214,39 @@ repository.
   which outranks every project and local file. That is the loop's
   change, not this install's.
 - A project's `excludedCommands` run outside the sandbox with the
-  owner's full access.
+  owner's full access. The install keeps them without a word.
+- Code the session can change and that later runs outside the sandbox
+  gets out of it. Two such places:
+  - A hook that runs code from the worktree. Ostinato's own repository
+    hook in `.claude/settings.json` runs `scripts/hooks/guard-ready.sh`,
+    which builds and runs crates/repo-tools from the worktree, outside
+    the sandbox. A sandboxed command can rewrite that script, so in an
+    Ostinato worktree the next Bash call runs it as the owner, with the
+    owner's credentials in reach. Closing this needs the hook to run
+    code from outside the worktree, or those paths in `denyWrite`; both
+    are the foundation's files, not this install's. Intrada's hooks need
+    the same look.
+  - Cargo's shared folders. `~/.cargo/registry` and `~/.cargo/git` are
+    writable so builds can fetch crates, and they hold the unpacked
+    sources every build on the machine compiles. A session can change a
+    crate's `build.rs` there, and the owner's next build of that crate
+    outside the sandbox runs it. A `denyWrite` on
+    `~/.cargo/registry/src` and `~/.cargo/git/checkouts` would close it,
+    at the cost of a session being unable to add a crate that is not
+    already unpacked; a `CARGO_HOME` of the session's own would close it
+    at the cost of fetching every crate again.
+- Tokens outlive their sessions. Every session's env file stays in
+  `~/.claude/session-env`, and the sandbox cannot deny that folder (each
+  session's own file is in it), so a later session can read an earlier
+  one's token. A `SessionEnd` hook that removes the token line would
+  bound this; there is none yet.
+- The env file is made private on the file Claude Code created, so
+  another local user who opened it in the moment before osti set mode
+  600 keeps that handle and could read the token. It needs a second
+  account on the machine and `~/.claude` open to it (it is mode 755).
+- A list entry an earlier install wrote and a later one no longer
+  writes (`static.rust-lang.org`, for one) stays in the file, as a
+  project's own entries do.
 - Settings files are read again when they change. The sandbox and the
   `Edit` rules keep the session off its own settings, but code outside
   the session can still change them.
@@ -1275,7 +1319,8 @@ guard, and GitHub's rulesets, stop it.
   use the owner's SSH key. Issue #18 closes this with Claude Code's
   sandbox rather than a separate macOS user (decided 14 November 2026):
   inside it those paths are denied whatever code asks. See "The sandbox"
-  for what it does not cover. A merge or ready is refused whatever
+  for what it does not cover, including two ways out through code that
+  later runs outside it. A merge or ready is refused whatever
   account asks.
 - When Claude Code gives the `SessionStart` hook no `CLAUDE_ENV_FILE`,
   there is nowhere to write, so the session starts as the owner with only
