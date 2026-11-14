@@ -1163,8 +1163,9 @@ sets `"blockWritesOutsideWorkingDirectories": true`.
   what those give; they are written so the block holds on its own.
 - The git entries close a way out found in the second review. Claude
   Code lets a sandboxed command in a linked worktree write the main
-  repository's shared `.git` (it denies only `hooks` and `config`
-  there). Without these entries a command could rewrite the worktree's
+  repository's shared `.git` (it denies `hooks` and `config` there,
+  and, as the live check below found, other worktrees' admin folders
+  and new folders under `worktrees`, but not `commondir` or the rest). Without these entries a command could rewrite the worktree's
   `.git` file, or `commondir` in its admin folder, to point git at a
   config holding `core.fsmonitor`, and the owner's next `git status` in
   that worktree, outside the sandbox, would run it. Git reads
@@ -1340,11 +1341,14 @@ and the rule `Edit(//<that folder>/globedit/*/config.worktree)`:
 
 In that same folder with no repository, `mkdir .git`, `git init` and
 writing a `.git` file each exit 1, with the install's git entries and,
-in a control session, without them: Claude Code itself refuses making
-`.git` in the working folder. A plain checkout could not be tried: a
-session in one refused to start ("Workspace not trusted"), and the
-owner's trust could not be changed from here. So the plain checkout's
-own entries, and `mv .git .git.old` in one, were not checked live; the
+in a control session, without them. That folder sat inside the linked
+worktree, so what refused it (Claude Code's own protection, or the
+enclosing worktree's settings) was not told apart. A standalone folder
+with no repository, and a plain checkout, could not be tried: a session
+in either refused to start ("Workspace not trusted"), and the owner's
+trust could not be changed from here. So the plain checkout's own
+entries, a folder with no repository on its own, and `mv .git
+.git.old` in a plain checkout were not checked live; the
 literal entry and pattern probes above are the nearest shape. Each
 session was stopped, and `claude agents --json` listed none of the
 probe sessions; the hashes of the linked worktree's `.git` file and of
@@ -1406,7 +1410,8 @@ after.
   what the session put there. The admin folder's other files, HEAD and
   the index among them, stay writable too. Renaming the admin folder
   itself was refused in the live check (the sandbox refuses renaming a
-  folder that holds a denied path), so putting another in its place does
+  folder that holds a literal denied path, as the admin folder does), so
+  putting another in its place does
   not arise.
 - In a plain checkout, another worktree's admin folder can be moved out
   from under the pattern, its `commondir` or `gitdir` rewritten, and
@@ -1429,15 +1434,17 @@ after.
   Should it not be, denying `./.git` whole is not the answer, since
   commits write there; denying its rename would need a sandbox rule the
   settings cannot express.
-- With the patterns in place, a sandboxed `git worktree add` fails in a
+- With the patterns in place, a sandboxed `git worktree add` should fail in a
   plain checkout (it writes `commondir` and `gitdir` in a new admin
   folder, and the sandbox refuses making a missing `.git/worktrees`),
   and in a linked worktree, where Claude Code refuses writes under
   `worktrees` anyway. `git worktree prune` and `remove` fail for the
-  same reason. Run them outside the session.
-- In a folder with no repository, `git init` and a planted `.git` file
-  both fail inside the sandbox (Claude Code refuses making `.git` in the
-  working folder, with or without the install's entries). A `.git` file
+  same reason. Inferred from the probes above, not run. Run them outside
+  the session.
+- In a folder with no repository, `git init` and a `.git` file planted
+  by a shell command both failed in the live check, with or without the
+  install's entries, but only in such a folder inside a linked worktree;
+  a folder with no repository on its own was not checked. A `.git` file
   planted by the Write tool, which runs outside the sandbox, is not
   covered by the install's rules (not tried live): its `Edit` rules
   name files under `.git`, not `.git` itself, and Claude Code adds
