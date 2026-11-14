@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use ostinato_guard::{HEADERS, LEADING_RESERVED, Word, parse};
+use ostinato_guard::{HEADERS, LEADING_RESERVED, Word, is_wrapper, parse};
 use serde_json::Value;
 
 use crate::pr_body;
@@ -58,12 +58,6 @@ pub const PREFIX: &str = "Blocked by the gh pr ready hook (ostinato-repo-tools r
 
 /// The repo this hook guards, as owner and name.
 const THIS_REPO: (&str, &str) = ("jonyardley", "ostinato");
-
-/// Commands the hook counts as wrappers on top of the guard's list
-/// ([`ostinato_guard::WRAPPERS`]): bash's `let` evaluates its arguments as
-/// arithmetic, which runs any substitution a variable's value holds, as in
-/// `x='a[$(cmd)]'; let x`.
-const EXTRA_WRAPPERS: &[&str] = &["let"];
 
 /// The Claude Code tools that run a shell command given as
 /// `tool_input.command`: Bash, and Monitor, which runs its command in the
@@ -194,12 +188,6 @@ fn is_assignment(text: &str) -> bool {
         .unwrap_or(rest.len());
     let tail = rest.get(name_end..).unwrap_or_default();
     tail.starts_with('=') || tail.starts_with("+=")
-}
-
-/// A command that runs another command: the guard's wrappers and the
-/// hook's extras.
-fn is_wrapper(name: &str) -> bool {
-    ostinato_guard::is_wrapper(name) || EXTRA_WRAPPERS.contains(&name)
 }
 
 /// gh's arguments split into positional words, flag words, and the value
@@ -529,20 +517,23 @@ fn hidden(command: &str, parsed: &ostinato_guard::Parsed) -> Result<(), Refusal>
              commit -F)."
         )))
     };
-    // The guard's reader reads `((...))` and `$((...))` as arithmetic and
-    // looks no further inside, but zsh runs `((cmd))` as nested subshells,
-    // and bash runs a substitution held in a variable that arithmetic
-    // reads, as in `x='a[$(cmd)]'; (( x ))`. `[[` reads variables as
-    // arithmetic too, as in `[[ x -eq 1 ]]`.
+    // bash runs a substitution held in a variable that arithmetic reads,
+    // as in `x='a[$(cmd)]'; (( x ))`, and `[[` reads variables as
+    // arithmetic too, as in `[[ x -eq 1 ]]`. The guard's reader reads
+    // `((cmd))` with a quoted `)` inside as the nested subshells zsh runs,
+    // but these stay refused here by name, before the reader's own
+    // refusal, so the reason names the arithmetic. The guard refuses the
+    // same shapes near its own rules.
     if command.contains("((") {
         return refuse("`((`, which runs arithmetic or nested subshells");
     }
     if command.contains("[[") {
         return refuse("`[[`, whose tests can read a variable as arithmetic");
     }
-    // bash's locale quoting, `$"..."`, which the guard's reader keeps as a
-    // literal `$`, so `$"gh"` would not read as gh. Matched anywhere, a
-    // safe superset of where bash reads it.
+    // bash's locale quoting, `$"..."`. The guard's reader marks such a
+    // word as computed, so a command named by one is refused below anyway;
+    // this refuses it first, by name. Matched anywhere, a safe superset of
+    // where bash reads it.
     if command.contains("$\"") {
         return refuse("bash's `$\"...\"` quoting");
     }

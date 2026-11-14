@@ -1384,3 +1384,23 @@ fn install_seeds_only_the_branch_lines_from_a_marker_above() -> TestResult {
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+#[test]
+fn a_session_cannot_repoint_its_own_hook() -> TestResult {
+    let dir = scratch("repoint")?;
+    for command in [
+        "osti guard install --worktree .",
+        "OSTINATO_GUARD_OSTI=/tmp/o osti guard install --worktree .",
+        "env OSTINATO_GUARD_OSTI=/tmp/o osti guard install --worktree .",
+        "export OSTINATO_GUARD_OSTI=/tmp/o",
+        "cargo run -p ostinato-cli -- guard install --worktree .",
+        "echo '{}' > .claude/settings.local.json",
+    ] {
+        let out = hook(command, &dir, true)?;
+        assert_eq!(out.status.code(), Some(2), "{command}");
+        let out = hook(command, &dir, false)?;
+        assert_eq!(out.status.code(), Some(0), "{command}");
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
