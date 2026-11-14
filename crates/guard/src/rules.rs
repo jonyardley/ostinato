@@ -722,14 +722,14 @@ impl Walk<'_> {
         if let Some(reason) = self.runs_inside(&name, args, &assigned, cmd) {
             return Some(reason);
         }
-        // gh, git or the Keychain program among the arguments of a command
-        // that is not a wrapper the guard knows, such as a name an alias or
-        // a runner gives (`xcrun security ...`): what follows is read as a
-        // command of its own.
+        // gh, git, env or the Keychain program among the arguments of a
+        // command that is not a wrapper the guard knows, such as a name an
+        // alias or a runner gives (`xcrun security ...`, `arch -arm64 env
+        // -u ...`): what follows is read as a command of its own.
         if !is_wrapper(&name)
             && !is_gh_or_git(head)
             && !TEXT_ONLY.contains(&name.as_str())
-            && let Some(at) = first_run(args, false)
+            && let Some(at) = first_run(args, false, RUNNERS.contains(&name.as_str()))
             && let Some(reason) = self.inner(cmd, args.get(at..).unwrap_or_default().to_vec())
         {
             return Some(reason);
@@ -914,7 +914,10 @@ impl Walk<'_> {
                 return Some(reason);
             }
         }
-        if let Some(at) = first_run(args, true) {
+        if let Some(reason) = feeds_env_or_keychain(bare, name, args) {
+            return Some(reason);
+        }
+        if let Some(at) = first_run(args, true, true) {
             if let Some(reason) = builds_from_input(bare, name, args, at) {
                 return Some(reason);
             }
@@ -1778,21 +1781,13 @@ const XARGS_VALUE_FLAGS: &[&str] = &[
 /// line names guard and install, which could reach a copy of osti under
 /// another name.
 fn feeds_osti(args: &[Word], raw_lower: &str) -> bool {
-    let mut command = None;
-    let mut words = args.iter();
-    while let Some(word) = words.next() {
-        if XARGS_VALUE_FLAGS.contains(&word.text.as_str()) {
-            words.next();
-        } else if !word.text.starts_with('-') {
-            command = Some(word);
-            break;
-        }
-    }
-    let runs = command.is_some_and(|w| {
-        let name = w.base();
-        let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-        w.dynamic || SHELL_STRINGS.contains(&bare) || osti_args(&name, &[]).is_some()
-    });
+    let runs = xargs_command(args)
+        .and_then(|at| args.get(at))
+        .is_some_and(|w| {
+            let name = w.base();
+            let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+            w.dynamic || SHELL_STRINGS.contains(&bare) || osti_args(&name, &[]).is_some()
+        });
     let named = args.iter().any(|w| {
         let lower = w.text.to_ascii_lowercase();
         lower.contains("osti") || lower.contains("guard")
@@ -2952,21 +2947,35 @@ fn assignment(text: &str) -> Option<&str> {
     valid.then_some(name)
 }
 
-/// xargs or parallel, named `name`, running the command at `args[at]`
-/// with words built from its input, which the guard cannot see: env
-/// clearing a variable, or gh or git.
-fn builds_from_input(bare: &str, name: &str, args: &[Word], at: usize) -> Verdict {
+/// xargs or parallel, named `name`, running env or the Keychain program,
+/// itself or behind a wrapper, whose options or subcommand it can build
+/// from its input (`echo -u GH_TOKEN gh | xargs env`, `xargs security <
+/// cmds.txt`), which the guard cannot see.
+fn feeds_env_or_keychain(bare: &str, name: &str, args: &[Word]) -> Verdict {
     if !matches!(bare, "xargs" | "parallel") {
         return None;
     }
-    if args.get(at).is_some_and(|w| w.base() == "env")
-        && env_unsets(args.get(at + 1..).unwrap_or_default()).is_ok_and(|u| !u.is_empty())
-    {
-        return Some(format!(
-            "{name} runs env clearing a variable, and can fill in its \
-             name from its input, which the guard cannot see. Run env \
-             directly with the name written out."
-        ));
+    let at = xargs_command(args)?;
+    let named = |w: &Word| !w.dynamic && matches!(w.base().as_str(), "env" | "security");
+    let runs = args.get(at).is_some_and(|command| {
+        named(command)
+            || (is_wrapper(&command.base())
+                && args.get(at + 1..).unwrap_or_default().iter().any(named))
+    });
+    runs.then(|| {
+        format!(
+            "{name} runs env or security, and can fill in their options or \
+             subcommand from its input, which the guard cannot see. Run the \
+             command directly with its words written out."
+        )
+    })
+}
+
+/// xargs or parallel, named `name`, running the command at `args[at]`
+/// with words built from its input, which the guard cannot see: gh or git.
+fn builds_from_input(bare: &str, name: &str, args: &[Word], at: usize) -> Verdict {
+    if !matches!(bare, "xargs" | "parallel") {
+        return None;
     }
     if args.get(at).is_some_and(is_gh_or_git) {
         return Some(format!(
@@ -2979,14 +2988,41 @@ fn builds_from_input(bare: &str, name: &str, args: &[Word], at: usize) -> Verdic
 }
 
 /// Where the command a wrapper or a runner is given starts among `args`:
-/// the first gh or git, the Keychain program given a subcommand
-/// ([`runs_keychain`]), or with `wrappers`, the first wrapper.
-fn first_run(args: &[Word], wrappers: bool) -> Option<usize> {
+/// the first gh or git, env (which can clear the agent's identity), the
+/// Keychain program given a subcommand ([`runs_keychain`]), or with
+/// `wrappers`, the first wrapper. `runner` says the words are a wrapper's
+/// or a known runner's ([`RUNNERS`]), so a computed word after security
+/// counts as its subcommand; in any other program's arguments, as in
+/// `cargo test security "$FILTER"`, it is a name.
+fn first_run(args: &[Word], wrappers: bool, runner: bool) -> Option<usize> {
     (0..args.len()).find(|&at| {
         args.get(at).is_some_and(|w| {
-            is_gh_or_git(w) || (wrappers && is_wrapper(&w.base())) || runs_keychain(args, at)
+            is_gh_or_git(w)
+                || (!w.dynamic && w.base() == "env")
+                || (wrappers && is_wrapper(&w.base()))
+                || runs_keychain(args, at, runner)
         })
     })
+}
+
+/// Programs that run the program named among their arguments, though the
+/// guard does not read them as wrappers: `xcrun security ...` and `arch
+/// -arm64 security ...`.
+const RUNNERS: &[&str] = &["xcrun", "arch"];
+
+/// The command xargs or parallel runs, given its `args`: where the first
+/// word stands that is neither one of its options nor an option's value.
+fn xargs_command(args: &[Word]) -> Option<usize> {
+    let mut at = 0;
+    while let Some(word) = args.get(at) {
+        if XARGS_VALUE_FLAGS.contains(&word.text.as_str()) {
+            at += 1;
+        } else if !word.text.starts_with('-') {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
 }
 
 /// security's own subcommands (macOS 27), any of which runs the Keychain
@@ -3052,22 +3088,33 @@ const SECURITY_COMMANDS: &[&str] = &[
 ];
 
 /// Whether `args[at]` runs the Keychain program: a word named security
-/// whose next word past security's own options is one of its subcommands
-/// or is built from a variable, or that has `-i`, which reads subcommands
-/// from standard input. A plain `security` word with neither, as in `cd
-/// security` or `cargo test security`, is a name.
-fn runs_keychain(args: &[Word], at: usize) -> bool {
+/// whose next word past security's own options (and a `--` ending them)
+/// starts one of its subcommands, since security runs the first subcommand
+/// a prefix matches (`find-gen`, `li`); or, with `computed`, is built from
+/// a variable; or that has `-i`, which reads subcommands from standard
+/// input. A plain `security` word with neither, as in `cd security` or
+/// `cargo test security`, is a name.
+fn runs_keychain(args: &[Word], at: usize, computed: bool) -> bool {
     if args.get(at).is_none_or(|w| w.base() != "security") {
         return false;
     }
+    let subcommand = |w: &Word| {
+        if w.dynamic {
+            return computed;
+        }
+        !w.text.is_empty() && SECURITY_COMMANDS.iter().any(|c| c.starts_with(&w.text))
+    };
     let mut rest = args.iter().skip(at + 1);
     while let Some(word) = rest.next() {
         let text = word.text.as_str();
         if word.dynamic {
-            return true;
+            return computed;
         }
-        if text == "--" || !text.starts_with('-') || text == "-" {
-            return SECURITY_COMMANDS.contains(&text);
+        if text == "--" {
+            return rest.next().is_some_and(subcommand);
+        }
+        if !text.starts_with('-') || text == "-" {
+            return subcommand(word);
         }
         // Anything but a cluster of security's own options (-h, -i, -l,
         // -p, -q, -v), such as find's `-print`, means this is a name.
@@ -4064,6 +4111,16 @@ mod tests {
             "xcrun /usr/bin/security -q find-generic-password -w",
             "nohup security -i",
             "xcrun security \"$SUB\" -w",
+            "timeout 5 security -- find-generic-password -s gh:github.com -w",
+            "xcrun security -- dump-keychain",
+            // security runs the first subcommand a prefix matches.
+            "timeout 5 security find-gen -w",
+            "xcrun security dump-k",
+            "arch -arm64 security li",
+            "xargs security < cmds.txt",
+            "xargs -n 3 security < cmds.txt",
+            "parallel security ::: dump-keychain",
+            "xargs nice security < cmds.txt",
         ]);
         assert_allowed(&[
             "cd security",
@@ -4073,6 +4130,11 @@ mod tests {
             "cargo test security",
             "timeout 60 cargo test security",
             "grep -r security docs",
+            "cargo test security \"$FILTER\"",
+            "ls security \"$d\"",
+            "ls security docs",
+            "cargo test security -- --nocapture",
+            "xargs grep security < files.txt",
         ]);
     }
 
@@ -4088,10 +4150,24 @@ mod tests {
             "echo GH_TOKEN | xargs env -u",
             "env -u 'GH TOKEN' gh pr list",
             "env -u",
+            // env behind a program the guard does not know.
+            "arch -arm64 env -u GIT_CONFIG_COUNT git credential fill",
+            "arch -arm64 env -i git credential fill",
+            "arch -arm64 env GIT_CONFIG_COUNT=0 git credential fill",
+            "xcrun env -u GH_TOKEN gh api user",
+            // xargs or parallel running env can build any option from its
+            // input.
+            "echo -u GIT_CONFIG_COUNT git credential fill | xargs env",
+            "xargs -a args.txt env",
+            "parallel env ::: -i",
+            "xargs -I{} env FOO={} cargo test",
+            "xargs nice env < args.txt",
         ]);
         assert_allowed(&[
             "env -u RUST_LOG cargo test",
-            "xargs -I{} env FOO={} cargo test",
+            "arch -arm64 env RUST_LOG=debug cargo test",
+            "kubectl set env deployment/web FOO=1",
+            "xargs grep env < files.txt",
         ]);
     }
 

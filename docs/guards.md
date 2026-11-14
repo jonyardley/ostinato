@@ -481,16 +481,26 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
   GNU's env take them, values included (`-a x`, `--chdir /tmp`), so a
   later `-u` is still seen; an option neither has, one built from a
   variable, `-u` with a name the guard cannot read (`env -u "$V"`, `-u {}`)
-  or none, and xargs or parallel running env with `-u`, are refused.
+  or none, and xargs or parallel running env at all, itself or behind a
+  wrapper (`echo -u GH_TOKEN | xargs env`, `xargs -a args.txt env`), whose
+  options then come from its input, are refused. env among another
+  program's arguments (`arch -arm64 env -u GIT_CONFIG_COUNT git ...`) is
+  read as a command of its own, like gh or git there.
 - `gh auth` other than `gh auth status`, and `gh auth status` with
   `--show-token` or `-t`: `token` and `--show-token` would show the token
   in use, and `login`, `logout`, `switch`, `refresh` and `setup-git` change
   which account gh or git acts as.
 - `security`, the macOS Keychain program: as the command, behind a
   wrapper (`timeout 5 security ...`, `nice`, `caffeinate`), or as another
-  program's argument (`xcrun security ...`) when one of its subcommands,
-  `-i` or a computed word follows it. A plain `security` word with neither
-  (`cd security`, `cargo test security`) is a name and runs. The Keychain
+  program's argument (`xcrun security ...`) when `-i` or the start of one
+  of its subcommands follows it, past its options and a `--`
+  (`security -- dump-keychain`, `security find-gen`: security runs the
+  first subcommand a prefix matches). A computed word there counts too
+  behind a wrapper or `xcrun` and `arch`, but not among another program's
+  arguments (`cargo test security "$FILTER"`). xargs or parallel running
+  security, whose subcommand then comes from its input, is refused. A
+  plain `security` word with none of these (`cd security`, `cargo test
+  security`) is a name and runs. The Keychain
   holds the owner's own GitHub login. Where the project has an agent account,
   each command already gets its token in `GH_TOKEN`, so the session never
   needs to run `security` itself.
