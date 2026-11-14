@@ -34,6 +34,7 @@ folded in. CLAUDE.md carries the same map.
 | crates/price, crates/cli/src/cmd/price.rs, crates/cli/tests/price.rs, fixtures/transcripts | B. Pricing | Pricing one session from its chat log, subagents included |
 | crates/guard, crates/cli/src/cmd/guard.rs, crates/cli/tests/guard.rs, docs/guards.md | C. Guards | The hook a session runs before each command |
 | crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | F. Weekly report | Stub until phase 3 |
+| crates/repo-tools | 0. Foundation | The repo's own safety checks: the PR description check, the `gh pr ready` hook and the lint escape check |
 | Cargo.lock | Shared, written only by cargo | Every dependency's exact version |
 
 What the foundation added to the build plan's map, and why:
@@ -41,12 +42,13 @@ What the foundation added to the build plan's map, and why:
 | Addition | Owner | Why |
 | --- | --- | --- |
 | .claude, .gitignore, clippy.toml, rustfmt.toml | 0. Foundation | Settings and rules the plan names (the hook, test lints, formatting) but gives no row |
-| scripts, all of it, not only scripts/hooks | 0. Foundation | The PR description check, the lint escape check and the .jsonl check sit beside the hooks and are tested together |
+| scripts, all of it, not only scripts/hooks | 0. Foundation | The .jsonl check and the hook scripts sit together |
 | crates/cli/Cargo.toml, crates/cli/src/cmd/mod.rs | 0. Foundation | They wire the commands, like main.rs |
 | crates/cli/tests/entry.rs, and one crates/cli/tests file per lane | Foundation, then each lane | main.rs's own promises are tested through the built osti; each lane tests its command in its own file |
 | crates/cli/src/cmd/check.rs | A. Record and write | The plan names `osti check` but no owner; it checks a record, so it sits with the record |
 | Cargo.lock | Shared, written only by cargo | The plan gives it no owner; see below |
 | docs/plan.md | 0. Foundation | This file |
+| crates/repo-tools | 0. Foundation | The Python safety scripts ported to Rust (#6), so the repo needs no python3. A crate of its own rather than osti subcommands, since osti ships to loops and its main.rs is frozen for lanes. Its ready hook reads commands with the guard crate's shell reader, so the two cannot drift |
 
 Lane A's write command calls pricing at the end of an attempt through the
 price crate's one public function, which the foundation declares with its

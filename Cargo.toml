@@ -1,6 +1,8 @@
-# The Ostinato workspace. Five libraries and one binary, osti. Owned by the
-# foundation: lanes add dependencies to their own crate's Cargo.toml, and
-# shared versions live here so every crate builds against the same ones.
+# The Ostinato workspace. Five libraries and one binary, osti, plus the
+# repo's own safety checks in crates/repo-tools, a binary that never ships
+# to loops. Owned by the foundation: lanes add dependencies to their own
+# crate's Cargo.toml, and shared versions live here so every crate builds
+# against the same ones.
 # Cargo.lock is shared and only cargo writes it; see CLAUDE.md.
 [workspace]
 resolver = "3"
@@ -27,8 +29,9 @@ thiserror = "2"
 # The never list, as lints. clippy.toml lets tests unwrap, expect, panic
 # and index; everything else is denied, and `just check` runs clippy with
 # -D warnings, so a pedantic warning fails the check too. Every crate takes
-# these with `[lints] workspace = true`, and scripts/check_lints.py fails
-# the check on a crate that does not, or on any allow or expect attribute.
+# these with `[lints] workspace = true`, and `just lints` (the repo tools'
+# check-lints) fails the check on a crate that does not, or on any allow or
+# expect attribute.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
