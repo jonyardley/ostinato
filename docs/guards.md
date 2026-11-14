@@ -472,7 +472,11 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
 - A setter whose variable's name is built from a variable (`unset "$N"`,
   `export "$V"=`, `export GH_"$X"=`, `read -r "$N"`, `printf -v "$N"`,
   `export $(cat .env)`), whatever the line mentions, since the guard
-  cannot tell what it sets. `local DIR="$1"` and `integer n=$x`, where
+  cannot tell what it sets. An assignment whose name is part written,
+  part built is refused when the written parts, in order, could belong
+  to one of them (`export "$P"COUNT=`, `export "$P"0=` for a
+  `GIT_CONFIG_KEY_<n>` slot, `export G"$X"TOKEN=`); `export "$P"_HOME=x`
+  runs. `local DIR="$1"`, `export RUN="$1"` and `integer n=$x`, where
   only the value is built, and `declare -p "$v"` or `declare -f "$fn"`,
   which set no variable, are fine.
 - `env` clearing one of them or a session variable (`-u`, `--unset`,

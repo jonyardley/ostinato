@@ -1830,9 +1830,20 @@ fn git_identity_var(name: &str) -> bool {
     GIT_IDENTITY_VARS.contains(&name) || GIT_IDENTITY_SLOTS.iter().any(|p| name.starts_with(p))
 }
 
+/// The variables a command may not set or clear, by their whole names;
+/// the `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` slots match by the
+/// prefixes in [`GIT_IDENTITY_SLOTS`].
+fn guarded_names() -> impl Iterator<Item = &'static str> {
+    SESSION_VARS
+        .iter()
+        .chain(IDENTITY_VARS)
+        .chain(GIT_IDENTITY_VARS)
+        .copied()
+}
+
 /// Whether a command may not set or clear the variable `name`.
 fn is_guarded(name: &str) -> bool {
-    SESSION_VARS.contains(&name) || IDENTITY_VARS.contains(&name) || git_identity_var(name)
+    guarded_names().any(|g| g == name) || git_identity_var(name)
 }
 
 /// The names in `text`, runs of letters, digits and underscores, with
@@ -2172,7 +2183,9 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
         // or `export "$P"_TOKEN=x`.
         if word.dynamic
             && !not_variables
-            && (name == "unset" || !word.text.contains('=') || computed_name(var_name(&word.text)))
+            && (name == "unset"
+                || !word.text.contains('=')
+                || (word.name_built() && computed_name(var_name(&word.text))))
         {
             return Some(computed_reason(name));
         }
@@ -2257,24 +2270,29 @@ fn var_name(text: &str) -> &str {
     text.split(['=', '[', '+', '?']).next().unwrap_or_default()
 }
 
-/// Whether an assignment word that is built from a variable, and whose
-/// written name is `var`, may have its name built too, so set a guarded
-/// variable: no name written (`"$V"=x`), or the start or end of a guarded
-/// name, cut at an underscore (`GH_"$X"=x`, `"$P"_TOKEN=x`, `GIT_"$X"=x`).
-/// A whole name, as in `DIR="$1"`, has only its value built.
+/// Whether a word whose name is built from a variable ([`Word::name_built`])
+/// may set a guarded variable, given `var`, the parts of its name that are
+/// written out, run together: none written (`"$V"=x`), a `GIT_` start
+/// (`GIT_"$X"=x`), or the written parts in order within a guarded name
+/// (`GH"$X"=x`, `"$P"COUNT=x`, `G"$X"TOKEN=x`) or a slot with the digits
+/// the name ends in (`"$P"0=x`, `"$P"_KEY_0=x`). A name built otherwise,
+/// as in `"$P"_HOME=x`, sets none of them.
 fn computed_name(var: &str) -> bool {
-    let mut guarded = SESSION_VARS
-        .iter()
-        .chain(IDENTITY_VARS)
-        .chain(GIT_IDENTITY_VARS);
-    // `"$P"_0` or `"$P"_KEY_0` could end a `GIT_CONFIG_KEY_<n>` slot.
-    let slot_end = var
-        .rsplit_once('_')
-        .is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    let digits = var.len() - var.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let tail = var.get(var.len() - digits..).unwrap_or_default();
     var.is_empty()
         || (var.ends_with('_') && var.starts_with("GIT_"))
-        || (var.ends_with('_') && guarded.clone().any(|g| g.starts_with(var)))
-        || (var.starts_with('_') && (slot_end || guarded.any(|g| g.ends_with(var))))
+        || guarded_names().any(|g| within(var, g))
+        || GIT_IDENTITY_SLOTS
+            .iter()
+            .any(|slot| within(var, &format!("{slot}{tail}")))
+}
+
+/// Whether `part`'s characters all stand in `whole`, in order, though
+/// not always side by side.
+fn within(part: &str, whole: &str) -> bool {
+    let mut rest = whole.chars();
+    part.chars().all(|c| rest.any(|w| w == c))
 }
 
 fn computed_reason(name: &str) -> String {
@@ -2391,7 +2409,7 @@ fn sets_by_name(name: &str, args: &[Word]) -> Verdict {
         if let Some(reason) = guarded_var(var) {
             return Some(reason);
         }
-        if word.dynamic && (!word.text.contains('=') || computed_name(var)) {
+        if word.dynamic && (!word.text.contains('=') || (word.name_built() && computed_name(var))) {
             return Some(computed_reason(name));
         }
     }
@@ -4097,6 +4115,15 @@ mod tests {
             "declare -n R=GIT_CONFIG_COUNT; R=",
             "export \"$P\"_0=",
             "export \"$P\"_COUNT=",
+            // A name built from a variable whose written part is any part
+            // of a guarded name.
+            "P=GIT_CONFIG_; export \"$P\"COUNT=",
+            "P=GIT_CONFIG_KEY_; export \"$P\"0=",
+            "P=GH_; export \"$P\"TOKEN=",
+            "export GH\"$X\"=",
+            "export G\"$X\"TOKEN=",
+            "unset \"$P\"COUNT",
+            "read -r \"$P\"TOKEN < f",
         ]);
         assert_allowed(&[
             "git credential fill",
@@ -4104,6 +4131,10 @@ mod tests {
             "GIT_CONFIG_GLOBAL=/dev/null git status",
             "GIT_CONFIG_NOSYSTEM=1 git log",
             "export RUN_0=x",
+            "f() { local DIR=\"$1\"; }",
+            "export RUN=\"$1\"",
+            "export COUNT=\"$1\" TOKEN=\"$2\"",
+            "export \"$P\"_HOME=x",
         ]);
     }
 
