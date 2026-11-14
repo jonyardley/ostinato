@@ -31,7 +31,7 @@
 //! substitution a variable holds,
 //! except in text bash reads literally and that the command given it only
 //! ever reads as data: single-quoted arguments of echo, grep, egrep,
-//! fgrep, rg, osti or jq, the single-quoted value of gh's `--jq`, `-q`,
+//! fgrep, osti or jq, the single-quoted value of gh's `--jq`, `-q`,
 //! `--template` or `-t` under a built-in gh command such as `pr` or `api`,
 //! and the body of a quoted heredoc (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) fed
 //! to cat, jq, grep or such a gh command. Single-quoted text anywhere
@@ -677,8 +677,9 @@ fn arithmetic_expansion(command: &str) -> Option<&str> {
 /// as shell, so single-quoted text among them is only ever data. Like the
 /// guard's own list in crates/guard/src/rules.rs, which that crate keeps to
 /// itself, less git and gh, which can run text as shell (`git -c
-/// alias.x='!...'`, `gh alias set --shell`); gh is in [`GH_DATA_FLAGS`].
-const NAME_BLIND: &[&str] = &["echo", "grep", "egrep", "fgrep", "rg", "osti", "jq"];
+/// alias.x='!...'`, `gh alias set --shell`), and rg, whose `--pre` runs a
+/// program; gh is in [`GH_DATA_FLAGS`].
+const NAME_BLIND: &[&str] = &["echo", "grep", "egrep", "fgrep", "osti", "jq"];
 
 /// Built-in gh commands that never run their arguments or their input as
 /// shell. An alias, an extension or any other name after gh is not one.
@@ -1062,8 +1063,10 @@ impl Literal<'_> {
     }
 
     /// A redirection and its target, which is never blanked. A heredoc is
-    /// queued until the line ends; only a plain end word, bare or wholly
-    /// quoted one way, is followed. A quoted heredoc's body is blanked only
+    /// queued until the line ends; only a plain end word wholly quoted one
+    /// way is followed. An unquoted heredoc gives up, so nothing in the
+    /// command is blanked: bash joins a backslash and newline in its body,
+    /// so it can end later than this pass would think. A quoted heredoc's body is blanked only
     /// when the command it feeds, already named by then, only reads it as
     /// data ([`reads_heredoc_as_data`]); fed to bash, `source`, an unknown
     /// command or one not yet named, it is read as it stands.
@@ -1095,7 +1098,7 @@ impl Literal<'_> {
                 .or_else(|| raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
                 .or_else(|| raw.strip_prefix('\\'))
                 .unwrap_or(&raw);
-            if !plain(delim) {
+            if !plain(delim) || delim == raw {
                 return None;
             }
             let data = self.cmd.as_ref().is_some_and(|cmd| {
@@ -1106,7 +1109,7 @@ impl Literal<'_> {
             self.heredocs.push(Pending {
                 delim: delim.to_owned(),
                 strip_tabs: op == "<<-",
-                blank: delim != raw && data,
+                blank: data,
             });
         }
         Some(())
@@ -1817,6 +1820,17 @@ mod tests {
     }
 
     #[test]
+    fn lone_quoted_heredoc_fed_as_data_passes() {
+        let host = Fake::new(&filled());
+        for command in [
+            "gh pr comment 12 --body-file - <<'EOF'\n- [x] done ((soon))\nEOF\ngh pr ready 12",
+            "cat <<'EOF'\n- [x] done ((soon))\nEOF\ngh pr ready 12",
+        ] {
+            assert!(passed(command, &host), "{command}");
+        }
+    }
+
+    #[test]
     fn undo_passes() {
         let host = Fake::new("");
         assert!(passed("gh pr ready 12 --undo", &host));
@@ -2260,6 +2274,11 @@ mod tests {
             "echo a#'b' $[x] 'c'; gh pr ready 5",
             "cat <<'EOF'\nEOF2\nEOF\necho $[x]; gh pr ready 5",
             "cat <<'EOF' 'a\nb'\nEOF\necho $[x]; gh pr ready 5",
+            // An unquoted heredoc's body joins a backslash and newline, so
+            // it ends later than it seems; nothing in the command is
+            // blanked, and the text after it is read as it stands.
+            "p=a; o=$'\\x5b\\x24'; q='(gh pr ready 5)]'; x=$p$o$q\ncat <<B\nx\\\nB\ncat <<'Q'\nB\n(( x ))\nQ",
+            "p=a; o=$'\\x5b\\x24'; q='(gh pr ready 5)]'; x=$p$o$q\ncat <<B\nx\\\nB\ncat <<'Q'\nB\necho $[x]\nQ",
             &format!("{split} echo a \r#'\necho x'; (( x )); z='y\\'"),
             &format!("{split} echo $$'\\' 'A'; (( x )); y='B\\'"),
             // A quoted heredoc that never ends is not followed, so its body
@@ -2320,6 +2339,8 @@ mod tests {
             "jq '(( y ))' x.json && gh pr view 5 # ready",
             "cat <<'EOF'\n(( y ))\nEOF\ngh pr view 5 # ready",
             "gh pr comment 5 --body-file - <<'EOF'\n(( y ))\nEOF\n# ready",
+            "gh pr comment 5 --body-file - <<'EOF'\n- [x] done ((soon))\nEOF\n# ready",
+            "cat <<'EOF'\n- [x] done ((soon))\nEOF\ngh pr view 5 # ready",
         ] {
             assert!(!blanked(command).contains("(( y ))"), "{command}");
         }
