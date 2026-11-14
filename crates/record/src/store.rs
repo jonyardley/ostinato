@@ -93,8 +93,8 @@ fn ends_in_newline(file: &mut File) -> std::io::Result<bool> {
     Ok(last == *b"\n")
 }
 
-/// A record as readers see it: the lines they keep and the malformed
-/// lines they skipped.
+/// A record as readers see it: the lines they keep, the malformed lines
+/// they skipped, and the runs worked out from the lines they keep.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Record {
@@ -104,17 +104,19 @@ pub struct Record {
     /// numbers and what is wrong with each. A reader shows a warning for
     /// each, since what it reports may be missing what they held.
     pub malformed: Vec<(usize, String)>,
-    /// The line number of each line in `lines`, in the same order.
-    numbers: Vec<usize>,
+    /// The runs, worked out from the kept lines when the file was read.
+    runs: Vec<Run>,
 }
 
 impl Record {
     /// The runs in the record, in the order they started, each with how
     /// it ended: at its own `run_ended`, closed by a later `run_started`
     /// for the same project (ended, outcome unknown), or still running.
+    /// They are worked out when the file is read, so changing
+    /// [`Record::lines`] afterwards does not change them.
     #[must_use]
     pub fn runs(&self) -> Vec<Run> {
-        runs(self.numbers.iter().copied().zip(&self.lines))
+        self.runs.clone()
     }
 }
 
@@ -130,18 +132,13 @@ impl Record {
 ///
 /// [`RecordError::Io`] when the file cannot be read.
 pub fn read(path: &Path) -> Result<Record, RecordError> {
-    let mut record = Record::default();
-    for (number, outcome) in scan(path)? {
-        match outcome {
-            Scanned::Line(line) => {
-                record.lines.push(line);
-                record.numbers.push(number);
-            }
-            Scanned::Skipped(_) | Scanned::Torn => {}
-            Scanned::Invalid(message) => record.malformed.push((number, message)),
-        }
-    }
-    Ok(record)
+    let sorted = sort(path)?;
+    let runs = sorted.runs();
+    Ok(Record {
+        lines: sorted.kept.into_iter().map(|(_, line)| line).collect(),
+        malformed: sorted.invalid,
+        runs,
+    })
 }
 
 /// What [`check`] found in a record file.
@@ -151,7 +148,8 @@ pub struct CheckReport {
     /// Lines of known events that match the format. A line in `problems`
     /// is not counted here, even when readers keep it.
     pub lines: usize,
-    /// Lines that do not match the format, with their line numbers.
+    /// Lines that do not match the format, with their line numbers, in
+    /// file order.
     pub problems: Vec<(usize, String)>,
     /// Lines readers skip, with their line numbers and why: an unknown
     /// event, or a newer version.
@@ -163,6 +161,11 @@ pub struct CheckReport {
     /// problem: lines are only ever appended, so it could never be put
     /// right.
     pub runs: Vec<Run>,
+    /// The numbers of the lines readers cannot read and leave out, in
+    /// order: the problem lines they skip and the torn lines. Any of them
+    /// may have been a `run_started` or a `run_ended`, so a run that
+    /// started before one may have ended other than as `runs` says.
+    pub unread: Vec<usize>,
 }
 
 impl CheckReport {
@@ -181,24 +184,65 @@ impl CheckReport {
 ///
 /// [`RecordError::Io`] when the file cannot be read.
 pub fn check(path: &Path) -> Result<CheckReport, RecordError> {
-    let mut report = CheckReport::default();
-    let mut kept = Vec::new();
-    for (number, outcome) in scan(path)? {
-        match outcome {
-            Scanned::Line(line) => {
-                match consistent(&line) {
-                    Ok(()) => report.lines += 1,
-                    Err(message) => report.problems.push((number, message)),
-                }
-                kept.push((number, line));
-            }
-            Scanned::Skipped(why) => report.skipped.push((number, why)),
-            Scanned::Torn => report.torn.push(number),
-            Scanned::Invalid(message) => report.problems.push((number, message)),
+    let sorted = sort(path)?;
+    let mut report = CheckReport {
+        runs: sorted.runs(),
+        ..CheckReport::default()
+    };
+    for (number, line) in &sorted.kept {
+        match consistent(line) {
+            Ok(()) => report.lines += 1,
+            Err(message) => report.problems.push((*number, message)),
         }
     }
-    report.runs = runs(kept.iter().map(|(number, line)| (*number, line)));
+    report.unread = sorted
+        .invalid
+        .iter()
+        .map(|(number, _)| *number)
+        .chain(sorted.torn.iter().copied())
+        .collect();
+    report.unread.sort_unstable();
+    report.problems.extend(sorted.invalid);
+    report.problems.sort_by_key(|(number, _)| *number);
+    report.skipped = sorted.skipped;
+    report.torn = sorted.torn;
     Ok(report)
+}
+
+/// The lines of a record file sorted as readers see them, each with its
+/// line number, in file order. [`read`] and [`check`] both start here, so
+/// they always agree on which lines readers keep.
+#[derive(Default)]
+struct Sorted {
+    /// The lines readers keep.
+    kept: Vec<(usize, Line)>,
+    /// Lines readers skip, with why: an unknown event, or a newer version.
+    skipped: Vec<(usize, String)>,
+    /// Torn lines, which readers skip.
+    torn: Vec<usize>,
+    /// Lines that break the format and are left out, with what is wrong.
+    invalid: Vec<(usize, String)>,
+}
+
+impl Sorted {
+    /// The runs worked out from the kept lines.
+    fn runs(&self) -> Vec<Run> {
+        runs(self.kept.iter().map(|(number, line)| (*number, line)))
+    }
+}
+
+/// Reads the file at `path` and sorts its lines with [`scan`].
+fn sort(path: &Path) -> Result<Sorted, RecordError> {
+    let mut sorted = Sorted::default();
+    for (number, outcome) in scan(path)? {
+        match outcome {
+            Scanned::Line(line) => sorted.kept.push((number, line)),
+            Scanned::Skipped(why) => sorted.skipped.push((number, why)),
+            Scanned::Torn => sorted.torn.push(number),
+            Scanned::Invalid(message) => sorted.invalid.push((number, message)),
+        }
+    }
+    Ok(sorted)
 }
 
 /// One line of a file, as [`scan`] found it.
@@ -386,6 +430,7 @@ mod tests {
         assert_eq!(read(&path).unwrap().lines, vec![stage(0), stage(1)]);
         let report = check(&path).unwrap();
         assert_eq!(report.torn, vec![2]);
+        assert_eq!(report.unread, vec![2]);
         assert!(report.is_clean());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -515,6 +560,7 @@ mod tests {
         assert_eq!(report.skipped.first().map(|s| s.0), Some(2));
         let numbers: Vec<usize> = report.problems.iter().map(|p| p.0).collect();
         assert_eq!(numbers, [3, 4, 6]);
+        assert_eq!(report.unread, [3, 4, 6]);
         assert!(!report.is_clean());
         std::fs::remove_dir_all(dir).unwrap();
     }
