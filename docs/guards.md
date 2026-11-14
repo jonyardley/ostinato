@@ -145,9 +145,12 @@ In order:
    against the rules below. A command the reader cannot follow, such as
    one with an unclosed quote, is refused, and so is one longer than 1
    MiB or with substitutions, subshells or backticks nested more than 200
-   deep. The reader reads `((...))` as zsh does when a quoted `)` sits
-   inside it (`((echo ')'; cmd; echo '('))` is nested subshells, and
-   `cmd` is a command), and bash's locale quoting (`$"..."`) as a word
+   deep. So is a quote, backslash or backtick inside `((...))` or
+   `$((...))`, in any command: bash skips quotes when it looks for the
+   closing `))` and runs a `$(...)` inside them, while zsh counts a
+   quoted or escaped `)` and runs `((echo ')'; cmd; echo '('))` and
+   `((echo \(; cmd; echo \)))` as nested subshells, so neither reading
+   can be trusted. bash's locale quoting (`$"..."`) is read as a word
    the shell computes.
 
 ## What an Ostinato session may not run
@@ -360,20 +363,36 @@ functions, a gh flag other than `-R` or `--repo` before gh's subcommand
 before git's subcommand. A heredoc whose end word is built from a variable
 cannot be read, so it is refused in any command.
 
-In such a command, every place bash or zsh reads arithmetic is refused
-too, since arithmetic runs a substitution a variable's value holds (`x='a[$(gh
-pr ready 5)]'; (( x ))`), and the value can be split across variables or
-spelt with `$'\x24'` so that no one word shows it: `((` anywhere, `$((`
-and `for ((` included; `[[`; `$[`; a `${...}` with a subscript, an offset
-or indirection (`${a[x]}`, `${v:x}`, `${!x}`, and so `${x:-y}` as well);
-a `[` in a word (`a[x]=1`, `test -v 'a[x]'`, `printf -v 'a[x]'`, zsh's
-`$a[x]`), except a literal one among the arguments of gh, git, `echo`,
-`grep`, `rg` or osti, which never read a word as a variable's name;
-text holding `$(` or a backtick, in a variable or among the arguments
-of any other command; `declare`, `typeset`, `local`, `readonly`, zsh's
-`integer` and `float`, and `export` with an option. `let`, which reads
-its arguments as arithmetic, is a wrapper. These are the same shapes the
-repository's `gh pr ready` hook refuses.
+In such a command, the common places bash or zsh read arithmetic are
+refused too, since arithmetic runs a substitution a variable's value
+holds (`x='a[$(gh pr ready 5)]'; (( x ))`), and the value can be split
+across variables or spelt with `$'\x24'` so that no one word shows it.
+Not every such place: see Known limits. Refused:
+
+- `((` anywhere, `$((` and `for ((` included; `[[`; `$[`; and a `${...}`
+  with a subscript, an offset or indirection (`${a[x]}`, `${v:x}`,
+  `${!x}`, and so `${x:-y}` and `${x%%:*}` as well). These are matched in
+  the command's text, except inside the literal arguments (plain or single
+  quoted words) of gh, git, `echo`, `grep`, `rg`, osti and `jq`, which
+  never read an argument as shell: `git commit -m 'Refuse (( here'` runs.
+- A `[` that could open an array subscript, one that starts a word or
+  follows a letter, digit or underscore (`a[x]=1`, `[x]=1`, `test -v
+  'a[x]'`, `printf -v 'a[x]'`, `printf '[%s]'`), except among the
+  arguments of those same commands; and a `[` in any word with an
+  expansion in it (zsh's `$a[x]`, `git log "$a[x]"`). A `[` in a pattern
+  after anything else (`ls src/*.[ch]`) cannot follow a variable's name
+  and runs.
+- Text holding `$(` or a backtick, in a variable or among the arguments
+  of any command but those above.
+- A variable set with ANSI-C or locale quoting, `x=$'...'` or
+  `x=$"..."`, on its own or with `export`, `readonly` and the like, since
+  the guard cannot read the value it gives.
+- `declare`, `typeset`, `local`, `readonly`, zsh's `integer` and `float`,
+  and `export` with an option. `let`, which reads its arguments as
+  arithmetic, is a wrapper.
+
+These are the shapes the repository's `gh pr ready` hook refuses, which
+matches them in the whole command.
 
 Keeping the guard in place:
 
@@ -402,18 +421,25 @@ Keeping the guard in place:
   (`env OSTINATO_RUN= ...`). This changes nothing the hook sees (its
   environment comes from Claude Code), but no honest session does it.
 - Pointing the hook at another osti, or rewriting it: `osti guard
-  install` by any path (`./target/debug/osti guard install`), through a
-  wrapper (`env`, `timeout`, `bash -c`) or another runner (`cargo run --
-  guard install`: any command but a printer whose arguments hold `guard`
-  and later `install`), with its subcommand built from a variable
-  (`osti $X install`), or from standard input (`xargs osti`, `parallel
-  osti`); and setting or clearing `OSTINATO_GUARD_OSTI`, the
-  variable the install reads to name the osti, the same ways as the
-  session variables above. Writing `.claude/settings.local.json`, which
-  holds the hook, is refused by the `.claude` rule at the top of this
-  list. Whether Claude Code reads a changed settings file in a session
-  already running has not been checked; the guard refuses the change
-  either way.
+  install` by any path or by any program whose name ends in osti
+  (`./target/debug/osti guard install`), through a wrapper (`env`,
+  `timeout`, `bash -c`) or `cargo run` (`cargo run -- guard install`),
+  with a word built from a variable where `guard` or `install` goes (`osti
+  $X install`, `osti guard $X`, `cargo run -- $'guard' install`); any
+  other program given a computed first word then `install`, or `guard`
+  then a computed word, since it could be osti copied under another name
+  (`cp osti /tmp/x; /tmp/x $'guard' install`); `xargs` or `parallel` whose
+  command is computed, a shell or osti, whose arguments name osti or
+  guard, or on a line that names both guard and install (`echo guard
+  install | xargs -I{} /tmp/o {}`); and setting or clearing
+  `OSTINATO_GUARD_OSTI`, the variable the install reads to name the osti,
+  the same ways as the session variables above. Other programs given
+  `guard` and `install` as plain words run (`cargo test guard install`,
+  `git log --grep guard --grep install`). Writing
+  `.claude/settings.local.json`, which holds the hook, is refused by the
+  `.claude` rule at the top of this list. Whether Claude Code reads a
+  changed settings file in a session already running has not been
+  checked; the guard refuses the change either way.
 
 Refusals an honest session will meet, and how to get past them:
 
@@ -477,11 +503,28 @@ Added by the follow-ups in issue 13:
 
 - On a line that mentions gh with ready or merge, or git with push: `[[
   ... ]]`, `for ((...))`, `$(( ))`, `${x:-y}`, `printf '[%s]'`, a quoted
-  word holding `$(` given to anything but gh, git, `echo`, `grep`, `rg`
-  or osti, and `declare` or `local`. Put the push or the gh command on a
-  line of its own, and use `[ ... ]` for tests.
+  word holding `$(` given to anything but gh, git, `echo`, `grep`, `rg`,
+  osti or `jq`, and `declare` or `local`. Put the push or the gh command
+  on a line of its own, and use `[ ... ]` for tests.
 - `osti guard install` and `OSTINATO_GUARD_OSTI` in a session: the loop
   and the owner install the hook.
+
+Added by the review of pull request 15:
+
+- A quote, backslash or backtick inside `((...))` or `$((...))`, on any
+  line: `(( "$n" > 3 ))`, `echo $(( $(grep -c "x" f) + 1 ))`. Leave the
+  quotes out (`(( n > 3 ))`), work the number out into a variable first,
+  or use `[ "$n" -gt 3 ]`.
+- On a line that mentions the rules: a variable set with `$'...'` or
+  `$"..."`, such as `IFS=$'\n'`; `${PATH%%:*}` and any other `${...}`
+  with a `:`, `[` or `!` in it; and `((`, `[[` or `${` inside a double
+  quoted argument, even of git (`git commit -m "Refuse (( here"`). Put
+  them on a line of their own, use single quotes, or pass the message by
+  file (`git commit -F`).
+- A program other than osti given a word built from a variable straight
+  after its name and then `install`, or `guard` then such a word (`"$X"
+  install`); and `xargs` or `parallel` on a line naming both guard and
+  install. Write the words out.
 
 Look alikes that run: `gh pr create --draft`, `gh pr view --json
 mergeable`, `gh pr comment` with "ready" or "gh pr merge" in the text, a
@@ -495,9 +538,12 @@ the message, `grep` for the same words, a `case` statement, `git clean
 feature`, `f() { ...; }`, `xs=(a b)`, `let i=1`, `export GIT_PAGER=cat;
 git push origin feature`, `git commit -m '[WIP] tidy' && git push origin
 feature`, `[ -f x ] && git push origin feature`, `osti guard <
-event.json`, heredoc bodies that only hold them as text, and, on a line
-that does not mention the rules, `[[ -n "$X" ]]` and `for ((i=0; i<3;
-i++))`.
+event.json`, heredoc bodies that only hold them as text, `gh pr list
+--json number,mergeable | jq '.[] | .number'`, `git commit -m 'Refuse ((
+here' && git push origin feature`, `ls src/*.[ch] && git push origin
+feature`, `cargo test guard install`, `git log --grep guard --grep
+install`, `make -C "$D" install`, and, on a line that does not mention
+the rules, `[[ -n "$X" ]]` and `for ((i=0; i<3; i++))`.
 crates/guard/src/rules.rs has the full lists as tests.
 
 ## Installing it
@@ -617,6 +663,20 @@ A project that runs Ostinato sessions should ignore both too.
   variables so that neither gh with ready or merge nor git with push
   shows anywhere on the line, then read by arithmetic, is not seen. The
   repository's `gh pr ready` hook has the same limit.
+- Even on a line that mentions the rules, the guard does not refuse every
+  place bash or zsh reads arithmetic. Given a variable whose value is
+  `path[$(cmd)]`, these run `cmd` too: in zsh, `SECONDS=x`, `RANDOM=x`,
+  `repeat x`, `shift x`, `exit x`, `printf "%d" x`, `read "$x"`, `printf
+  -v "$x"`, `test -v "$x"`, `unset "$x"` and `export "$x"`; in bash,
+  `RANDOM=x`, `OPTIND=x`, `read "$x"`, `printf -v "$x"` and `test -v
+  "$x"`. The value can come from a file the session wrote earlier, so
+  `read -r x < f; SECONDS=x; git push origin feature` runs whatever `f`
+  holds in zsh, a push to main included. The cheap ways to build such a
+  value on the line itself are refused (text holding `$(`, a `$'...'` or
+  `$"..."` assignment), but the guard does not chase every arithmetic
+  context: it is a backstop, and the lock that holds whatever it misses
+  is issue 11, a GitHub identity for the loop that cannot merge or push
+  to a default branch.
 - An environment variable set at launch reached a freshly started
   background service in the check above; that it reaches one already
   running was not shown. The marker file does not depend on it.
