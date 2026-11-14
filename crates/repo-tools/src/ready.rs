@@ -29,6 +29,11 @@
 //! the common places bash reads arithmetic (`((`, `[[`, `$[`, subscripts,
 //! `${v:x}`, `${!y}`, `declare` and its kin), which can run a
 //! substitution a variable holds,
+//! except in text bash reads literally and never as arithmetic: the body
+//! of a quoted heredoc (`<<'EOF'`, `<<"EOF"`, `<<\EOF`), and single-quoted
+//! arguments of a command that never reads a word as a variable's name,
+//! such as gh, git, grep or jq. Single-quoted text anywhere else, such as
+//! `printf -v 'a[x]'` or `PS4='${v:x}'`, is still refused. Also refused:
 //! bash's `$"..."` quoting, text holding `$(` or a backtick, a wrapper
 //! such as `bash -c`, `eval`, `let`, `xargs`, `env` or `sudo`, gh given as
 //! an argument to anything, a shell function, and a command name built
@@ -468,7 +473,7 @@ fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, R
     // `$((`; on a line already known to mention gh and ready or merge,
     // the text checks come first, so the reason names the arithmetic.
     if gh && strict {
-        hidden_text(command)?;
+        hidden_text(command, &literal_blanked(command, None), None)?;
     }
     // A command that expands anything or holds a pattern is always read,
     // since either can hide gh or ready; one the reader cannot follow is
@@ -517,11 +522,12 @@ fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, R
 /// run a command the reader does not see.
 fn hidden(command: &str, parsed: &ostinato_guard::Parsed) -> Result<(), Refusal> {
     let refuse = |what: &str| Err(hidden_refusal(what));
-    hidden_text(command)?;
+    let text = literal_blanked(command, Some(parsed));
+    hidden_text(command, &text, Some(parsed))?;
     if let Some(what) = parsed.indirect.first() {
         return refuse(what);
     }
-    hidden_words(command, parsed)
+    hidden_words(command, &text, parsed)
 }
 
 fn hidden_refusal(what: &str) -> Refusal {
@@ -533,8 +539,13 @@ fn hidden_refusal(what: &str) -> Refusal {
 }
 
 /// The part of [`hidden`] that reads only the command's text, run before
-/// the command is read as well.
-fn hidden_text(command: &str) -> Result<(), Refusal> {
+/// the command is read as well, when `parsed` is `None`. `text` is the
+/// command with its literal text blanked ([`literal_blanked`]).
+fn hidden_text(
+    command: &str,
+    text: &str,
+    parsed: Option<&ostinato_guard::Parsed>,
+) -> Result<(), Refusal> {
     let refuse = |what: &str| Err(hidden_refusal(what));
     // bash runs a substitution held in a variable that arithmetic reads,
     // as in `x='a[$(cmd)]'; (( x ))`, and `[[` reads variables as
@@ -543,10 +554,10 @@ fn hidden_text(command: &str) -> Result<(), Refusal> {
     // zsh read differently (zsh runs `((echo ')'; cmd; echo '('))` as
     // nested subshells), but these are refused here by name first. The
     // guard refuses the same shapes near its own rules.
-    if command.contains("((") {
+    if live(command, text, parsed, |t| t.contains("((")) {
         return refuse("`((`, which runs arithmetic or nested subshells");
     }
-    if command.contains("[[") {
+    if live(command, text, parsed, |t| t.contains("[[")) {
         return refuse("`[[`, whose tests can read a variable as arithmetic");
     }
     // bash's locale quoting, `$"..."`. The guard's reader marks such a
@@ -559,8 +570,9 @@ fn hidden_text(command: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// The part of [`hidden`] that reads the words the reader found.
-fn hidden_words(command: &str, parsed: &ostinato_guard::Parsed) -> Result<(), Refusal> {
+/// The part of [`hidden`] that reads the words the reader found. `text` is
+/// the command with its literal text blanked ([`literal_blanked`]).
+fn hidden_words(command: &str, text: &str, parsed: &ostinato_guard::Parsed) -> Result<(), Refusal> {
     let refuse = |what: &str| Err(hidden_refusal(what));
     // Text that holds a substitution runs it if arithmetic or an array
     // subscript later reads it, as in `x='a[$(cmd)]'; echo ${a[x]}`.
@@ -583,20 +595,40 @@ fn hidden_words(command: &str, parsed: &ostinato_guard::Parsed) -> Result<(), Re
     // on assignment, and `let` is refused as a wrapper. Refusing every `$`
     // in text instead would not do: the split text is single quoted, and
     // can be built without a literal `$`.
-    if command.contains("$[") {
+    //
+    // Literal text is let through: single-quoted arguments of a command in
+    // [`NAME_BLIND`], and the bodies of quoted heredocs, which bash never
+    // reads as arithmetic ([`literal_blanked`]).
+    if live(command, text, Some(parsed), |t| t.contains("$[")) {
         return refuse("bash's `$[...]` arithmetic");
     }
-    if let Some(body) = arithmetic_expansion(command) {
+    if live(command, text, Some(parsed), |t| {
+        arithmetic_expansion(t).is_some()
+    }) {
+        let body = arithmetic_expansion(text)
+            .or_else(|| arithmetic_expansion(command))
+            .unwrap_or_default();
         return refuse(&format!(
             "`${{{body}}}`, an expansion whose subscript, offset or indirection is read as \
              arithmetic"
         ));
     }
-    if parsed
-        .commands
-        .iter()
-        .flat_map(|cmd| &cmd.words)
-        .any(|w| w.text.contains('[') && !matches!(w.text.as_str(), "[" | "]"))
+    // A `[` in a word is let through only when every such word is an
+    // argument of a command in [`NAME_BLIND`] and its `[` was single
+    // quoted: no `[` is left in the blanked text but those of lone `[`
+    // words, such as the test command, outside those arguments.
+    let subscript = |t: &str| t.contains('[') && !matches!(t, "[" | "]");
+    let words = || {
+        parsed.commands.iter().flat_map(|cmd| {
+            cmd.words
+                .iter()
+                .enumerate()
+                .map(|(at, w)| (w, blind_arg(&cmd.words, at)))
+        })
+    };
+    let lone = words().filter(|(w, blind)| w.text == "[" && !blind).count();
+    if words().any(|(w, _)| subscript(&w.text))
+        && (!only_blind_args(parsed, subscript) || text.matches('[').count() > lone)
     {
         return refuse("a `[` in a word, which bash can read as an array subscript");
     }
@@ -628,6 +660,365 @@ fn arithmetic_expansion(command: &str) -> Option<&str> {
         let body = command.get(at + 2..)?.split('}').next()?;
         (body.contains(['[', ':']) || body.starts_with('!')).then_some(body)
     })
+}
+
+/// Commands that never read one of their words as a variable's name or as
+/// shell, so single-quoted text among their arguments is only ever data. A
+/// copy of the guard's own list in crates/guard/src/rules.rs, which that
+/// crate keeps to itself.
+const NAME_BLIND: &[&str] = &[
+    "gh", "git", "echo", "grep", "egrep", "fgrep", "rg", "osti", "jq",
+];
+
+/// Where a word stops: blanks and the shell's operator characters.
+const WORD_STOP: &[char] = &[' ', '\t', '\r', '\n', ';', '&', '|', '<', '>', '(', ')'];
+
+/// Redirection operators, longest first, as the guard's reader lists them.
+const REDIRECTS: &[&str] = &[
+    "&>>", "&>", "<<<", "<<-", "<<", "<>", "<&", ">&", ">>", ">|", "<(", ">(", "<", ">",
+];
+
+/// Whether `holds` finds something in text bash can read: in `text`, the
+/// command with its literal text blanked, or, once the command is read, in
+/// a word of `parsed` that is not an argument of a command in
+/// [`NAME_BLIND`] when the command itself holds it. Before the command is
+/// read (`parsed` is `None`), only `text` counts; the check runs again
+/// once it is.
+fn live(
+    command: &str,
+    text: &str,
+    parsed: Option<&ostinato_guard::Parsed>,
+    holds: impl Fn(&str) -> bool,
+) -> bool {
+    holds(text) || (holds(command) && parsed.is_some_and(|p| !only_blind_args(p, &holds)))
+}
+
+/// Whether the word at `at` in `words` is an argument, not computed, of a
+/// command in [`NAME_BLIND`] whose name is not computed either.
+fn blind_arg(words: &[Word], at: usize) -> bool {
+    let (head, _) = head_of(words);
+    at > head
+        && words
+            .get(head)
+            .is_some_and(|h| !h.dynamic && NAME_BLIND.contains(&h.base().as_str()))
+        && words.get(at).is_some_and(|w| !w.dynamic)
+}
+
+/// Whether every word whose text `holds` finds something in is an argument
+/// of a command in [`NAME_BLIND`].
+fn only_blind_args(parsed: &ostinato_guard::Parsed, holds: impl Fn(&str) -> bool) -> bool {
+    parsed.commands.iter().all(|cmd| {
+        cmd.words
+            .iter()
+            .enumerate()
+            .all(|(at, w)| !holds(&w.text) || blind_arg(&cmd.words, at))
+    })
+}
+
+/// A command name as written, when it is plain: letters, digits and
+/// `_./-` only, with nothing for the shell to remove or expand.
+fn plain(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./-".contains(c))
+}
+
+/// `command` with the text bash reads literally, and never as arithmetic,
+/// blanked out: single-quoted text in the arguments of a command in
+/// [`NAME_BLIND`], and the body of a heredoc whose end word is quoted
+/// (`<<'EOF'`, `<<"EOF"`, `<<\EOF`). The command itself comes back when
+/// [`Literal`] cannot follow it, or when, given `parsed`, the commands it
+/// found are not the ones the reader found.
+fn literal_blanked(command: &str, parsed: Option<&ostinato_guard::Parsed>) -> String {
+    let src: Vec<char> = command.chars().collect();
+    let mut scan = Literal {
+        src: &src,
+        out: src.clone(),
+        i: 0,
+        heads: Vec::new(),
+        head: None,
+        heredocs: Vec::new(),
+    };
+    if scan.run().is_none() {
+        return command.to_owned();
+    }
+    if let Some(parsed) = parsed {
+        let theirs: Vec<Option<String>> = parsed
+            .commands
+            .iter()
+            .filter_map(|cmd| {
+                let (at, _) = head_of(&cmd.words);
+                cmd.words
+                    .get(at)
+                    .map(|w| (!w.dynamic && plain(&w.text)).then(|| w.text.clone()))
+            })
+            .collect();
+        if theirs != scan.heads {
+            return command.to_owned();
+        }
+    }
+    scan.out.into_iter().collect()
+}
+
+/// A heredoc waiting for its body: the end word, whether leading tabs are
+/// stripped (`<<-`), and whether the end word was quoted.
+struct Pending {
+    delim: String,
+    strip_tabs: bool,
+    quoted: bool,
+}
+
+/// A quote-aware pass over a command for [`literal_blanked`]. It follows
+/// quotes, escapes, `$'...'`, comments, operators, redirections and
+/// heredocs as bash does, and gives up (`None`) on anything else that
+/// could change how the rest is read: a substitution, a backtick, `${`, a
+/// parenthesis outside quotes, an unclosed quote or a heredoc that never
+/// ends. Each of those is refused by another check anyway.
+struct Literal<'a> {
+    src: &'a [char],
+    /// The command with literal text blanked so far.
+    out: Vec<char>,
+    i: usize,
+    /// The name of each simple command, when plain, else `None`, in the
+    /// order found, to set against what the reader found.
+    heads: Vec<Option<String>>,
+    /// Whether the current command's name is in [`NAME_BLIND`], once it
+    /// is read.
+    head: Option<bool>,
+    heredocs: Vec<Pending>,
+}
+
+impl Literal<'_> {
+    fn peek(&self, ahead: usize) -> Option<char> {
+        self.src.get(self.i + ahead).copied()
+    }
+
+    fn blank(&mut self, from: usize, to: usize) {
+        for c in self.out.get_mut(from..to).unwrap_or_default() {
+            if *c != '\n' {
+                *c = ' ';
+            }
+        }
+    }
+
+    fn run(&mut self) -> Option<()> {
+        while let Some(c) = self.peek(0) {
+            match c {
+                ' ' | '\t' => self.i += 1,
+                // A parenthesis opens a subshell or arithmetic. A carriage
+                // return outside quotes is a plain character to bash and
+                // zsh, but a blank to the guard's reader, so a `#` after
+                // one is a comment only to the reader. Neither is followed.
+                '(' | ')' | '\r' => return None,
+                '\n' => {
+                    self.head = None;
+                    self.i += 1;
+                    self.read_heredocs()?;
+                }
+                '\\' if self.peek(1) == Some('\n') => self.i += 2,
+                '#' => {
+                    while self.peek(0).is_some_and(|ch| ch != '\n') {
+                        self.i += 1;
+                    }
+                }
+                ';' | '|' => {
+                    self.head = None;
+                    self.i += 1;
+                }
+                '&' if self.peek(1) != Some('>') => {
+                    self.head = None;
+                    self.i += 1;
+                }
+                '<' | '>' | '&' => self.redirect()?,
+                _ => self.word()?,
+            }
+        }
+        self.heredocs.is_empty().then_some(())
+    }
+
+    /// One word: the command's name, an assignment or reserved word before
+    /// it, or an argument, whose single-quoted text is blanked when the
+    /// name is in [`NAME_BLIND`].
+    fn word(&mut self) -> Option<()> {
+        let start = self.i;
+        let blank = self.head == Some(true);
+        self.read_word(blank)?;
+        let raw: String = self.src.get(start..self.i)?.iter().collect();
+        if matches!(self.peek(0), Some('<' | '>')) && raw.chars().all(|c| c.is_ascii_digit()) {
+            // A file descriptor, as in 2>.
+            return Some(());
+        }
+        if self.head.is_none()
+            && !(plain(&raw) && LEADING_RESERVED.contains(&raw.as_str()))
+            && !is_assignment(&raw)
+        {
+            let name = plain(&raw).then_some(raw);
+            let base = name.as_deref().map(|n| {
+                n.trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+            });
+            self.head = Some(base.is_some_and(|b| NAME_BLIND.contains(&b.as_str())));
+            self.heads.push(name);
+        }
+        Some(())
+    }
+
+    /// Reads up to where a word stops, blanking single-quoted text in it
+    /// when `blank` is set.
+    fn read_word(&mut self, blank: bool) -> Option<()> {
+        while let Some(c) = self.peek(0) {
+            if WORD_STOP.contains(&c) {
+                break;
+            }
+            match c {
+                '\'' => {
+                    let open = self.i;
+                    let close =
+                        open + 1 + self.src.get(open + 1..)?.iter().position(|&q| q == '\'')?;
+                    if blank {
+                        self.blank(open + 1, close);
+                    }
+                    self.i = close + 1;
+                }
+                '"' => {
+                    self.i += 1;
+                    self.double()?;
+                }
+                '`' => return None,
+                '$' => match self.peek(1) {
+                    // bash reads `$$'\'` as `$$` and a quoted backslash,
+                    // zsh as `$` and ANSI-C quoting, so `$$` is not followed.
+                    Some('(' | '{' | '$') => return None,
+                    Some('\'') => {
+                        self.i += 2;
+                        self.ansi()?;
+                    }
+                    Some('"') => {
+                        self.i += 2;
+                        self.double()?;
+                    }
+                    _ => self.i += 1,
+                },
+                '\\' => {
+                    self.peek(1)?;
+                    self.i += 2;
+                }
+                _ => self.i += 1,
+            }
+        }
+        Some(())
+    }
+
+    /// The rest of a double-quoted string, after its opening quote.
+    fn double(&mut self) -> Option<()> {
+        loop {
+            match self.peek(0)? {
+                '"' => {
+                    self.i += 1;
+                    return Some(());
+                }
+                '\\' => self.i += 2,
+                '`' => return None,
+                '$' if matches!(self.peek(1), Some('(' | '{')) => return None,
+                _ => self.i += 1,
+            }
+        }
+    }
+
+    /// The rest of an ANSI-C string (`$'...'`), after its opening quote.
+    /// Its text can spell anything, so it is never blanked.
+    fn ansi(&mut self) -> Option<()> {
+        loop {
+            match self.peek(0)? {
+                '\'' => {
+                    self.i += 1;
+                    return Some(());
+                }
+                '\\' => self.i += 2,
+                _ => self.i += 1,
+            }
+        }
+    }
+
+    /// A redirection and its target, which is never blanked. A heredoc is
+    /// queued until the line ends; only a plain end word, bare or wholly
+    /// quoted one way, is followed.
+    fn redirect(&mut self) -> Option<()> {
+        let op = REDIRECTS
+            .iter()
+            .copied()
+            .find(|op| op.chars().enumerate().all(|(n, c)| self.peek(n) == Some(c)))?;
+        if op == "<(" || op == ">(" {
+            return None;
+        }
+        self.i += op.chars().count();
+        while matches!(self.peek(0), Some(' ' | '\t')) {
+            self.i += 1;
+        }
+        if self
+            .peek(0)
+            .is_none_or(|c| c == '#' || WORD_STOP.contains(&c))
+        {
+            return None;
+        }
+        let start = self.i;
+        self.read_word(false)?;
+        if op == "<<" || op == "<<-" {
+            let raw: String = self.src.get(start..self.i)?.iter().collect();
+            let delim = raw
+                .strip_prefix('\'')
+                .and_then(|r| r.strip_suffix('\''))
+                .or_else(|| raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
+                .or_else(|| raw.strip_prefix('\\'))
+                .unwrap_or(&raw);
+            if !plain(delim) {
+                return None;
+            }
+            self.heredocs.push(Pending {
+                delim: delim.to_owned(),
+                strip_tabs: op == "<<-",
+                quoted: delim != raw,
+            });
+        }
+        Some(())
+    }
+
+    /// The bodies of the heredocs opened on the line just read, blanked
+    /// when quoted. One that never ends gives up.
+    fn read_heredocs(&mut self) -> Option<()> {
+        for doc in std::mem::take(&mut self.heredocs) {
+            loop {
+                if self.i >= self.src.len() {
+                    return None;
+                }
+                let end = self
+                    .src
+                    .get(self.i..)?
+                    .iter()
+                    .position(|&c| c == '\n')
+                    .map_or(self.src.len(), |at| self.i + at);
+                let line: String = self.src.get(self.i..end)?.iter().collect();
+                let compared = if doc.strip_tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    line.as_str()
+                };
+                let done = compared == doc.delim;
+                if doc.quoted && !done {
+                    self.blank(self.i, end);
+                }
+                self.i = (end + 1).min(self.src.len());
+                if done {
+                    break;
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 /// Every `GH_REPO` the command sets (`?` for one it computes), then the
@@ -1684,6 +2075,71 @@ mod tests {
     }
 
     #[test]
+    fn literal_text_is_not_read_as_arithmetic() {
+        // Single-quoted arguments of a command that never reads a word as a
+        // variable's name, and the bodies of quoted heredocs, are text bash
+        // never reads as arithmetic.
+        let host = Fake::new(&empty_review());
+        for command in [
+            "gh project item-list 3 --owner jonyardley --format json | jq '.items[] | select(.status==\"Ready\")'",
+            "gh pr comment 5 --body-file - <<'EOF'\n- [x] ready ((soon))\nEOF",
+            "gh pr comment 5 --body-file - <<\"EOF\"\n- [x] ready ((soon)) [[a]] $[1] ${a[1]} ${!b} ${c:1}\nEOF",
+            "gh pr comment 5 --body-file - <<\\EOF\n- [x] ready ((soon))\nEOF",
+            "gh pr comment 5 --body-file - <<-'EOF'\n\t- [x] ready ((soon))\n\tEOF\necho done",
+            "cat > body.md <<'EOF'\n## Review\n- [x] it's ready ((soon))\nEOF\ngh pr edit 5 --body-file body.md",
+            "gh pr view 5 --json body --jq '.body' | grep -c '((ready))'",
+            "[ -n x ] && gh pr list --jq '.[] | select(.title | test(\"ready\"))'",
+            "gh pr comment 5 --body 'it is [[ready]] $[1] ${a[x]}' # don't",
+            "gh pr list --jq '.[0].title' 2>/dev/null | grep -i merge",
+        ] {
+            assert!(passed(command, &host), "{command}");
+        }
+        // The same characters unquoted, double quoted, in an unquoted
+        // heredoc, or single quoted for a command that can read a word as
+        // a variable's name or run it, are still refused.
+        let split = "p=a; o=$'\\x5b\\x24'; q='(gh pr ready 5)]'; x=$p$o$q;";
+        for command in [
+            "gh pr list --jq .[0] | grep ready",
+            "gh pr list --jq \".[0]\" | grep ready",
+            "gh pr comment 5 --body \"((ready))\"",
+            "gh pr comment 5 --body \"[[ready]]\"",
+            "gh pr comment 5 --body ready $[1]",
+            "gh pr comment 5 --body-file - <<EOF\n- [x] ready ((soon))\nEOF",
+            "gh pr comment 5 --body-file - <<EOF\n$[x] ready\nEOF",
+            "gh pr comment 5 --body-file - <<'EOF'\nready\nEOF\necho $[x]",
+            "gh pr comment 5 --body 'a[x]' \"b[y]\" ready",
+            "x='a[y]'; gh pr ready 5",
+            "printf -v 'a[x]' 1; gh pr ready 5",
+            "trap '(( x ))' EXIT; gh pr ready 5",
+            "PS4='${v:x}'; set -x; gh pr ready 5",
+            "read 'a[x]' <<< 1; gh pr ready 5",
+            "gh pr comment 5 --body 'a[$(gh pr ready 5)]'",
+            "gh pr comment 5 --body '$(echo)' ready",
+            &format!("{split} PS4='${{v:x}}'; set -x; true"),
+            &format!("{split} PS4='$[x]'; set -x; true"),
+            &format!("{split} trap '(( x ))' EXIT"),
+            &format!("{split} read 'a[x]' <<< 1"),
+            // Quotes paired as bash pairs them, so live text is not taken
+            // for quoted text.
+            "echo \\'; echo $[x]; echo \\'; gh pr ready 5",
+            "echo \"'\"; echo $[x]; echo \"'\"; gh pr ready 5",
+            "echo $'\\''; echo $[x]; echo $'\\''; gh pr ready 5",
+            "echo hi # don't\necho $[x]\necho 'ok'; gh pr ready 5",
+            "echo a#'b' $[x] 'c'; gh pr ready 5",
+            "cat <<'EOF'\nEOF2\nEOF\necho $[x]; gh pr ready 5",
+            "cat <<'EOF' 'a\nb'\nEOF\necho $[x]; gh pr ready 5",
+            &format!("{split} echo a \r#'\necho x'; (( x )); z='y\\'"),
+            &format!("{split} echo $$'\\' 'A'; (( x )); y='B\\'"),
+            // A quoted heredoc that never ends is not followed, so its body
+            // is read as it stands; an unclosed quote is refused.
+            "gh pr comment 5 --body-file - <<'EOF'\n- [x] ready ((soon))",
+            "gh pr list --jq '.[] | grep ready",
+        ] {
+            reason(command);
+        }
+    }
+
+    #[test]
     fn expansions_that_hide_gh_or_ready_are_read_through() {
         for command in [
             "g$()h pr re$()ady 14",
@@ -1722,6 +2178,9 @@ mod tests {
             "echo \"merged ${COUNT} PRs\"",
             "gh pr view 14 --json mergeable --jq .mergeable",
             "for f in crates/*/Cargo.toml; do echo $f; done",
+            // Once an accepted false refusal: the `[` is single quoted, in
+            // an argument of gh, which never reads one as a variable's name.
+            "gh pr checks 14 --json name,bucket --jq '.[] | .name' | grep -i ready",
         ] {
             assert!(passed(command, &host), "{command}");
         }
@@ -1729,12 +2188,9 @@ mod tests {
         // leans strict. The first runs a wrapper with a computed argument
         // in a line that mentions merge; the second has a pattern word,
         // which counts as mentioning ready, and a computed command name.
-        // The third mentions gh and ready and has a `[` in a word, which
-        // bash could read as an array subscript.
         for command in [
             "find \"$d\" -name '*.rs' | xargs grep -l merge",
             "for f in *.rs; do \"$TOOL\" \"$f\"; done",
-            "gh pr checks 14 --json name,bucket --jq '.[] | .name' | grep -i ready",
         ] {
             assert!(!passed(command, &host), "{command}");
         }
