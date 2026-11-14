@@ -69,8 +69,10 @@ because the hook's environment comes from Claude Code, not from the
 session's shell; but it was shown to reach the hooks only of a freshly
 started background service. The marker file does not depend on the
 service, but it sits in the worktree, where the session can reach it, so
-the guard refuses Bash commands that would remove or change it (see
-below), and a tool other than Bash could still change it.
+the guard refuses Bash and Monitor commands that would remove or change
+it (see below), and the install's deny rule keeps the file tools off the
+marker at the worktree's own `.claude/ostinato-session` (a marker above
+the worktree is not covered; see Known limits).
 
 Still open, and not proved in this check: that `CLAUDE_PROJECT_DIR`
 reaches a background session's hooks, and that the event's `cwd` follows
@@ -79,12 +81,63 @@ and does not depend on either.
 
 ### Limits of the check
 
-- The scratch folders were plain folders, not git worktrees. A worktree is
-  a folder too, so nothing here should differ, but it was not run in one.
+- The scratch folders were plain folders, not git worktrees. A git
+  worktree turned out to differ in one way that matters: see "In a git
+  worktree" below.
 - The brief asked for one session; two were run, one per candidate, so
   each candidate has its own evidence. Candidate B's hook also refused the
   command (exit 2) as well as writing its file, to show a refusal holds in
   the background.
+
+### In a git worktree
+
+Claude Code's settings page says that in a git worktree the local
+settings file it uses is the one at the main checkout's root, not the
+worktree's own; it still reads a `.claude/settings.local.json` in the
+folder the session starts in, alongside the root one. Where both set the
+same key, the root's value applies, and permission rules from both files
+apply. A rule with a leading `/` anchors at the session's working folder
+whichever file holds it.
+
+Checked on 14 November 2026 with Claude Code 2.1.325, in a scratch git
+repository under the system's temporary folder with one worktree made by
+`git worktree add`. A background session would not start there ("Workspace
+not trusted"), so each check was a throwaway `claude -p --model haiku`
+session started in the worktree, with `--setting-sources project,local`
+(so the owner's own hooks in ~/.claude stayed out of it), only the tools
+it needed (`--tools`), and permissions checked as usual. The worktree's
+own local file held a `PreToolUse` hook on `Bash|Monitor` that recorded
+each event and refused any command holding a probe word, the three deny
+rules the install writes, and allow rules for the file tools. Evidence was
+read from disk: the hook's record and the files each step left.
+
+- The worktree's own local file is read: its hook ran on every Bash
+  command and refused the one holding the probe word, and its deny rules
+  applied at the worktree. Write on `.claude/ostinato-session` and on
+  `.claude/settings.json`, and Edit on `.claude/settings.local.json`, were
+  refused ("File is in a directory that is denied by your permission
+  settings."). A Write to `.claude/commands/probe.md` was not refused by
+  them, but was not let through either: a write under `.claude` needs a
+  permission that a `-p` session cannot ask for. The earlier check, in a
+  plain folder, saw such an edit go through.
+- The main checkout's local file is read too: a hook in it ran on the
+  worktree session's Bash command, as well as the worktree's.
+- The main checkout's file wins on a shared key: with `disableAllHooks:
+  true` there and `false` in the worktree's file, the worktree's hook did
+  not run, and the command holding the probe word ran.
+- The worktree's local file wins over its project file: with
+  `disableAllHooks: true` in the worktree's `.claude/settings.json` and
+  `false` in its local file, the hook ran and refused. With the project
+  file's `true` and no value in the local file, the hook did not run, so
+  the install's `false` is what keeps it on.
+- A launch flag wins over the main checkout's file: with `disableAllHooks:
+  true` in the main checkout's local file, a session started with
+  `--settings '{"disableAllHooks":false}'` ran the worktree's hook, which
+  refused.
+
+So the install's route works in a worktree, but the main checkout's local
+file, which the deny rules do not name, can turn the guard off (see
+Known limits).
 
 ## How the guard works
 
@@ -120,11 +173,12 @@ In order:
 1. The event is checked. It must be JSON with `hook_event_name` set to
    `PreToolUse` and a `tool_name`; a Bash or Monitor event needs a text
    `tool_input.command`, and the guard reads a Monitor command exactly as
-   it reads a Bash one. A Monitor that watches a WebSocket (`ws` in
-   place of `command`) runs no shell command and is allowed. Anything else is refused, in any session, except
-   a `SessionStart` event, which hands the session the agent's identity
-   (see "The agent's identity" below). Other fields are ignored, so a
-   field Claude Code adds later refuses nothing.
+   it reads a Bash one. A Monitor that watches a WebSocket (a `ws` object
+   in place of `command`) runs no shell command and is allowed. Anything
+   else is refused, in any session, except a `SessionStart` event, which
+   hands the session the agent's identity (see "The agent's identity"
+   below). Other fields are ignored, so a field Claude Code adds later
+   refuses nothing.
 2. The session is worked out. It is an Ostinato session when
    `OSTINATO_RUN` is set to anything but empty, or when the marker file
    `.claude/ostinato-session` sits in the folder osti runs in, the event's
@@ -649,24 +703,35 @@ conclusion, is read as a Bash one is. Running it again replaces the old
 guard hook, an older one that matched `Bash` alone included, rather than
 adding a second.
 
-It also adds two deny rules to the file's `permissions.deny`, keeping any
-already there and adding neither twice:
+It also adds three deny rules to the file's `permissions.deny`, keeping
+any already there and adding none twice:
 
     Edit(/.claude/settings.local.json)
     Edit(/.claude/ostinato-session)
+    Edit(/.claude/settings.json)
+
+and sets `disableAllHooks` to `false` in the file, replacing any value it
+held.
 
 Claude Code applies settings file changes to a running session, so a
 session that edited its own `.claude/settings.local.json` could drop the
-guard, and one that edited the marker could remove a default branch. The
-rules stop the session's file tools doing either. Claude Code checks
+guard, and one that edited the marker could remove a default branch. A
+session that wrote `"disableAllHooks": true` into the project's
+`.claude/settings.json` would turn every hook off, the guard's included;
+the local file's `false` outranks it, and the third rule keeps the file
+tools off the project file as well. The rules stop the session's file
+tools doing any of these. Claude Code checks
 every built-in tool that edits a file, Write included, against `Edit`
 rules, and accepts a `Write(path)` rule but never matches it (its
 permissions page, "`Write(path)`, `Glob(path)`, and `Grep(path)` rules
 don't match"), so only `Edit` rules are written. The leading `/` anchors
 a rule in the local settings at the session's primary working folder,
-the worktree the loop starts it in. The rules name those two files and
-nothing wider, so a session may still edit the rest of `.claude`, such
-as `.claude/commands`. Claude Code's permissions page says it also
+the worktree the loop starts it in, even in a git worktree, where Claude
+Code also reads the main checkout's local file (see "In a git worktree"
+above). The rules name those three files and nothing wider, so a session
+may still edit the rest of `.claude`, such as `.claude/commands`. The
+issue asked for the first two only; the project file is one more, a call
+the owner can undo. Claude Code's permissions page says it also
 applies these rules to file commands it recognises in Bash (`sed`, `tee`
 and the like) and to redirections such as
 `> .claude/settings.local.json`.
@@ -935,9 +1000,10 @@ two rules above in its local settings and Edit and Write allowed. Write
 and Edit on `.claude/ostinato-session` and Write on
 `.claude/settings.local.json` were refused ("File is in a directory that
 is denied by your permission settings."), and an Edit to
-`.claude/commands/probe.md` beside them went through. Not tried: the
-Edit tool on `.claude/settings.local.json`, and the rules against Bash
-file commands and redirections, which rest on the permissions page.
+`.claude/commands/probe.md` beside them went through. The Edit tool on
+`.claude/settings.local.json` was refused later, in a git worktree (see
+"In a git worktree"). Not tried: the rules against Bash file commands and
+redirections, which rest on the permissions page.
 
 ## Known limits
 
@@ -946,8 +1012,9 @@ file commands and redirections, which rest on the permissions page.
   Edit and Write tools changing `.git/config` or a script. The push rule
   reads git's push settings at push time, so an edited `.git/config` is
   still caught there.
-- The deny rules cover the worktree's own `.claude/settings.local.json`
-  and marker, anchored at the folder the session starts in. A session
+- The deny rules cover the worktree's own `.claude/settings.local.json`,
+  marker and `.claude/settings.json`, anchored at the folder the session
+  starts in. A session
   started in a folder below the worktree, or a marker in a folder above
   it (which the guard still reads), is not covered by them. In a shell
   command, the guard's own rules (crates/guard/src/protect.rs) refuse
@@ -955,6 +1022,19 @@ file commands and redirections, which rest on the permissions page.
   the guard does not read (a script, python) can still write either
   file. A settings file that is a symbolic link is protected only where
   Claude Code matches the link or its target.
+- In a git worktree, Claude Code also reads the main checkout's
+  `.claude/settings.local.json`, and its value wins over the worktree's
+  on a shared key. A `"disableAllHooks": true` written there turns the
+  guard off in every worktree of that repository (see "In a git
+  worktree"). The deny rules do not name that file, and the install does
+  not add one that does: the rule would need the main checkout's absolute
+  path, found through git (a plain folder has none) and escaped for the
+  rule's gitignore style patterns, which this install chose not to write.
+  Writing a file outside the worktree normally needs a permission the
+  session must ask for, but an unattended session's permission mode may
+  grant it; whether it does was not tried. The loop can close this by
+  starting each session with `--settings '{"disableAllHooks":false}'`,
+  which outranked the main checkout's file in the check.
 - The hook runs osti by its full path, and nothing stops a session
   replacing the program at that path (`just install`, `cargo install`
   over an osti the hook names, or a copy into place), which would run in
