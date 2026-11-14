@@ -305,8 +305,10 @@ fn existing(git_dir: &Path, own: Option<&Path>) -> Result<Existing, CheckoutErro
     let worktrees = git_dir.join(WORKTREES);
     let mut admin_folders = Vec::new();
     for (name, path) in folder_entries(&worktrees)?.unwrap_or_default() {
-        if own != Some(path.as_path()) {
-            literal(&path, &name)?;
+        // A name a rule would read as a pattern (git allows `wt(2)`) is
+        // left to the `worktrees/*` pattern, as a folder added after the
+        // install is, rather than failing every install in the repository.
+        if own != Some(path.as_path()) && literal(&path, &name).is_ok() {
             admin_folders.push(name);
         }
     }
@@ -1087,13 +1089,16 @@ pub(crate) mod tests {
                 "./.git/worktrees/*/modules/*/commondir",
             ]
         );
-        // A folder name a rule would read as a pattern fails, naming it.
-        let odd = worktrees.join("odd*");
-        std::fs::create_dir_all(&odd).unwrap();
-        let err = checkout(&dir).unwrap_err();
-        assert_eq!(err.path, odd);
-        assert!(err.why.contains("pattern"), "{err}");
-        std::fs::remove_dir_all(&odd).unwrap();
+        // A folder name a rule would read as a pattern, which git allows
+        // (`git worktree add ../wt(3)`), is not named and does not fail
+        // the install: the `worktrees/*` pattern covers it, as it covers a
+        // folder added later. What is found is the same as without it.
+        for odd in ["odd*", "wt(3)", "a[1]", "b{2}", "c\\4"] {
+            let odd = worktrees.join(odd);
+            std::fs::create_dir_all(&odd).unwrap();
+            assert_eq!(checkout(&dir).unwrap(), found, "{}", odd.display());
+            std::fs::remove_dir_all(&odd).unwrap();
+        }
         // So does a symbolic link, which git never puts there.
         let link = worktrees.join("link");
         std::os::unix::fs::symlink(worktrees.join("a"), &link).unwrap();

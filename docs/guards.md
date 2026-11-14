@@ -1255,8 +1255,8 @@ sets `"blockWritesOutsideWorkingDirectories": true`.
   that has no `commondir` and no `HEAD` file (so is no git folder), and
   a `worktrees` or `modules` folder, or a folder looked through under
   `modules`, that is a symbolic link, cannot be listed, or holds a
-  symbolic link to a folder, an admin folder or submodule git folder
-  whose path holds such a character, and a folder more than 32 folders
+  symbolic link to a folder, a submodule git folder whose path holds
+  such a character, and a folder more than 32 folders
   below a `modules` folder, each fail the install, since skipping the
   entries would leave the way open. The message names the file or folder
   at fault, once: the `.git` file for a fault in it, `commondir` for a
@@ -1496,7 +1496,10 @@ after.
   the same shape, not in a plain checkout, which would not start. The
   owner's next git command in that other worktree would then read the
   config the session chose. Admin folders there at install time are
-  named as well, which closes it for them. A linked worktree is not open
+  named as well, which closes it for them, except one whose name holds
+  a pattern character (git allows `git worktree add ../wt(3)`): that
+  one is left to the pattern rather than failing every install in the
+  repository. A linked worktree is not open
   to this: Claude Code already refuses its commands any write in other
   admin folders.
 - A submodule git folder made after the install has only the one level
@@ -1541,6 +1544,15 @@ after.
   Code refuses writes under `worktrees` anyway, so this costs them
   nothing. Inferred from the probes above, not run. Run them outside the
   session.
+- Commands that write the repository's `config` fail to save it inside
+  the session, whether by this install's entries or Claude Code's own:
+  `git push -u`, `git switch -c <branch> --track`, `git remote add` and
+  a local `git config`. Some say so and still exit 0: `git push -u`
+  printed "could not write config file" and "set up to track", then the
+  next bare `git push` failed with "has no upstream branch". A loop
+  pushes with the branch named (`git push origin <branch>`) rather than
+  relying on upstream tracking. Shown by the second reviewer with the
+  config file locked by hand, not in a live session.
 - `git submodule add`, `update --init`, `sync` and `deinit` fail inside
   the session, in a plain checkout and in a linked worktree: each writes
   a submodule git folder's `config`, which the `modules` patterns deny
