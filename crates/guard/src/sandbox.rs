@@ -4,6 +4,8 @@
 //! owner's GitHub login, SSH keys or Keychain (docs/guards.md, "The
 //! sandbox"; issue #18).
 
+use std::path::{Path, PathBuf};
+
 use crate::json::{Json, entry};
 
 /// The sandbox's switches, set to these values by every install, whatever
@@ -69,13 +71,100 @@ pub const ALLOWED_DOMAINS: [&str; 5] = [
 /// it (docs/guards.md, "Why the token is written down").
 pub const SESSION_ENV: &str = "~/.claude/session-env";
 
-/// The sandbox paths of the files the install protects, relative to the
-/// worktree: a leading `./` anchors a sandbox path in the local settings
-/// at the session's working folder.
-pub fn deny_write() -> impl Iterator<Item = String> {
-    crate::install::PROTECTED
+/// The files in a linked worktree's admin folder (`<common git
+/// dir>/worktrees/<name>`) that say where the repository is and what config
+/// git reads there. A sandboxed command that rewrote one could point git
+/// at a config holding `core.fsmonitor`, which the owner's next git
+/// command in the worktree runs outside the sandbox. The rest of the
+/// admin folder (HEAD, the index, logs) stays writable, or commits fail.
+pub const ADMIN_FILES: [&str; 3] = ["commondir", "gitdir", "config.worktree"];
+
+/// The admin folder of the linked git worktree at `worktree`, read from its
+/// `.git` file (`gitdir: <path>`, relative to the worktree when not
+/// absolute) and resolved to its real path, since the sandbox matches real
+/// paths. `None` when `.git` is no file: a plain checkout, whose `.git`
+/// folder must stay writable for commits, or no repository at all.
+///
+/// # Errors
+///
+/// A message when `.git` is a file that cannot be read, does not name a
+/// folder, or names one that is not there: a silent skip would leave the
+/// files open.
+pub fn worktree_admin(worktree: &Path) -> Result<Option<PathBuf>, String> {
+    let dot_git = worktree.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Ok(meta) if meta.is_file() => {}
+        _ => return Ok(None),
+    }
+    let text = std::fs::read_to_string(&dot_git)
+        .map_err(|err| format!("could not read {}: {err}", dot_git.display()))?;
+    let named = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "{} is a file that does not start with a gitdir: line, so the \
+                 worktree's git files could not be protected",
+                dot_git.display()
+            )
+        })?;
+    let admin = worktree.join(named);
+    let real = std::fs::canonicalize(&admin).map_err(|err| {
+        format!(
+            "{} names {}, which could not be found ({err}), so the worktree's \
+             git files could not be protected",
+            dot_git.display(),
+            admin.display()
+        )
+    })?;
+    if !real.is_dir() {
+        return Err(format!(
+            "{} names {}, which is not a folder, so the worktree's git files \
+             could not be protected",
+            dot_git.display(),
+            real.display()
+        ));
+    }
+    Ok(Some(real))
+}
+
+/// The sandbox paths a sandboxed command may not write: the files the
+/// install protects, relative to the worktree (a leading `./` anchors a
+/// sandbox path in the local settings at the session's working folder);
+/// then, in a linked worktree whose admin folder is `admin`, its `.git`
+/// file and the [`ADMIN_FILES`] there, by absolute path (a leading `/` is
+/// the root of the disk in a sandbox path).
+pub fn deny_write(admin: Option<&Path>) -> impl Iterator<Item = String> {
+    let protected = crate::install::PROTECTED
         .iter()
-        .map(|path| format!("./{path}"))
+        .map(|path| format!("./{path}"));
+    let linked = admin.into_iter().flat_map(|admin| {
+        std::iter::once("./.git".to_owned()).chain(
+            ADMIN_FILES
+                .iter()
+                .map(move |file| admin.join(file).to_string_lossy().into_owned()),
+        )
+    });
+    protected.chain(linked)
+}
+
+/// The `Edit` deny rules matching the linked worktree entries of
+/// [`deny_write`], for the file tools, which run outside the sandbox: the
+/// worktree's `.git` file (a leading `/` anchors a permission rule at the
+/// session's working folder) and the [`ADMIN_FILES`] in `admin` by
+/// absolute path (`//` in a permission rule). None outside a linked
+/// worktree.
+pub fn git_edit_rules(admin: Option<&Path>) -> impl Iterator<Item = String> {
+    admin.into_iter().flat_map(|admin| {
+        std::iter::once("Edit(/.git)".to_owned()).chain(
+            ADMIN_FILES
+                .iter()
+                .map(move |file| format!("Edit(/{})", admin.join(file).to_string_lossy())),
+        )
+    })
 }
 
 /// The deny rules for the file tools, which run outside the sandbox: a
@@ -99,17 +188,18 @@ pub fn file_tool_deny_rules() -> impl Iterator<Item = String> {
 /// Puts the sandbox block into `settings`: each of [`SWITCHES`] and the
 /// strict allowlist set to its value, and each list entry added where the
 /// list lacks it, keeping every entry a project added and the order of
-/// every key. The work is done on a copy, so a block of an odd shape
-/// leaves `settings` as it was.
-pub fn add_sandbox(settings: &mut Json) -> Result<(), String> {
+/// every key. `admin` is the worktree's admin folder when it is a linked
+/// git worktree ([`worktree_admin`]). The work is done on a copy, so a
+/// block of an odd shape leaves `settings` as it was.
+pub fn add_sandbox(settings: &mut Json, admin: Option<&Path>) -> Result<(), String> {
     let mut copy = settings.clone();
-    fill(&mut copy)?;
+    fill(&mut copy, admin)?;
     *settings = copy;
     Ok(())
 }
 
 /// [`add_sandbox`]'s work, which may stop part way.
-fn fill(settings: &mut Json) -> Result<(), String> {
+fn fill(settings: &mut Json, admin: Option<&Path>) -> Result<(), String> {
     let Json::Object(root) = settings else {
         return Err("does not hold a JSON object; left as it is".to_owned());
     };
@@ -124,7 +214,12 @@ fn fill(settings: &mut Json) -> Result<(), String> {
     add_all(filesystem, "denyRead", "sandbox.filesystem", paths)?;
     let paths = ALLOW_WRITE.iter().map(|path| (*path).to_owned());
     add_all(filesystem, "allowWrite", "sandbox.filesystem", paths)?;
-    add_all(filesystem, "denyWrite", "sandbox.filesystem", deny_write())?;
+    add_all(
+        filesystem,
+        "denyWrite",
+        "sandbox.filesystem",
+        deny_write(admin),
+    )?;
     let network = object(sandbox, "network", "sandbox.network")?;
     let hosts = ALLOWED_DOMAINS.iter().map(|host| (*host).to_owned());
     add_all(network, "allowedDomains", "sandbox.network", hosts)?;
@@ -186,7 +281,7 @@ mod tests {
     #[test]
     fn writes_every_setting_into_an_empty_file() {
         let mut settings = j(json!({}));
-        add_sandbox(&mut settings).unwrap();
+        add_sandbox(&mut settings, None).unwrap();
         assert_eq!(
             sandbox_of(&settings),
             json!({
@@ -234,7 +329,7 @@ mod tests {
             "enableWeakerNetworkIsolation": false,
             "network": { "strictAllowlist": false }
         } }));
-        add_sandbox(&mut settings).unwrap();
+        add_sandbox(&mut settings, None).unwrap();
         let sandbox = sandbox_of(&settings);
         for (key, value) in SWITCHES {
             assert_eq!(sandbox[key], value, "{key}");
@@ -256,9 +351,9 @@ mod tests {
                 "allowMachLookup": ["com.apple.CoreSimulator.CoreSimulatorService"]
             }
         } }));
-        add_sandbox(&mut settings).unwrap();
+        add_sandbox(&mut settings, None).unwrap();
         let once = settings.clone();
-        add_sandbox(&mut settings).unwrap();
+        add_sandbox(&mut settings, None).unwrap();
         assert_eq!(settings, once);
         let sandbox = sandbox_of(&settings);
         // A project's own entries stay, first, in their order.
@@ -295,7 +390,7 @@ mod tests {
             r#"{"model":"opus","sandbox":{"network":{"allowedDomains":[]},"z":1,"enabled":false}}"#,
         )
         .unwrap();
-        add_sandbox(&mut settings).unwrap();
+        add_sandbox(&mut settings, None).unwrap();
         let text = serde_json::to_string(&settings).unwrap();
         assert!(
             text.starts_with(r#"{"model":"opus","sandbox":{"network":{"allowedDomains":["#),
@@ -318,7 +413,7 @@ mod tests {
             json!({ "sandbox": { "enabled": false, "network": { "allowedDomains": "github.com" } } }),
         ] {
             let mut settings = j(bad.clone());
-            assert!(add_sandbox(&mut settings).is_err(), "{bad}");
+            assert!(add_sandbox(&mut settings, None).is_err(), "{bad}");
             assert_eq!(settings, j(bad));
         }
     }
@@ -345,6 +440,93 @@ mod tests {
                 .iter()
                 .all(|rule| rule.starts_with("Read(~/"))
         );
+    }
+
+    /// A fresh scratch folder for one test, by its real path.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("osti-sandbox-{}-{name}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn deny_write_of(settings: &Json) -> Vec<String> {
+        sandbox_of(settings)["filesystem"]["denyWrite"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_linked_worktree_denies_its_git_file_and_the_admin_files_only() {
+        let dir = scratch("linked");
+        let admin = dir.join("main/.git/worktrees/wt");
+        std::fs::create_dir_all(&admin).unwrap();
+        let worktree = dir.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        // Relative, as `git worktree add --relative-paths` writes it.
+        std::fs::write(worktree.join(".git"), "gitdir: ../main/.git/worktrees/wt\n").unwrap();
+        let found = worktree_admin(&worktree).unwrap().unwrap();
+        assert_eq!(found, admin);
+        let mut settings = j(json!({}));
+        add_sandbox(&mut settings, Some(&found)).unwrap();
+        add_sandbox(&mut settings, Some(&found)).unwrap();
+        let admin_text = admin.to_string_lossy();
+        assert_eq!(
+            deny_write_of(&settings),
+            [
+                "./.claude/settings.local.json".to_owned(),
+                "./.claude/ostinato-session".to_owned(),
+                "./.claude/settings.json".to_owned(),
+                "./.git".to_owned(),
+                format!("{admin_text}/commondir"),
+                format!("{admin_text}/gitdir"),
+                format!("{admin_text}/config.worktree"),
+            ]
+        );
+        // Never the admin folder itself, which holds HEAD and the index
+        // that a commit writes.
+        assert!(!deny_write_of(&settings).contains(&admin_text.into_owned()));
+        // An absolute gitdir line is read the same.
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        assert_eq!(worktree_admin(&worktree).unwrap(), Some(admin));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_plain_checkout_or_no_repository_keeps_git_writable() {
+        let dir = scratch("plain");
+        assert_eq!(worktree_admin(&dir).unwrap(), None);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert_eq!(worktree_admin(&dir).unwrap(), None);
+        let mut settings = j(json!({}));
+        add_sandbox(&mut settings, None).unwrap();
+        // A `.git` folder must stay writable, or commits fail.
+        assert!(!deny_write_of(&settings).iter().any(|p| p.contains(".git")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_git_file_that_names_nothing_usable_fails() {
+        let dir = scratch("bad-git-file");
+        for text in [
+            "not a gitdir line\n",
+            "gitdir:\n",
+            "gitdir: ./missing\n",
+            "gitdir: ./a-file\n",
+        ] {
+            std::fs::write(dir.join("a-file"), "").unwrap();
+            std::fs::write(dir.join(".git"), text).unwrap();
+            let err = worktree_admin(&dir).unwrap_err();
+            assert!(err.contains("could not be protected"), "{text}: {err}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

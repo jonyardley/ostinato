@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::identity::{Agent, HOOK_TAIL, HOOK_TIMEOUT_SECS, shell_quote};
 use crate::json::{Json, entry};
-use crate::sandbox::{add_sandbox, file_tool_deny_rules};
+use crate::sandbox::{add_sandbox, file_tool_deny_rules, git_edit_rules, worktree_admin};
 use crate::{GuardError, MARKER};
 
 /// What every guard hook command ends with, so a reinstall can find the
@@ -61,11 +61,13 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
         Agent::Account(identity) => Some(identity.hook_command(osti)),
         Agent::None => None,
     };
+    let dot_git = worktree.join(".git");
+    let admin = worktree_admin(worktree).map_err(|why| settings_err(&dot_git, why))?;
     add_hook(&mut settings, &hook_command(osti)).map_err(|why| settings_err(&file, why))?;
-    add_deny_rules(&mut settings).map_err(|why| settings_err(&file, why))?;
+    add_permissions(&mut settings, admin.as_deref()).map_err(|why| settings_err(&file, why))?;
     keep_hooks_on(&mut settings).map_err(|why| settings_err(&file, why))?;
     set_identity_hook(&mut settings, start.as_deref()).map_err(|why| settings_err(&file, why))?;
-    add_sandbox(&mut settings).map_err(|why| settings_err(&file, why))?;
+    add_sandbox(&mut settings, admin.as_deref()).map_err(|why| settings_err(&file, why))?;
 
     let folder = target.parent().unwrap_or(&dir);
     fs::create_dir_all(folder).map_err(|err| settings_err(folder, err.to_string()))?;
@@ -156,10 +158,18 @@ fn add_hook(settings: &mut Json, command: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Adds each of [`deny_rules`] that `settings` does not already hold to
-/// the end of `permissions.deny`, leaving every other rule, and the order
-/// of every key, alone.
-fn add_deny_rules(settings: &mut Json) -> Result<(), String> {
+/// The permissions key that makes the Write, Edit and `NotebookEdit` tools
+/// refuse paths outside the session's working folders, whatever the
+/// permission mode. A `true` in any settings file applies, so no other file
+/// can lift it.
+pub const BLOCK_WRITES_OUTSIDE: &str = "blockWritesOutsideWorkingDirectories";
+
+/// Adds each of [`deny_rules`], then each of the linked worktree's
+/// [`git_edit_rules`] for the admin folder `admin`, that `settings` does
+/// not already hold to the end of `permissions.deny`, and sets
+/// [`BLOCK_WRITES_OUTSIDE`] to true, leaving every other rule, and the
+/// order of every key, alone.
+fn add_permissions(settings: &mut Json, admin: Option<&Path>) -> Result<(), String> {
     let Json::Object(root) = settings else {
         return Err("does not hold a JSON object; left as it is".to_owned());
     };
@@ -170,10 +180,13 @@ fn add_deny_rules(settings: &mut Json) -> Result<(), String> {
     let Some(Json::Array(deny)) = entry(permissions, "deny", || Json::Array(Vec::new())) else {
         return Err("has a permissions.deny that is not a list; left as it is".to_owned());
     };
-    for rule in deny_rules() {
+    for rule in deny_rules().chain(git_edit_rules(admin)) {
         if !deny.iter().any(|have| have.as_str() == Some(rule.as_str())) {
             deny.push(Json::String(rule));
         }
+    }
+    if let Some(value) = entry(permissions, BLOCK_WRITES_OUTSIDE, || Json::Bool(true)) {
+        *value = Json::Bool(true);
     }
     Ok(())
 }
@@ -303,8 +316,8 @@ mod tests {
                 "deny": ["Read(./.env)", "Edit(/.claude/ostinato-session)"]
             }
         }));
-        add_deny_rules(&mut settings).unwrap();
-        add_deny_rules(&mut settings).unwrap();
+        add_permissions(&mut settings, None).unwrap();
+        add_permissions(&mut settings, None).unwrap();
         let mut want = vec![
             "Read(./.env)".to_owned(),
             "Edit(/.claude/ostinato-session)".to_owned(),
@@ -314,13 +327,20 @@ mod tests {
         want.extend(file_tool_deny_rules());
         assert_eq!(
             serde_json::to_value(&settings).unwrap(),
-            json!({ "permissions": { "allow": ["Bash(ls)"], "deny": want } })
+            json!({ "permissions": {
+                "allow": ["Bash(ls)"],
+                "deny": want,
+                "blockWritesOutsideWorkingDirectories": true
+            } })
         );
         let mut bare = j(json!({}));
-        add_deny_rules(&mut bare).unwrap();
+        add_permissions(&mut bare, None).unwrap();
         assert_eq!(
             serde_json::to_value(&bare).unwrap(),
-            json!({ "permissions": { "deny": deny_rules().collect::<Vec<_>>() } })
+            json!({ "permissions": {
+                "deny": deny_rules().collect::<Vec<_>>(),
+                "blockWritesOutsideWorkingDirectories": true
+            } })
         );
         // Only the three files, nothing wider: the rest of .claude, such as
         // .claude/commands, stays editable. The rules are built from the
@@ -348,9 +368,53 @@ mod tests {
             json!({ "permissions": { "deny": "Edit(x)" } }),
         ] {
             let mut settings = j(bad.clone());
-            assert!(add_deny_rules(&mut settings).is_err(), "{bad}");
+            assert!(add_permissions(&mut settings, None).is_err(), "{bad}");
             assert_eq!(settings, j(bad));
         }
+    }
+
+    #[test]
+    fn writes_outside_the_worktree_are_blocked_whatever_the_file_held() {
+        for have in ["false", "null", r#""no""#, "true"] {
+            let mut settings: Json = serde_json::from_str(&format!(
+                r#"{{"permissions":{{"blockWritesOutsideWorkingDirectories":{have},"deny":[]}}}}"#
+            ))
+            .unwrap();
+            add_permissions(&mut settings, None).unwrap();
+            let value = serde_json::to_value(&settings).unwrap();
+            assert_eq!(
+                value["permissions"][BLOCK_WRITES_OUTSIDE],
+                json!(true),
+                "{have}"
+            );
+            // Set where it stands, before the deny list.
+            let text = serde_json::to_string(&settings).unwrap();
+            assert!(
+                text.starts_with(
+                    r#"{"permissions":{"blockWritesOutsideWorkingDirectories":true,"deny":["#
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_linked_worktree_also_denies_the_file_tools_its_git_files() {
+        let admin = Path::new("/repo/.git/worktrees/wt");
+        let mut settings = j(json!({}));
+        add_permissions(&mut settings, Some(admin)).unwrap();
+        add_permissions(&mut settings, Some(admin)).unwrap();
+        let mut want: Vec<String> = deny_rules().collect();
+        want.extend([
+            "Edit(/.git)".to_owned(),
+            "Edit(//repo/.git/worktrees/wt/commondir)".to_owned(),
+            "Edit(//repo/.git/worktrees/wt/gitdir)".to_owned(),
+            "Edit(//repo/.git/worktrees/wt/config.worktree)".to_owned(),
+        ]);
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["permissions"]["deny"],
+            json!(want)
+        );
     }
 
     #[test]

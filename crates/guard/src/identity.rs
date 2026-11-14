@@ -321,7 +321,8 @@ impl Identity {
 struct Token(String);
 
 /// The lines written before the token is read, safe on their own: the
-/// placeholder token; gh's config folder pointed at the empty
+/// placeholder token; the other token variables gh reads
+/// ([`INHERITED_TOKENS`]) unset; gh's config folder pointed at the empty
 /// `gh_config`, so gh never reads the owner's login; an empty credential
 /// helper, which clears every
 /// helper before it (macOS's own `osxkeychain` among them); git's SSH
@@ -338,6 +339,7 @@ fn safe_lines(gh_config: &Path) -> Vec<String> {
     vec![
         "# osti guard: the agent's GitHub identity (docs/guards.md)".to_owned(),
         format!("export GH_TOKEN={NO_TOKEN}"),
+        format!("unset {}", INHERITED_TOKENS.join(" ")),
         format!(
             "export GH_CONFIG_DIR={}",
             shell_quote(&gh_config.to_string_lossy())
@@ -357,6 +359,17 @@ fn safe_lines(gh_config: &Path) -> Vec<String> {
         format!("export GIT_CONFIG_COUNT=$(({SLOT} + 3))"),
     ]
 }
+
+/// Token variables gh reads besides `GH_TOKEN` that the launcher may have
+/// left in the environment: `GITHUB_TOKEN`, which gh uses for github.com
+/// when `GH_TOKEN` is unset, and the two it uses for an enterprise host.
+/// The safe lines unset them, so no command reaches a token of the
+/// owner's that way.
+const INHERITED_TOKENS: [&str; 3] = [
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
 
 /// What git says when a session tries SSH, which would sign in with the
 /// owner's SSH key rather than the agent's token.
@@ -418,6 +431,16 @@ fn session_start_within(
     get: impl Fn(&str) -> Option<OsString>,
     wait: Duration,
 ) -> Result<(), GuardError> {
+    session_start_with(get, wait, make_private)
+}
+
+/// [`session_start_within`], making the env file private with `private`,
+/// which the tests replace with one that fails.
+fn session_start_with(
+    get: impl Fn(&str) -> Option<OsString>,
+    wait: Duration,
+    private: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), GuardError> {
     let env_file = get("CLAUDE_ENV_FILE")
         .filter(|f| !f.is_empty())
         .map(PathBuf::from)
@@ -465,7 +488,7 @@ fn session_start_within(
     };
     // The file may be world readable as Claude Code makes it; the token
     // goes in only once nobody else can read it.
-    if let Err(err) = make_private(&env_file) {
+    if let Err(err) = private(&env_file) {
         return refuse(format!(
             "could not make {} readable by its owner alone ({err}), so the \
              agent's token was not written there",
@@ -707,6 +730,32 @@ mod tests {
     }
 
     #[test]
+    fn the_safe_lines_clear_token_variables_the_launcher_left() {
+        let lines = safe_lines(Path::new("/s/osti-gh-config")).join("\n");
+        let script = format!(
+            "{lines}\nfor v in GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; do \
+             eval \"[ -z \\\"\\${{$v+set}}\\\" ] || echo still:$v\"; done\necho \"gh:$GH_TOKEN\""
+        );
+        for shell in ["sh", "zsh"] {
+            let Ok(out) = Command::new(shell)
+                .arg("-c")
+                .arg(&script)
+                .env("GITHUB_TOKEN", "owner-a")
+                .env("GH_ENTERPRISE_TOKEN", "owner-b")
+                .env("GITHUB_ENTERPRISE_TOKEN", "owner-c")
+                .output()
+            else {
+                // zsh is not on every CI machine; sh always is.
+                assert_ne!(shell, "sh");
+                continue;
+            };
+            assert!(out.status.success(), "{shell}");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(said.trim(), format!("gh:{NO_TOKEN}"), "{shell}: {said}");
+        }
+    }
+
+    #[test]
     fn a_keychain_that_never_answers_counts_as_failed_in_time() {
         let dir = scratch("hang");
         let security = stand_in(&dir, "exec sleep 30");
@@ -803,8 +852,46 @@ mod tests {
 
     #[test]
     fn an_env_file_that_cannot_be_made_private_refuses_and_writes_no_token() {
+        // Every step before it works, the token among them; only making
+        // the file private fails, so this is the refusal that runs.
+        let dir = scratch("not-private");
+        let security = stand_in(&dir, "echo stand-in-token");
+        let env_file = dir.join("env.sh");
+        let pairs = [
+            (SERVICE_VAR, "svc"),
+            (ACCOUNT_VAR, "bot"),
+            (EMAIL_VAR, "b@x"),
+            (SECURITY_VAR, security.to_str().unwrap()),
+            ("CLAUDE_ENV_FILE", env_file.to_str().unwrap()),
+        ];
+        let tried = std::cell::Cell::new(false);
+        let err = session_start_with(env(&pairs), Duration::from_secs(10), |file| {
+            assert_eq!(file, env_file);
+            tried.set(true);
+            Err(std::io::Error::other("stand-in refusal"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(tried.get());
+        assert!(
+            err.contains("readable by its owner alone (stand-in refusal)")
+                && err.contains("token was not written")
+                && err.contains("refused"),
+            "{err}"
+        );
+        let text = std::fs::read_to_string(&env_file).unwrap();
+        let safe = text.find("GIT_CONFIG_VALUE_$osti_guard_slot=").unwrap();
+        let refused = text.find("no agent GitHub identity").unwrap();
+        assert!(safe < refused, "{text}");
+        assert!(text.contains("stand-in refusal"), "{text}");
+        assert!(!text.contains("stand-in-token"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn make_private_refuses_a_folder_and_a_folder_env_file_fails_the_start() {
         // A folder where the env file should be: chmod works on it but it
-        // is not a plain file, so the token is never written.
+        // is not a plain file, so make_private refuses it.
         let dir = scratch("not-a-file");
         let folder = dir.join("folder");
         std::fs::create_dir_all(&folder).unwrap();
@@ -812,8 +899,8 @@ mod tests {
         let file = dir.join("env.sh");
         std::fs::write(&file, "").unwrap();
         make_private(&file).unwrap();
-        // With a stand-in that reaches the token, then an env file that is
-        // a folder: the start refuses before the token is written anywhere.
+        // A start whose env file is a folder fails at its first write,
+        // before the token is read, and writes the token nowhere.
         let security = stand_in(&dir, "echo stand-in-token");
         let env_dir = dir.join("env-dir");
         std::fs::create_dir_all(&env_dir).unwrap();

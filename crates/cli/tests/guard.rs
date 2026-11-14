@@ -650,6 +650,106 @@ fn install_turns_the_sandbox_on_and_protects_its_settings() -> TestResult {
 }
 
 #[test]
+fn install_blocks_the_file_tools_writing_outside_the_worktree() -> TestResult {
+    let dir = scratch("block-writes")?;
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    std::fs::write(
+        dir.join(".claude/settings.local.json"),
+        r#"{"permissions":{"blockWritesOutsideWorkingDirectories":false}}"#,
+    )?;
+    let settings = install_plain(&dir)?;
+    assert_eq!(
+        settings["permissions"]["blockWritesOutsideWorkingDirectories"],
+        true
+    );
+    // The read block is left to Jon (docs/guards.md): it would make the
+    // repository's allowRead and allowWrite entries stop counting.
+    assert!(
+        settings["permissions"]
+            .get("blockReadsOutsideWorkingDirectories")
+            .is_none()
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_in_a_linked_worktree_protects_its_git_files() -> TestResult {
+    let dir = scratch("linked-worktree")?;
+    let main = dir.join("main");
+    std::fs::create_dir_all(&main)?;
+    git(&main, &["init", "-q"])?;
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "start",
+        ],
+    )?;
+    let wt = dir.join("wt");
+    git(
+        &main,
+        &["worktree", "add", "-q", &wt.to_string_lossy(), "-b", "wt"],
+    )?;
+    let admin = main.join(".git/worktrees/wt").canonicalize()?;
+    let admin = admin.to_string_lossy();
+    let settings = install_plain(&wt)?;
+    let mut want = sandbox_block()["filesystem"]["denyWrite"].clone();
+    if let Some(list) = want.as_array_mut() {
+        list.push("./.git".into());
+        for file in ["commondir", "gitdir", "config.worktree"] {
+            list.push(format!("{admin}/{file}").into());
+        }
+    }
+    assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], want);
+    let deny = settings["permissions"]["deny"]
+        .as_array()
+        .ok_or("no deny list")?;
+    let mut rules = deny_rules().as_array().ok_or("no rules")?.clone();
+    rules.push("Edit(/.git)".into());
+    for file in ["commondir", "gitdir", "config.worktree"] {
+        rules.push(format!("Edit(/{admin}/{file})").into());
+    }
+    assert_eq!(deny, &rules);
+
+    // A plain checkout: its .git folder stays writable, for commits.
+    let settings = install_plain(&main)?;
+    assert_eq!(
+        settings["sandbox"]["filesystem"]["denyWrite"],
+        sandbox_block()["filesystem"]["denyWrite"]
+    );
+    assert_eq!(settings["permissions"]["deny"], deny_rules());
+
+    // A .git file that names no folder fails the install, which writes
+    // nothing.
+    let lost = dir.join("lost");
+    std::fs::create_dir_all(&lost)?;
+    std::fs::write(lost.join(".git"), "gitdir: ./nowhere\n")?;
+    let out = osti(
+        &["guard", "install", "--worktree", &lost.to_string_lossy()],
+        "",
+        &lost,
+        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+    )?;
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("could not be protected"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!lost.join(".claude/settings.local.json").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
 fn install_sets_the_switches_and_keeps_a_projects_sandbox_entries() -> TestResult {
     let dir = scratch("sandbox-merge")?;
     std::fs::create_dir_all(dir.join(".claude"))?;
