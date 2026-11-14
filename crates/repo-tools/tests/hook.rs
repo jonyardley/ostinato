@@ -6,7 +6,7 @@
 //! Helpers return a `Result` and the tests use `?`, as CLAUDE.md asks.
 
 use std::error::Error;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -56,11 +56,18 @@ fn feed_with_gh_repo(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    child
+    let written = child
         .stdin
         .take()
         .ok_or("no standard input")?
-        .write_all(stdin.as_bytes())?;
+        .write_all(stdin.as_bytes());
+    // The tool may exit before reading its input (a bad subcommand, say),
+    // closing the pipe; its exit code is what the tests check, so that is
+    // not an error.
+    match written {
+        Err(err) if err.kind() != ErrorKind::BrokenPipe => return Err(err.into()),
+        _ => {}
+    }
     Ok(child.wait_with_output()?)
 }
 
