@@ -66,6 +66,9 @@ pub(crate) fn runs<'a>(lines: impl IntoIterator<Item = (usize, &'a Line)>) -> Ve
         let latest = runs.iter().rposition(|run| run.run == line.run);
         match &line.event {
             Event::RunStarted { project, .. } => {
+                // One run at a time per project: a run still going when
+                // another starts is closed here, and shows as closed until
+                // its own `run_ended` comes.
                 for earlier in &mut runs {
                     if earlier.end == RunEnd::Running
                         && earlier.project.eq_ignore_ascii_case(project)

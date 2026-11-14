@@ -4,10 +4,12 @@
 //! Prints one line per problem, then a note for each run that never ended,
 //! then a summary. Lines readers skip (an unknown event, a newer version, a
 //! torn line) are listed as notes but do not fail the check. A run with no
-//! `run_ended` that a later `run_started` closed is listed as never closed,
+//! `run_ended` that a later `run_started` closed is listed as never ended,
 //! and the newest run with no `run_ended` as still running; neither fails
 //! the check, since lines are only ever appended and a crashed run could
-//! never be put right. Exits 0 when no line breaks the format, 1 when one
+//! never be put right. When readers could not read a line after a run
+//! started (a malformed or torn line), that run's note says it may be
+//! wrong and names the line, since the line may have been its end. Exits 0 when no line breaks the format, 1 when one
 //! does, and 1 with an error when the file cannot be read. When whatever
 //! reads the output stops early (`osti check ... | head -1`), the rest is
 //! dropped quietly and the exit code is still the check's.
@@ -81,6 +83,9 @@ fn describe(path: &Path, report: &CheckReport) -> Vec<String> {
     out.extend(report.runs.iter().filter_map(|run| {
         let name = &run.run;
         let note = match &run.end {
+            RunEnd::Closed { line, by, .. } if by == name => format!(
+                "run {name:?} never ended: closed when run {by:?} started again at line {line}, outcome unknown"
+            ),
             RunEnd::Closed { line, by, .. } => format!(
                 "run {name:?} never ended: closed by run {by:?} starting at line {line}, outcome unknown"
             ),
@@ -89,7 +94,15 @@ fn describe(path: &Path, report: &CheckReport) -> Vec<String> {
             ),
             _ => return None,
         };
-        Some(format!("{shown}:{}: {note}", run.line))
+        let unread: Vec<usize> = report
+            .unread
+            .iter()
+            .copied()
+            .filter(|line| *line > run.line)
+            .collect();
+        let caveat = list(&unread)
+            .map_or_default(|lines| format!("; this may be wrong, since {lines} could not be read"));
+        Some(format!("{shown}:{}: {note}{caveat}", run.line))
     }));
     let problems = match report.problems.len() {
         0 => "no problems".to_owned(),
@@ -105,4 +118,24 @@ fn describe(path: &Path, report: &CheckReport) -> Vec<String> {
         ostinato_record::VERSION
     ));
     out
+}
+
+/// Line numbers in words: `line 4`, `lines 4 and 9`, `lines 4, 9 and 12`,
+/// or, past three, the first three and how many more. None when there are
+/// none.
+fn list(lines: &[usize]) -> Option<String> {
+    const SHOWN: usize = 3;
+    let words: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    match words.as_slice() {
+        [] => None,
+        [one] => Some(format!("line {one}")),
+        [first @ .., last] if words.len() <= SHOWN => {
+            Some(format!("lines {} and {last}", first.join(", ")))
+        }
+        _ => {
+            let shown = words.get(..SHOWN).unwrap_or_default().join(", ");
+            let more = words.len() - SHOWN;
+            Some(format!("lines {shown} and {more} more"))
+        }
+    }
 }

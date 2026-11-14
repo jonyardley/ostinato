@@ -232,10 +232,23 @@ before.
 - **The newest run** of a project with no `run_ended` is still running, or
   stopped with no run after it yet. The record alone cannot tell which, so
   readers show it as running.
+- **One run at a time.** These rules assume a project has one run going at
+  a time; a standing team is one long run, not several. When two runs of a
+  project overlap, the later one's `run_started` closes the earlier one,
+  which then shows as closed, outcome unknown, while it is still going,
+  until it writes its `run_ended`.
+- **Lines readers leave out.** Runs are worked out from the lines readers
+  keep, so a line they leave out can change them: a malformed or torn
+  `run_ended` leaves its run open, to be closed by the next `run_started`
+  as if it had crashed, and a malformed `run_started` leaves out a run and
+  may leave an earlier one open. A line of a newer version of the format
+  may be either too.
 
 `osti check` lists each run a later run closed as never ended, and the
-newest open run as still running. Neither fails the check: lines are only
-ever appended, so a crashed run could never be put right.
+newest open run as still running. When a malformed or torn line comes after
+a run's `run_started`, the run's note says it may be wrong and names that
+line. None of these fails the check: lines are only ever appended, so a
+crashed run could never be put right.
 
 ## Extra fields
 
