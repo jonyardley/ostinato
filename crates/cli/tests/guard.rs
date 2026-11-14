@@ -911,3 +911,129 @@ fn the_second_reviews_bypasses_refuse_and_honest_commands_run() -> TestResult {
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+#[test]
+fn install_with_force_names_this_osti_from_a_build_folder() -> TestResult {
+    let dir = scratch("install-force")?;
+    let worktree = dir.join("w");
+    std::fs::create_dir_all(&worktree)?;
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    let empty = dir.join("empty-bin");
+    std::fs::create_dir_all(&empty)?;
+    let out = osti(
+        &["guard", "install", "--worktree", &worktree_arg, "--force"],
+        "",
+        &dir,
+        &[("PATH", &empty.to_string_lossy())],
+    )?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(worktree.join(".claude/settings.local.json"))?;
+    assert!(
+        text.contains(&format!("'{}' guard || exit 2", env!("CARGO_BIN_EXE_osti"))),
+        "{text}"
+    );
+    // Without --default-branch, install writes no marker.
+    assert!(!worktree.join(".claude/ostinato-session").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_with_default_branches_writes_the_marker_once() -> TestResult {
+    let dir = scratch("install-default-branch")?;
+    let (clone, _remote) = remote_and_clone(&dir)?;
+    std::fs::create_dir_all(clone.join(".claude"))?;
+    let marker = clone.join(".claude/ostinato-session");
+    std::fs::write(&marker, "# written by the loop\ndefault_branch=release")?;
+    let worktree = clone.to_string_lossy().into_owned();
+    for _ in 0..2 {
+        let out = osti(
+            &[
+                "guard",
+                "install",
+                "--worktree",
+                &worktree,
+                "--default-branch",
+                "release",
+                "--default-branch",
+                "stable",
+            ],
+            "",
+            &dir,
+            &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+        )?;
+        assert_eq!(
+            code(&out),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&marker)?,
+        "# written by the loop\ndefault_branch=release\ndefault_branch=stable\n"
+    );
+    // Marked by the file alone, no variable: the named branch is protected.
+    let out = hook("git push origin feature:stable", &clone, false)?;
+    assert_eq!(code(&out), Some(2));
+    let out = hook("git push origin feature", &clone, false)?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A missing marker is created.
+    std::fs::remove_file(&marker)?;
+    let out = osti(
+        &[
+            "guard",
+            "install",
+            "--worktree",
+            &worktree,
+            "--default-branch=stable",
+        ],
+        "",
+        &dir,
+        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+    )?;
+    assert_eq!(code(&out), Some(0));
+    assert_eq!(std::fs::read_to_string(&marker)?, "default_branch=stable\n");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_refuses_a_default_branch_that_is_not_one_word() -> TestResult {
+    let dir = scratch("install-bad-branch")?;
+    let worktree = dir.to_string_lossy().into_owned();
+    for bad in ["", "two words", "line\nbreak"] {
+        let out = osti(
+            &[
+                "guard",
+                "install",
+                "--worktree",
+                &worktree,
+                "--default-branch",
+                bad,
+            ],
+            "",
+            &dir,
+            &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+        )?;
+        assert_ne!(code(&out), Some(0), "{bad:?}");
+        assert!(
+            String::from_utf8(out.stderr)?.contains("not a branch name"),
+            "{bad:?}"
+        );
+        assert!(!dir.join(".claude").exists(), "{bad:?}");
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
