@@ -10,8 +10,9 @@ start; items are host neutral keys such as `intrada#2806`.
 
 The plan: docs/plan.md is the source of truth for the plan across Ostinato,
 Intrada and the Cockpit: the lane table, the ownership map, the identity work
-and the foundation's additions to the map. The build plan page is history and
-links here. The Build order board is its live view.
+and the foundation's additions to the map. The build plan page is history, and
+this file supersedes it. The Build order board
+(https://github.com/users/jonyardley/projects/3) is the plan's live view.
 
 ## Where code goes
 
