@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use ostinato_guard::{Word, parse};
+use ostinato_guard::{HEADERS, LEADING_RESERVED, Word, parse};
 use serde_json::Value;
 
 use crate::pr_body;
@@ -51,80 +51,11 @@ pub const PREFIX: &str = "Blocked by the gh pr ready hook (ostinato-repo-tools r
 /// The repo this hook guards, as owner and name.
 const THIS_REPO: (&str, &str) = ("jonyardley", "ostinato");
 
-/// Words that open a compound command; the command proper follows.
-const LEADING_RESERVED: &[&str] = &[
-    "!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "time",
-];
-
-/// Words that open a line with no command of its own in it.
-const HEADERS: &[&str] = &["for", "select", "case", "esac", "in", "[", "[[", "test"];
-
-/// Commands that run another command, or a script, given as their
-/// arguments or their input. Matched on the name without any version, so
-/// python3.12 counts as python.
-const WRAPPERS: &[&str] = &[
-    "bash",
-    "sh",
-    "zsh",
-    "dash",
-    "ksh",
-    "mksh",
-    "fish",
-    "csh",
-    "tcsh",
-    "yash",
-    "busybox",
-    "eval",
-    "exec",
-    "source",
-    ".",
-    "xargs",
-    "env",
-    "sudo",
-    "doas",
-    "su",
-    "runuser",
-    "command",
-    "builtin",
-    "nohup",
-    "nice",
-    "ionice",
-    "timeout",
-    "gtimeout",
-    "stdbuf",
-    "unbuffer",
-    "watch",
-    "script",
-    "parallel",
-    "setsid",
-    "chronic",
-    "caffeinate",
-    "flock",
-    "strace",
-    "dtruss",
-    "ltrace",
-    "python",
-    "pypy",
-    "perl",
-    "ruby",
-    "node",
-    "nodejs",
-    "deno",
-    "bun",
-    "php",
-    "lua",
-    "tclsh",
-    "osascript",
-    "expect",
-    "ssh",
-    "find",
-    "coproc",
-    "npx",
-    "uvx",
-    "pipx",
-    "alias",
-    "trap",
-];
+/// Commands the hook counts as wrappers on top of the guard's list
+/// ([`ostinato_guard::WRAPPERS`]): bash's `let` evaluates its arguments as
+/// arithmetic, which runs any substitution a variable's value holds, as in
+/// `x='a[$(cmd)]'; let x`.
+const EXTRA_WRAPPERS: &[&str] = &["let"];
 
 /// How pflag spells true for a bool flag given as `--undo=VALUE`.
 const TRUE_WORDS: &[&str] = &["true", "t", "1"];
@@ -252,9 +183,10 @@ fn is_assignment(text: &str) -> bool {
     tail.starts_with('=') || tail.starts_with("+=")
 }
 
+/// A command that runs another command: the guard's wrappers and the
+/// hook's extras.
 fn is_wrapper(name: &str) -> bool {
-    WRAPPERS.contains(&name)
-        || WRAPPERS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+    ostinato_guard::is_wrapper(name) || EXTRA_WRAPPERS.contains(&name)
 }
 
 /// gh's arguments split into positional words, flag words, and the value

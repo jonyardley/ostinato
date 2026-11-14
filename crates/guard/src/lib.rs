@@ -23,6 +23,11 @@ use serde_json::Value;
 /// crates/repo-tools uses it, so the two cannot drift apart.
 pub use shell::{MAX_DEPTH, Parsed, Redirect, Simple, Syntax, Word, parse};
 
+/// The command words the guard reads specially, for the same tools: the
+/// reserved words that open a compound command, the words that open a line
+/// with no command of its own, and the commands that run another command.
+pub use rules::{HEADERS, LEADING_RESERVED, WRAPPERS, is_wrapper};
+
 /// The environment variable that marks an Ostinato session: any value but
 /// empty. The loop sets it for `osti write` anyway, so its sessions carry
 /// it.
