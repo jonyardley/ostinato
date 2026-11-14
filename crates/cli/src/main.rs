@@ -222,7 +222,9 @@ pub struct PriceArgs {
     /// The Claude Code session id.
     #[arg(long)]
     pub session: String,
-    /// The session's working directory, to narrow the search.
+    /// The session's working directory, as a hint: its project folder is
+    /// searched first, and the search widens to every project folder when
+    /// the session is not there.
     #[arg(long)]
     pub cwd: Option<PathBuf>,
     /// Look for transcripts here in place of ~/.claude/projects.
@@ -244,6 +246,19 @@ pub enum GuardAction {
         /// The worktree to guard.
         #[arg(long)]
         worktree: PathBuf,
+        /// One more branch the push rule protects, on top of main, master
+        /// and each remote's own. Added as a line to the worktree's marker
+        /// file, `.claude/ostinato-session`, which also marks the worktree
+        /// as an Ostinato session. May be given more than once.
+        #[arg(long = "default-branch", value_name = "NAME")]
+        default_branches: Vec<String>,
+        /// Name this osti in the hook even when it runs from a cargo build
+        /// folder, rather than looking for an installed one on the PATH.
+        /// `cargo clean` then leaves the hook refusing every command until
+        /// the install is run again. `OSTINATO_GUARD_OSTI`, when set, still
+        /// names the osti instead.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -653,6 +668,50 @@ mod tests {
                 action: Some(GuardAction::Install { .. })
             })
         ));
+    }
+
+    #[test]
+    fn guard_install_takes_default_branches_and_force() {
+        let Command::Guard(GuardArgs {
+            action:
+                Some(GuardAction::Install {
+                    default_branches,
+                    force,
+                    ..
+                }),
+        }) = Cli::try_parse_from(["osti", "guard", "install", "--worktree", "/tmp/w"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected guard install");
+        };
+        assert_eq!(default_branches, Vec::<String>::new());
+        assert!(!force);
+        let Command::Guard(GuardArgs {
+            action:
+                Some(GuardAction::Install {
+                    default_branches,
+                    force,
+                    ..
+                }),
+        }) = Cli::try_parse_from([
+            "osti",
+            "guard",
+            "install",
+            "--worktree",
+            "/tmp/w",
+            "--default-branch",
+            "trunk",
+            "--default-branch=release",
+            "--force",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected guard install");
+        };
+        assert_eq!(default_branches, ["trunk", "release"]);
+        assert!(force);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! the lints, and no lint may be allowed.
 
 use std::error::Error;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::process::{Command, Output, Stdio};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -26,11 +26,17 @@ fn osti(args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Result<Output, Box<
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    child
+    let written = child
         .stdin
         .take()
         .ok_or("osti has no standard input")?
-        .write_all(stdin.as_bytes())?;
+        .write_all(stdin.as_bytes());
+    // osti may exit before reading its input (a bad flag, say), closing the
+    // pipe; its exit code is what the tests check, so that is not an error.
+    match written {
+        Err(err) if err.kind() != ErrorKind::BrokenPipe => return Err(err.into()),
+        _ => {}
+    }
     Ok(child.wait_with_output()?)
 }
 
@@ -68,7 +74,8 @@ fn check_file_wins_over_the_loops_project() -> TestResult {
     )?;
     let stderr = String::from_utf8(out.stderr)?;
     assert!(!stderr.contains("cannot be used with"), "{stderr}");
-    // The stub's "not built yet" error, not clap's usage error (exit 2).
+    // check's own error for the missing record file, not clap's usage
+    // error (exit 2).
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     Ok(())
 }
