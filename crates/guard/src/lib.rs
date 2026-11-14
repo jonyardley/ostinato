@@ -18,6 +18,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+/// The shell reader the guard reads every command with, for other tools
+/// that must read commands the same way: the repo's `gh pr ready` hook in
+/// crates/repo-tools uses it, so the two cannot drift apart.
+pub use shell::{MAX_DEPTH, Parsed, Redirect, Simple, Syntax, Word, parse};
+
 /// The environment variable that marks an Ostinato session: any value but
 /// empty. The loop sets it for `osti write` anyway, so its sessions carry
 /// it.

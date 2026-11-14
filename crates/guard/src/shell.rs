@@ -29,6 +29,7 @@ pub struct Word {
 impl Word {
     /// The last part of the word as a path, lowercased: `/usr/bin/gh` is
     /// `gh`.
+    #[must_use]
     pub fn base(&self) -> String {
         let trimmed = self.text.trim_end_matches('/');
         trimmed
@@ -49,6 +50,7 @@ pub struct Redirect {
 
 impl Redirect {
     /// Whether the redirection writes to the file it names.
+    #[must_use]
     pub fn writes(&self) -> bool {
         matches!(
             self.op.as_str(),
