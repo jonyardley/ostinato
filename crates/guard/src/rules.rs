@@ -908,12 +908,8 @@ impl Walk<'_> {
             }
         }
         if let Some(at) = first_run(args, true) {
-            if matches!(bare, "xargs" | "parallel") && args.get(at).is_some_and(is_gh_or_git) {
-                return Some(format!(
-                    "{name} builds the rest of a gh or git command from its \
-                     input, which the guard cannot see. Run the command \
-                     directly."
-                ));
+            if let Some(reason) = builds_from_input(bare, name, args, at) {
+                return Some(reason);
             }
             let mut start = at;
             while start > 0
@@ -1865,57 +1861,166 @@ fn identity_var(name: &str) -> String {
     )
 }
 
-/// `env` run with a variable cleared that marks the session or chooses
-/// gh's account (`-u GH_TOKEN`, `--unset=GH_TOKEN`, `-uGH_TOKEN`), or with
-/// the whole environment cleared (`-i`, `--ignore-environment`, a lone
-/// `-`), which drops the agent's token and leaves gh acting as the owner.
+/// env's long options, GNU's and macOS's, and whether each takes a value
+/// in the next word when written without `=`. The signal options take one
+/// only after `=`. GNU's env takes any unique abbreviation (`--uns`).
+const ENV_LONG: &[(&str, bool)] = &[
+    ("argv0", true),
+    ("chdir", true),
+    ("split-string", true),
+    ("unset", true),
+    ("ignore-environment", false),
+    ("null", false),
+    ("debug", false),
+    ("default-signal", false),
+    ("ignore-signal", false),
+    ("block-signal", false),
+    ("list-signal-handling", false),
+    ("help", false),
+    ("version", false),
+];
+
+/// env's short options that take a value, glued on or in the next word,
+/// and those that take none.
+const ENV_SHORT_VALUE: &str = "uCSPa";
+const ENV_SHORT_FLAG: &str = "i0v";
+
+/// The names env's options before its command clear (`-u NAME`,
+/// `--unset=NAME`, `-uNAME`, `--uns NAME`), each as written, or a refusal
+/// when the whole environment is cleared (`-i`, `--ignore-environment`, a
+/// lone `-`), an option is one env does not have, or `-u` has no name.
 /// env's options end at the first word that is not one.
-fn env_clears(args: &[Word]) -> Verdict {
+fn env_unsets(args: &[Word]) -> Result<Vec<Word>, String> {
+    let mut unsets = Vec::new();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let text = word.text.as_str();
-        if text == "-" || text == "--ignore-environment" {
-            return Some(env_clears_all());
+        if text == "-" {
+            return Err(env_clears_all());
         }
         if text == "--" || !text.starts_with('-') {
-            return None;
+            break;
         }
-        let unset = if text == "--unset" {
-            words.next().map(|w| w.text.clone())
-        } else if let Some(name) = text.strip_prefix("--unset=") {
-            Some(name.to_owned())
-        } else if text.starts_with("--") {
-            None
-        } else {
-            // A short cluster: -i, -u NAME, -uNAME, -iu NAME and the like.
-            // Every short option of env that takes a value (-u, -C, -S, -P)
-            // ends the cluster, the value running on or in the next word.
-            let mut unset = None;
-            for (at, flag) in text.char_indices().skip(1) {
-                match flag {
-                    'i' => return Some(env_clears_all()),
-                    'u' | 'C' | 'S' | 'P' => {
-                        let rest = text.get(at + 1..).unwrap_or_default();
-                        let value = if rest.is_empty() {
-                            words.next().map(|w| w.text.clone())
-                        } else {
-                            Some(rest.to_owned())
-                        };
-                        if flag == 'u' {
-                            unset = value;
-                        }
-                        break;
-                    }
-                    _ => {}
-                }
+        // `-u"$V"` or `--unset"$V"`: part of the option is built.
+        if word.dynamic {
+            return Err(format!(
+                "env is given an option built from a variable ({text}...), so \
+                 the guard cannot tell what it clears. Write the option out."
+            ));
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            if let Some(value) = env_long(long, word, &mut words)? {
+                unsets.push(value);
             }
-            unset
-        };
-        if let Some(reason) = unset.as_deref().and_then(guarded_var) {
+            continue;
+        }
+        // A short cluster: -i, -u NAME, -uNAME, -iu NAME and the like. An
+        // option that takes a value ends the cluster, the value running on
+        // or in the next word.
+        for (at, flag) in text.char_indices().skip(1) {
+            if flag == 'i' {
+                return Err(env_clears_all());
+            }
+            if ENV_SHORT_FLAG.contains(flag) {
+                continue;
+            }
+            if !ENV_SHORT_VALUE.contains(flag) {
+                return Err(env_unknown(text));
+            }
+            let rest = text.get(at + flag.len_utf8()..).unwrap_or_default();
+            let value = if rest.is_empty() {
+                words.next().cloned()
+            } else {
+                let mut glued = Word::default();
+                rest.clone_into(&mut glued.text);
+                Some(glued)
+            };
+            if flag == 'u' {
+                unsets.push(value.ok_or_else(env_no_name)?);
+            }
+            break;
+        }
+    }
+    Ok(unsets)
+}
+
+/// One of env's long options, `--NAME` or `--NAME=VALUE`, given without
+/// its leading dashes as `long`: the name it clears for `--unset`, taking
+/// the next of `words` when no `=` is written, `None` for the others, or a
+/// refusal for `--ignore-environment` or an option env does not have.
+fn env_long<'w>(
+    long: &str,
+    word: &Word,
+    words: &mut impl Iterator<Item = &'w Word>,
+) -> Result<Option<Word>, String> {
+    let (given, glued) = match long.split_once('=') {
+        Some((given, _)) => (given, true),
+        None => (long, false),
+    };
+    let found: Vec<&(&str, bool)> = match ENV_LONG.iter().find(|(n, _)| *n == given) {
+        Some(exact) => vec![exact],
+        None => ENV_LONG
+            .iter()
+            .filter(|(n, _)| n.starts_with(given))
+            .collect(),
+    };
+    let (name, takes) = match found.as_slice() {
+        [only] => **only,
+        _ => return Err(env_unknown(&word.text)),
+    };
+    if name == "ignore-environment" {
+        return Err(env_clears_all());
+    }
+    let value = if glued {
+        Some(value_of(word))
+    } else if takes {
+        words.next().cloned()
+    } else {
+        None
+    };
+    if name != "unset" {
+        return Ok(None);
+    }
+    value.map(Some).ok_or_else(env_no_name)
+}
+
+/// `env` run with the whole environment cleared, an option it does not
+/// have, or a variable cleared that marks the session, chooses gh's account
+/// or holds git's identity, or whose name the guard cannot read: built from
+/// a variable, or not a plain variable name (`{}`, which xargs fills in).
+fn env_clears(args: &[Word]) -> Verdict {
+    let unsets = match env_unsets(args) {
+        Ok(unsets) => unsets,
+        Err(reason) => return Some(reason),
+    };
+    for name in &unsets {
+        if name.dynamic || assignment(&format!("{}=", name.text)).is_none() {
+            return Some(format!(
+                "env clears a variable whose name the guard cannot read ({}), \
+                 so it cannot tell whether that drops the agent's GitHub \
+                 identity. Name the variable.",
+                shown(name)
+            ));
+        }
+        if let Some(reason) = guarded_var(&name.text) {
             return Some(reason);
         }
     }
     None
+}
+
+fn env_unknown(option: &str) -> String {
+    format!(
+        "env is given {option}, an option the guard does not know, so it \
+         cannot tell whether a later option clears the agent's GitHub token. \
+         Run the command without it."
+    )
+}
+
+fn env_no_name() -> String {
+    "env -u is given no name to clear, so the guard cannot tell what it \
+     drops. Name the variable."
+        .to_owned()
 }
 
 /// Whether a gh auth command asks for the token to be shown: `-t`,
@@ -2815,6 +2920,32 @@ fn assignment(text: &str) -> Option<&str> {
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
     valid.then_some(name)
+}
+
+/// xargs or parallel, named `name`, running the command at `args[at]`
+/// with words built from its input, which the guard cannot see: env
+/// clearing a variable, or gh or git.
+fn builds_from_input(bare: &str, name: &str, args: &[Word], at: usize) -> Verdict {
+    if !matches!(bare, "xargs" | "parallel") {
+        return None;
+    }
+    if args.get(at).is_some_and(|w| w.base() == "env")
+        && env_unsets(args.get(at + 1..).unwrap_or_default()).is_ok_and(|u| !u.is_empty())
+    {
+        return Some(format!(
+            "{name} runs env clearing a variable, and can fill in its \
+             name from its input, which the guard cannot see. Run env \
+             directly with the name written out."
+        ));
+    }
+    if args.get(at).is_some_and(is_gh_or_git) {
+        return Some(format!(
+            "{name} builds the rest of a gh or git command from its \
+             input, which the guard cannot see. Run the command \
+             directly."
+        ));
+    }
+    None
 }
 
 /// Where the command a wrapper or a runner is given starts among `args`:
@@ -3912,6 +4043,51 @@ mod tests {
             "cargo test security",
             "timeout 60 cargo test security",
             "grep -r security docs",
+        ]);
+    }
+
+    #[test]
+    fn refuses_env_clearing_a_name_it_cannot_read() {
+        assert_refused(&[
+            "V=GH_TOKEN; env -u \"$V\" gh pr list",
+            "env --unset \"$V\" gh pr list",
+            "env --unset=\"$V\" gh pr list",
+            "env -u\"$V\" gh pr list",
+            "echo GH_TOKEN | xargs -I{} env -u {} gh api user",
+            "echo GH_TOKEN | xargs -I NAME env -u NAME gh api user",
+            "echo GH_TOKEN | xargs env -u",
+            "env -u 'GH TOKEN' gh pr list",
+            "env -u",
+        ]);
+        assert_allowed(&[
+            "env -u RUST_LOG cargo test",
+            "xargs -I{} env FOO={} cargo test",
+        ]);
+    }
+
+    #[test]
+    fn reads_every_env_option_before_its_command() {
+        assert_refused(&[
+            "env -a x -u GH_TOKEN gh pr list",
+            "env --argv0 x -u GH_TOKEN gh pr list",
+            "env --chdir /tmp -u GH_TOKEN gh pr list",
+            "env --chdir=/tmp -u GH_TOKEN gh pr list",
+            // GNU's signal options take a value only after `=`.
+            "env --default-signal -u GH_TOKEN gh pr list",
+            "env -P /bin -u GH_TOKEN gh pr list",
+            "env -0v -u GH_TOKEN gh pr list",
+            "env --uns GH_TOKEN gh pr list",
+            "env --unse=GH_TOKEN gh pr list",
+            "env --ign gh pr list",
+            "env -Z -u GH_TOKEN gh pr list",
+            "env --frobnicate gh pr list",
+        ]);
+        assert_allowed(&[
+            "env -C /tmp ls",
+            "env --chdir /tmp ls",
+            "env --default-signal=INT cargo test",
+            "env -v FOO=1 cargo test",
+            "env -- FOO=1 cargo test",
         ]);
     }
 

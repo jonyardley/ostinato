@@ -470,9 +470,13 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
   only the value is built, and `declare -p "$v"` or `declare -f "$fn"`,
   which set no variable, are fine.
 - `env` clearing one of them or a session variable (`-u`, `--unset`,
-  `-uNAME`), or clearing the whole environment (`-i`,
-  `--ignore-environment`, a lone `-`), and `exec -c`, which drop the
-  agent's token.
+  `-uNAME`, GNU's abbreviations such as `--uns`), or clearing the whole
+  environment (`-i`, `--ignore-environment`, a lone `-`), and `exec -c`,
+  which drop the agent's token. env's options are read as macOS's and
+  GNU's env take them, values included (`-a x`, `--chdir /tmp`), so a
+  later `-u` is still seen; an option neither has, one built from a
+  variable, `-u` with a name the guard cannot read (`env -u "$V"`, `-u {}`)
+  or none, and xargs or parallel running env with `-u`, are refused.
 - `gh auth` other than `gh auth status`, and `gh auth status` with
   `--show-token` or `-t`: `token` and `--show-token` would show the token
   in use, and `login`, `logout`, `switch`, `refresh` and `setup-git` change
