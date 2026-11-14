@@ -405,3 +405,27 @@ fn pr_body_reads_the_ci_event() -> TestResult {
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+#[test]
+fn check_lints_reads_paths_beyond_ascii() -> TestResult {
+    let dir = scratch("lints")?;
+    let root = repo(&dir, None)?;
+    // git quotes such paths unless asked for -z, which the check once
+    // missed, so a lint escape in one went unseen.
+    let escape = format!("#[{}(dead_code)]\nfn f() {{}}\n", "allow");
+    std::fs::write(root.join("caf\u{e9}.rs"), &escape)?;
+    std::fs::write(root.join("with space.rs"), &escape)?;
+    std::fs::create_dir_all(root.join("cr\u{e2}te"))?;
+    std::fs::write(
+        root.join("cr\u{e2}te/Cargo.toml"),
+        "[package]\nname = \"x\"\n",
+    )?;
+    let out = feed(Command::new(TOOL).arg("check-lints").current_dir(&root), "")?;
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr)?;
+    for path in ["caf\u{e9}.rs:1", "with space.rs:1", "cr\u{e2}te/Cargo.toml"] {
+        assert!(stderr.contains(path), "{path} missing from: {stderr}");
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}

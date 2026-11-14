@@ -212,11 +212,15 @@ fn git(root: Option<&Path>, args: &[&str]) -> Result<String, String> {
     Ok(out.stdout)
 }
 
+/// The tracked and untracked files matching `pattern`. Listed with `-z`,
+/// so a path with spaces or letters beyond ASCII comes back as it is,
+/// rather than quoted and then missed.
 fn files(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, String> {
     let out = git(
         Some(root),
         &[
             "ls-files",
+            "-z",
             "--cached",
             "--others",
             "--exclude-standard",
@@ -225,7 +229,7 @@ fn files(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, String> {
         ],
     )?;
     Ok(out
-        .lines()
+        .split('\0')
         .filter(|line| !line.is_empty() && root.join(line).exists())
         .map(PathBuf::from)
         .collect())
