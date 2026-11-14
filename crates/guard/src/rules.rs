@@ -2142,16 +2142,17 @@ fn runnable_words<'w>(name: &str, args: &'w [Word]) -> Vec<&'w Word> {
 /// on a line naming one of those; or whose variable's name is built from a
 /// variable.
 fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
+    // Only the declaring builtins make a reference with -n; bash's
+    // `export -n` stops exporting, and `unset -n` clears the reference.
+    let reference = matches!(name, "declare" | "typeset" | "local" | "readonly")
+        && args.iter().any(|w| short_flag(w, 'n'));
     if args.iter().any(|w| short_flag(w, 'm')) {
         return Some(format!(
             "{name} -m takes patterns, which can match a variable that marks \
              the session or chooses gh's account. Name each variable instead."
         ));
     }
-    if name != "unset"
-        && args.iter().any(|w| short_flag(w, 'n'))
-        && guarded_in(&plain(raw_lower).to_ascii_uppercase()).is_some()
-    {
+    if reference && guarded_in(&plain(raw_lower).to_ascii_uppercase()).is_some() {
         return Some(format!(
             "{name} -n makes a name reference, on a line that names a variable \
              marking the session or choosing gh's account, and setting the \
@@ -2160,8 +2161,7 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     }
     // A reference whose target is built (`R="$(cat f)"`), or left to a
     // later assignment (`local -n R; R=...`), could name any variable.
-    if name != "unset"
-        && args.iter().any(|w| short_flag(w, 'n'))
+    if reference
         && args
             .iter()
             .filter(|w| !w.text.starts_with(['-', '+']))
@@ -4332,7 +4332,19 @@ mod tests {
             "local -n R; R=\"$(cat f)\"; R=x",
             "N=GH_T\"\"OKEN; : ${(P)N::=}",
         ]);
-        assert_allowed(&["declare -n R=OTHER", "declare -n"]);
+        assert_allowed(&[
+            "declare -n R=OTHER",
+            "declare -n",
+            // bash's export -n only stops exporting; it makes no reference.
+            "export -n FOO",
+            "export -n FOO BAR",
+            "export -n FOO; echo \"$GH_TOKEN\"",
+        ]);
+        assert_refused(&[
+            "export -n GH_TOKEN",
+            "readonly -n R",
+            "local -n R; R=GH_TOKEN",
+        ]);
     }
 
     #[test]
