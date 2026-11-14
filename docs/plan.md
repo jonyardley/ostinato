@@ -29,11 +29,11 @@ own sessions.
 | C. Guards | The hook a session runs before each command, `osti guard` | Opus, medium | Foundation merged | #3, done |
 | D. Intrada adopts it | Rename the crew loop to Ostinato and write the record | Opus, high, an Intrada session | A, B and C done; jonyardley/intrada#2821 done; ostinato#24 done | jonyardley/intrada#2854 |
 | E. The Ostinato card | Show a run on its workspace's card, as the Details tab in the agents panel | Opus, high, a Cockpit session | A done; tracks jonyardley/cmux-cockpit#397, #388, #398 and #399; #399 also waits on a real run from lane D and ostinato#20 | The Cockpit's Details tab epic, jonyardley/cmux-cockpit#400 |
-| F. Weekly report | `osti report`, trends across the records | Sonnet, medium; Opus, high to review | About 20 real attempts in the records | #4 |
+| F. Weekly report | `osti report`, trends across the records | Sonnet, medium; reviewed as the global rules set it | About 20 real attempts in the records | #4 |
 
-Each lane's pull request gets a high level code review from a fresh Opus
-agent (high effort) before it goes ready; a fix round goes to another fresh
-agent.
+Each lane's pull request is reviewed before it goes ready, as the global
+rules in ~/.claude/CLAUDE.md, section "Subagents, review and lane size", set
+it. CLAUDE.md, "Draft, review, ready", names the local sensitive surfaces.
 
 ## Identity work
 
