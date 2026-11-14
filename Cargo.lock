@@ -138,9 +138,7 @@ dependencies = [
  "ostinato-price",
  "ostinato-record",
  "ostinato-report",
- "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]

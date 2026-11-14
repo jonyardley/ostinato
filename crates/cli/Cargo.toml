@@ -18,9 +18,7 @@ ostinato-guard.workspace = true
 ostinato-github.workspace = true
 ostinato-report.workspace = true
 clap.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 
 [lints]
 workspace = true
