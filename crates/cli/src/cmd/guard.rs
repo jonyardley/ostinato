@@ -87,10 +87,6 @@ fn osti_for_hook(force: bool) -> Result<PathBuf, String> {
         })
 }
 
-/// The marker line key that names one more default branch, as the guard
-/// reads it (docs/guards.md, step 3).
-const DEFAULT_BRANCH_KEY: &str = "default_branch";
-
 /// Refuses a branch name the marker could not hold as one line, before
 /// anything is written.
 fn check_branch_name(name: &str) -> Result<(), String> {
@@ -166,7 +162,10 @@ const PARTIAL: &str = ".ostinato-session.osti-partial";
 /// the branches they name, and the new file alone marks the session. A
 /// marker or `.claude` folder that is a link or the wrong kind of thing,
 /// one that cannot be checked or read, or a partial file in the way, fails
-/// here, before anything is written.
+/// here, before anything is written. The lines are read and added by the
+/// guard's own [`ostinato_guard::marker_branches`] and
+/// [`ostinato_guard::add_default_branches`], so the two read a marker the
+/// same way; the file handling, which never follows a link, stays here.
 fn marker_with_branches(
     worktree: &Path,
     names: &[String],
@@ -181,57 +180,25 @@ fn marker_with_branches(
     let marker = worktree.join(ostinato_guard::MARKER);
     let folder = marker.parent().unwrap_or(&worktree).to_path_buf();
     check_folder(&folder)?;
-    let mut bytes = match read_plain(&marker, "could not read the marker")? {
-        Some(bytes) => bytes,
-        None => match marker_above(&worktree)? {
-            Some(above) => {
-                let seed =
-                    read_plain(&above, "could not read the marker above")?.unwrap_or_default();
-                branch_lines(&seed)
-            }
-            None => Vec::new(),
-        },
+    let mut bytes = if let Some(bytes) = read_plain(&marker, "could not read the marker")? {
+        bytes
+    } else {
+        // Only the branch lines of the marker above are carried over.
+        let mut seeded = Vec::new();
+        if let Some(above) = marker_above(&worktree)? {
+            let seed = read_plain(&above, "could not read the marker above")?.unwrap_or_default();
+            ostinato_guard::add_default_branches(
+                &mut seeded,
+                &ostinato_guard::marker_branches(&seed),
+            );
+        }
+        seeded
     };
-    let mut known = branches(&bytes);
-    let mut added = false;
-    for name in names {
-        if known.iter().any(|have| have == name) {
-            continue;
-        }
-        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-            bytes.push(b'\n');
-        }
-        bytes.extend_from_slice(format!("{DEFAULT_BRANCH_KEY}={name}\n").as_bytes());
-        known.push(name.clone());
-        added = true;
-    }
-    if !added {
+    if !ostinato_guard::add_default_branches(&mut bytes, names) {
         return Ok(None);
     }
     check_partial(&folder.join(PARTIAL))?;
     Ok(Some((marker, bytes)))
-}
-
-/// The default branches a marker's bytes name, read as the guard reads
-/// them: bytes that are not UTF-8 do not stop the lines around them
-/// counting.
-fn branches(bytes: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .filter(|(key, _)| key.trim() == DEFAULT_BRANCH_KEY)
-        .map(|(_, value)| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .collect()
-}
-
-/// A marker holding only the default branches `bytes` names, one line each.
-fn branch_lines(bytes: &[u8]) -> Vec<u8> {
-    let mut lines = Vec::new();
-    for name in branches(bytes) {
-        lines.extend_from_slice(format!("{DEFAULT_BRANCH_KEY}={name}\n").as_bytes());
-    }
-    lines
 }
 
 /// Refuses a `.claude` folder that is a link or not a folder, so the
@@ -265,20 +232,19 @@ fn read_plain(path: &Path, what: &'static str) -> Result<Option<Vec<u8>>, Marker
     }
 }
 
-/// The nearest marker in a folder above `worktree` (a full path), as the
-/// guard looks for one: folder by folder upwards, stopping at the home
-/// folder (`HOME`, when set and not empty) or any folder above it. Where
-/// the guard passes over a folder it cannot check above the worktree, this
-/// fails instead, since a marker there might name a branch to protect.
-/// This copies the guard's own search, which crates/guard does not expose.
+/// The nearest marker in a folder above `worktree` (a full path), in the
+/// folders the guard's own search walks ([`ostinato_guard::marker_folders`]):
+/// folder by folder upwards, stopping at the home folder or any folder
+/// above it.
+///
+/// Deliberately stricter than the guard: where the guard passes over a
+/// folder above the worktree that it cannot check, so a locked folder
+/// elsewhere on the machine does not refuse every command, this fails,
+/// since a marker there might name a branch the new marker must keep
+/// protecting, and an install can simply be run again once it is fixed.
 fn marker_above(worktree: &Path) -> Result<Option<PathBuf>, MarkerError> {
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
-    for folder in worktree.ancestors().skip(1) {
-        if home.as_deref().is_some_and(|home| home.starts_with(folder)) {
-            break;
-        }
+    let home = ostinato_guard::home_folder();
+    for folder in ostinato_guard::marker_folders(worktree, home.as_deref()).skip(1) {
         let path = folder.join(ostinato_guard::MARKER);
         if path
             .try_exists()
