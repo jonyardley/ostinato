@@ -18,7 +18,7 @@ this file supersedes it. The Build order board
 
 | Path | Owner | Holds |
 | --- | --- | --- |
-| Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github, .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, docs/plan.md | Foundation | Workspace, rules, checks, hooks |
+| Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github, .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, docs/plan.md, docs/repo-hooks.md | Foundation | Workspace, rules, checks, hooks |
 | crates/repo-tools | Foundation | The repo's own safety checks, in Rust: the PR description check, the `gh pr ready` hook and the lint escape check. Never ships to loops |
 | crates/cli/src/main.rs, crates/cli/src/cmd/mod.rs, crates/cli/Cargo.toml, crates/cli/tests/entry.rs | Foundation | Argument parsing and the commands, wired to stubs, and their tests; lanes never edit them |
 | crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | Lane A, record and write | The record format, reading and writing lines, the issue note |
@@ -102,14 +102,8 @@ version in the workspace Cargo.toml is still the foundation's: ask for it.
    run yet" and the like count as placeholders); CI's PR description job
    checks the same on every event once it leaves draft. In a command that
    mentions gh and ready or merge, the hook also refuses anything that
-   hides what runs: `$(...)`, backticks, subshells, every place bash
-   reads arithmetic (`((`, `[[`, `$[`, array subscripts, `${v:x}`,
-   `${!y}`, `declare` and its kin), text holding `$(`, `bash -c`, `eval`,
-   `let`, `xargs` and other wrappers, and variables where gh's subcommand
-   goes. A wrapper with a computed argument, or a pattern word, in a
-   command that mentions only ready or merge is refused too. It reads Monitor commands as
-   it reads Bash ones. Pass long text by file (`git commit -F`,
-   `--body-file`) instead.
+   hides what runs, such as `$(...)`, subshells, `bash -c` or `eval`. Pass
+   long text by file (`git commit -F`, `--body-file`) instead.
 5. The owner merges. Agents never do.
 
 ## Commands
@@ -123,28 +117,10 @@ version in the workspace Cargo.toml is still the foundation's: ask for it.
   `just pre-commit` first. Run it once per clone.
 - `just pr-body [PR]`: checks a pull request's description by hand.
 
-## Known limits
+## The ready hook
 
-- The `gh pr ready` hook (scripts/hooks/guard-ready.sh, running
-  `ostinato-repo-tools ready-hook`) builds the tool into target/repo-tools
-  on every Bash and Monitor call, with `--locked` and `--offline`, so the
-  first call in a fresh clone waits for that build. When a later build
-  fails, it runs the last good build, which may be older than the source.
-  With no build at all, crates not yet downloaded included, it refuses
-  every command until one succeeds; build it by hand with
-  `cargo fetch --locked` and then
+- With no build of its tool, as in a fresh clone, the hook refuses every
+  command. Build it by hand with `cargo fetch --locked` and then
   `CARGO_TARGET_DIR=target/repo-tools cargo build --locked --offline -p ostinato-repo-tools`.
-- The hook trusts the working tree and target/repo-tools. A session can
-  edit the hook's source, or swap the built tool under target/repo-tools
-  (gitignored) so that the next build reports it fresh and the hook lets
-  everything through. CI's PR description job is the backstop; the real
-  lock is issue #11, a GitHub identity for agents that cannot merge.
-- The hook fails closed: a missing script, tool or cargo, a crash and any
-  exit but 0 or 2 all refuse, through `|| exit 2` and `onFailure: "block"`
-  in the settings. `onFailure` needs Claude Code 2.1.295 or later; before
-  that, a hook that times out (after 600 seconds) lets the command
-  through. CI's PR description job is the backstop.
-- The hook cannot see inside a gh alias set up earlier, a gh extension, a
-  just recipe or a script file; it reads only the command in front of it.
-- `osti guard` exits 2 on any error or panic, because Claude Code refuses
-  a command only on exit 2.
+- docs/repo-hooks.md holds the rest: the full list of what it refuses,
+  how it builds and fails, and its known limits.
