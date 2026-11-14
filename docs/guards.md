@@ -1499,7 +1499,9 @@ after.
   named as well, which closes it for them, except one whose name holds
   a pattern character (git allows `git worktree add ../wt(3)`): that
   one is left to the pattern rather than failing every install in the
-  repository. A linked worktree is not open
+  repository, unless it holds submodule git folders, which no pattern
+  would reach, or a control character; then the install fails, naming
+  it. A linked worktree is not open
   to this: Claude Code already refuses its commands any write in other
   admin folders.
 - A submodule git folder made after the install has only the one level

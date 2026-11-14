@@ -305,11 +305,21 @@ fn existing(git_dir: &Path, own: Option<&Path>) -> Result<Existing, CheckoutErro
     let worktrees = git_dir.join(WORKTREES);
     let mut admin_folders = Vec::new();
     for (name, path) in folder_entries(&worktrees)?.unwrap_or_default() {
-        // A name a rule would read as a pattern (git allows `wt(2)`) is
-        // left to the `worktrees/*` pattern, as a folder added after the
-        // install is, rather than failing every install in the repository.
-        if own != Some(path.as_path()) && literal(&path, &name).is_ok() {
-            admin_folders.push(name);
+        if own == Some(path.as_path()) {
+            continue;
+        }
+        match literal(&path, &name) {
+            Ok(()) => admin_folders.push(name),
+            // A name a rule would read as a pattern (git allows `wt(2)`)
+            // is left to the `worktrees/*` pattern, as a folder added after
+            // the install is, rather than failing every install in the
+            // repository; but not one holding a control character, nor one
+            // holding submodule git folders, which no pattern would reach.
+            Err(err) => {
+                if name.chars().any(char::is_control) || !module_folders(&path)?.is_empty() {
+                    return Err(err);
+                }
+            }
         }
     }
     let mut modules = module_folders(git_dir)?;
@@ -1099,6 +1109,21 @@ pub(crate) mod tests {
             assert_eq!(checkout(&dir).unwrap(), found, "{}", odd.display());
             std::fs::remove_dir_all(&odd).unwrap();
         }
+        // But one holding a submodule git folder still fails, since the
+        // patterns reach only one level below it, and so does a control
+        // character.
+        let odd = worktrees.join("wt(3)");
+        let sub = odd.join("modules/a");
+        std::fs::create_dir_all(sub.join("objects")).unwrap();
+        std::fs::write(sub.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, odd);
+        assert!(err.why.contains("pattern"), "{err}");
+        std::fs::remove_dir_all(&odd).unwrap();
+        let odd = worktrees.join("wt\u{7}");
+        std::fs::create_dir_all(&odd).unwrap();
+        assert_eq!(checkout(&dir).unwrap_err().path, odd);
+        std::fs::remove_dir_all(&odd).unwrap();
         // So does a symbolic link, which git never puts there.
         let link = worktrees.join("link");
         std::os::unix::fs::symlink(worktrees.join("a"), &link).unwrap();
