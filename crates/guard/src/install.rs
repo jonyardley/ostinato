@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::identity::{Agent, HOOK_TAIL, HOOK_TIMEOUT_SECS, shell_quote};
 use crate::json::{Json, entry};
-use crate::sandbox::{add_sandbox, read_deny_rules};
+use crate::sandbox::{add_sandbox, file_tool_deny_rules};
 use crate::{GuardError, MARKER};
 
 /// What every guard hook command ends with, so a reinstall can find the
@@ -110,7 +110,7 @@ pub const PROTECTED: [&str; 3] = [LOCAL_SETTINGS, MARKER, PROJECT_SETTINGS];
 /// leading `/` anchors a rule in the local settings at the session's
 /// working folder, the worktree.
 pub fn deny_rules() -> impl Iterator<Item = String> {
-    edit_deny_rules().chain(read_deny_rules())
+    edit_deny_rules().chain(file_tool_deny_rules())
 }
 
 /// The `Edit` rules of [`deny_rules`], one per [`PROTECTED`] file.
@@ -311,7 +311,7 @@ mod tests {
             "Edit(/.claude/settings.local.json)".to_owned(),
             "Edit(/.claude/settings.json)".to_owned(),
         ];
-        want.extend(read_deny_rules());
+        want.extend(file_tool_deny_rules());
         assert_eq!(
             serde_json::to_value(&settings).unwrap(),
             json!({ "permissions": { "allow": ["Bash(ls)"], "deny": want } })
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(
             deny_rules().collect::<Vec<_>>(),
             edit_deny_rules()
-                .chain(read_deny_rules())
+                .chain(file_tool_deny_rules())
                 .collect::<Vec<_>>()
         );
         assert_eq!(MARKER, ".claude/ostinato-session");

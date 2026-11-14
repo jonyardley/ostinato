@@ -1215,9 +1215,11 @@ repository.
   the foreground might instead be asked.
 - The main checkout's `.claude/settings.local.json` wins over the
   worktree's on a shared key (see "In a git worktree"), so a
-  `"sandbox": {"enabled": false}` there turns the sandbox off in every
-  worktree of that repository. A sandboxed command cannot write that file
-  (it sits outside the worktree), but anyone outside the session can.
+  `"sandbox": {"enabled": false}` there would turn the sandbox off in
+  every worktree of that repository. That was shown for
+  `disableAllHooks`, not checked for the sandbox's keys. A sandboxed
+  command cannot write that file (it sits outside the worktree), but
+  anyone outside the session can.
 - The loop closes both by starting each session with
   `--settings '{"disableAllHooks":false,"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"network":{"strictAllowlist":true}}}'`,
   which outranks every project and local file. That is the loop's

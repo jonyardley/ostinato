@@ -802,6 +802,33 @@ mod tests {
     }
 
     #[test]
+    fn an_env_file_that_cannot_be_made_private_refuses_and_writes_no_token() {
+        // A folder where the env file should be: chmod works on it but it
+        // is not a plain file, so the token is never written.
+        let dir = scratch("not-a-file");
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(make_private(&folder).is_err());
+        let file = dir.join("env.sh");
+        std::fs::write(&file, "").unwrap();
+        make_private(&file).unwrap();
+        // With a stand-in that reaches the token, then an env file that is
+        // a folder: the start refuses before the token is written anywhere.
+        let security = stand_in(&dir, "echo stand-in-token");
+        let env_dir = dir.join("env-dir");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        let pairs = [
+            (SERVICE_VAR, "svc"),
+            (ACCOUNT_VAR, "bot"),
+            (EMAIL_VAR, "b@x"),
+            (SECURITY_VAR, security.to_str().unwrap()),
+            ("CLAUDE_ENV_FILE", env_dir.to_str().unwrap()),
+        ];
+        assert!(session_start_within(env(&pairs), Duration::from_secs(10)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_gh_config_path_that_is_not_a_folder_refuses_and_writes_no_token() {
         let dir = scratch("gh-config-file");
         let security = stand_in(&dir, "echo stand-in-token");

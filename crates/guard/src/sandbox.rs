@@ -83,7 +83,7 @@ pub fn deny_write() -> impl Iterator<Item = String> {
 /// for what it holds, so Read, and Grep and Glob, which Claude Code checks
 /// against `Read` rules, cannot read them; then an `Edit` rule keeping the
 /// file tools off every session's env file.
-pub fn read_deny_rules() -> impl Iterator<Item = String> {
+pub fn file_tool_deny_rules() -> impl Iterator<Item = String> {
     CREDENTIALS
         .iter()
         .flat_map(|(path, folder)| {
@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn read_rules_cover_each_credential_and_a_folders_contents() {
-        let rules: Vec<String> = read_deny_rules().collect();
+        let rules: Vec<String> = file_tool_deny_rules().collect();
         assert!(rules.contains(&"Read(~/.ssh)".to_owned()));
         assert!(rules.contains(&"Read(~/.ssh/**)".to_owned()));
         assert!(rules.contains(&"Read(~/.config/gh/**)".to_owned()));
