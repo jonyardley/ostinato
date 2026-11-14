@@ -463,7 +463,10 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
   to a later assignment, as in `local -n R`); behind zsh's `noglob`,
   `nocorrect` or `-`; or inside an expansion (`${GH_TOKEN:=x}`, zsh's
   `${GH_TOKEN::=}`, and any `::=` on a line naming one as a whole word,
-  quotes removed, for zsh's `(P)` flag). The expansion check skips the
+  quotes removed). zsh's `(P)` flag with an assignment (`${(P)N::=}`,
+  `${(P)N:=x}`), which sets whichever variable N names, is refused
+  outright, since that name can come from anywhere (`read N < f`). The
+  expansion check skips the
   single quoted text of the text only commands, which the shell never
   expands, so a commit message may name `${GH_TOKEN:=x}`; a string a shell
   runs (`bash -c`, `eval`) is checked as its own command line.

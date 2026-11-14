@@ -2210,8 +2210,9 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
 /// command with the literal text of the text only commands blanked out
 /// ([`outside_literal_text`]), in any case: `${GH_TOKEN=x}`, `${GH_TOKEN:=x}` and zsh's
 /// unconditional `${GH_TOKEN::=}`, with or without zsh's flags in front
-/// (`${(P)...}`, `${=...}`); and any `::=` on a line naming one, since
-/// zsh's `(P)` flag assigns through a name held in another variable.
+/// (`${(P)...}`, `${=...}`); any `::=` on a line naming one; and zsh's
+/// `(P)` flag with an assignment ([`indirect_assignment`]), since it
+/// assigns through a name held in another variable.
 fn assigns_in_expansion(text: &str) -> Verdict {
     let upper = text.to_ascii_uppercase();
     let flags = |seg: &str| {
@@ -2240,7 +2241,46 @@ fn assigns_in_expansion(text: &str) -> Verdict {
     {
         return Some(expansion_reason(var));
     }
+    if indirect_assignment(text) {
+        return Some(
+            "the command uses zsh's (P) flag with an assignment in an \
+             expansion (${(P)N::=...}), which sets whichever variable N \
+             names, so the guard cannot tell whether that marks the session \
+             or chooses gh's account. Name the variable."
+                .to_owned(),
+        );
+    }
     None
+}
+
+/// Whether `text` holds an expansion with zsh's `(P)` flag and an `=` in
+/// its body (`${(P)N::=}`, `${(P)N:=x}`, `${(kP)N=x}`), which assigns
+/// whichever variable N names, wherever that name came from.
+fn indirect_assignment(text: &str) -> bool {
+    text.match_indices("${(").any(|(at, _)| {
+        let rest = text.get(at + 3..).unwrap_or_default();
+        let Some((flags, body)) = rest.split_once(')') else {
+            return false;
+        };
+        if !flags.contains('P') || flags.contains('}') {
+            return false;
+        }
+        let mut depth = 1_usize;
+        for c in body.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                '=' => return true,
+                _ => {}
+            }
+        }
+        false
+    })
 }
 
 fn expansion_reason(var: &str) -> String {
@@ -4278,6 +4318,19 @@ mod tests {
             "eval ': ${GH_TOKEN:=x}'",
             "zsh -c 'N=GH_TOKEN; : ${(P)N::=}'",
             "sh -c 'echo ${GIT_CONFIG_COUNT:=0}'",
+            // zsh's (P) assigns through a name another variable holds,
+            // which may come from anywhere.
+            "echo GIT_CONFIG_COUNT | read N; : ${(P)N::=}",
+            "N=GIT_CONFIG_; N+=COUNT; : ${(P)N::=}",
+            "read N < f; : ${(P)N::=}",
+            ": ${(P)N:=x}",
+            ": \"${(P)N=x}\"",
+            ": ${(kP)N::=}",
+        ]);
+        assert_allowed(&[
+            "echo ${(P)N}",
+            "echo ${(L)N:-a=b}",
+            "echo 'zsh ${(P)N::=} assigns'",
         ]);
     }
 
