@@ -2150,17 +2150,20 @@ fn runnable_words<'w>(name: &str, args: &'w [Word]) -> Vec<&'w Word> {
 /// on a line naming one of those; or whose variable's name is built from a
 /// variable.
 fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
-    // Only the declaring builtins make a reference with -n; bash's
-    // `export -n` stops exporting, and `unset -n` clears the reference.
-    let reference = matches!(name, "declare" | "typeset" | "local" | "readonly")
-        && args.iter().any(|w| short_flag(w, 'n'));
+    // `unset -n` clears a reference rather than making one. bash's
+    // `export -n` stops exporting, but zsh's export takes typeset's
+    // options, so it counts on a line naming a guarded variable; only the
+    // declaring builtins count when the target is built or set later, so
+    // a plain `export -n FOO` runs.
+    let names_flag = name != "unset" && args.iter().any(|w| short_flag(w, 'n'));
+    let reference = names_flag && matches!(name, "declare" | "typeset" | "local" | "readonly");
     if args.iter().any(|w| short_flag(w, 'm')) {
         return Some(format!(
             "{name} -m takes patterns, which can match a variable that marks \
              the session or chooses gh's account. Name each variable instead."
         ));
     }
-    if reference && guarded_in(&plain(raw_lower).to_ascii_uppercase()).is_some() {
+    if names_flag && guarded_in(&plain(raw_lower).to_ascii_uppercase()).is_some() {
         return Some(format!(
             "{name} -n makes a name reference, on a line that names a variable \
              marking the session or choosing gh's account, and setting the \
@@ -4366,12 +4369,15 @@ mod tests {
             // bash's export -n only stops exporting; it makes no reference.
             "export -n FOO",
             "export -n FOO BAR",
-            "export -n FOO; echo \"$GH_TOKEN\"",
         ]);
         assert_refused(&[
             "export -n GH_TOKEN",
             "readonly -n R",
             "local -n R; R=GH_TOKEN",
+            // zsh's export takes typeset's options, so on a line naming a
+            // guarded variable its -n is still read as a reference.
+            "export -n R=GH_TOKEN",
+            "export -n R; R=GH_TOKEN",
         ]);
     }
 

@@ -459,10 +459,12 @@ Keeping the agent's GitHub identity (see "The agent's identity"):
   word after a zstyle option the guard does not know, and an option built
   from a variable refused), `mapfile` or `readarray`, `getopts`, `let`,
   `set -A`, `integer` or `float`; as a `for` or `select` loop's variable;
-  through a name reference (`declare -n`, `typeset -n`,
-  `local -n` or `nameref` on a line naming one of them, quotes removed, so
-  `R=GH_T''OKEN` counts, or with a target built from a variable or left
-  to a later assignment, as in `local -n R`); behind zsh's `noglob`,
+  through a name reference (`declare -n`, `typeset -n`, `local -n`,
+  `nameref`, or `export -n`, which zsh reads as typeset's, on a line
+  naming one of them, quotes removed, so `R=GH_T''OKEN` counts; or, for
+  the declaring builtins, with a target built from a variable or left to
+  a later assignment, as in `local -n R`, while a plain `export -n FOO`
+  runs); behind zsh's `noglob`,
   `nocorrect` or `-`; or inside an expansion (`${GH_TOKEN:=x}`, zsh's
   `${GH_TOKEN::=}`, and any `::=` on a line naming one as a whole word,
   quotes removed). zsh's `(P)` flag with an assignment (`${(P)N::=}`,
