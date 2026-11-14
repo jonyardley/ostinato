@@ -705,10 +705,13 @@ impl Walk<'_> {
         }
         // `NAME() { BODY; }`: the reader takes `()` as an empty subshell,
         // so the body's first command follows `{` among this one's words.
-        // A command given a lone `{` as its first argument is read the
-        // same way, which only checks more.
-        if args.first().is_some_and(|w| !w.dynamic && w.text == "{") {
-            return self.function(words, cmd);
+        // A command given a lone `{` as its first argument has the rest
+        // checked the same way, and then goes on to every rule below
+        // itself, since it may be no function definition at all.
+        if args.first().is_some_and(|w| !w.dynamic && w.text == "{")
+            && let Some(reason) = self.function(words, cmd)
+        {
+            return Some(reason);
         }
         let name = head.base();
         if ZSH_MODIFIERS.contains(&name.as_str()) {
@@ -4307,6 +4310,11 @@ mod tests {
             "f () { unset GIT_CONFIG_COUNT; }",
             "function f() { unset GH_TOKEN; }",
             "f() { rm .claude/ostinato-session; }",
+            // A lone `{` after a command that is no function definition:
+            // the command itself is still checked.
+            "security { dump-keychain",
+            "rm { .claude/ostinato-session",
+            "unset { GH_TOKEN",
         ]);
         assert_allowed(&[
             "f() { echo hi; }; f",
