@@ -61,8 +61,8 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
         Agent::Account(identity) => Some(identity.hook_command(osti)),
         Agent::None => None,
     };
-    let dot_git = worktree.join(".git");
-    let checkout = checkout(worktree).map_err(|why| settings_err(&dot_git, why))?;
+    // The error names the file at fault, once.
+    let checkout = checkout(worktree).map_err(|err| settings_err(&err.path, err.why))?;
     add_hook(&mut settings, &hook_command(osti)).map_err(|why| settings_err(&file, why))?;
     add_permissions(&mut settings, &checkout).map_err(|why| settings_err(&file, why))?;
     keep_hooks_on(&mut settings).map_err(|why| settings_err(&file, why))?;
@@ -164,9 +164,9 @@ fn add_hook(settings: &mut Json, command: &str) -> Result<(), String> {
 /// can lift it.
 pub const BLOCK_WRITES_OUTSIDE: &str = "blockWritesOutsideWorkingDirectories";
 
-/// Adds each of [`deny_rules`], then each of the linked worktree's
-/// [`git_edit_rules`] for `checkout`, that `settings` does
-/// not already hold to the end of `permissions.deny`, and sets
+/// Adds each of [`deny_rules`], then each of the [`git_edit_rules`] for
+/// `checkout`, whatever kind of checkout it is, that `settings` does not
+/// already hold to the end of `permissions.deny`, and sets
 /// [`BLOCK_WRITES_OUTSIDE`] to true, leaving every other rule, and the
 /// order of every key, alone.
 fn add_permissions(settings: &mut Json, checkout: &Checkout) -> Result<(), String> {
@@ -262,6 +262,7 @@ fn is_identity_hook(hook: &Json) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::Existing;
     use serde_json::json;
 
     /// A settings value from `json!`, whose keys `serde_json` sorts, so
@@ -269,6 +270,26 @@ mod tests {
     fn j(value: serde_json::Value) -> Json {
         serde_json::from_value(value).unwrap()
     }
+
+    /// The `Edit` rules for a plain checkout's git files, and a folder's
+    /// with no repository yet.
+    const PLAIN_GIT_RULES: [&str; 15] = [
+        "Edit(/.git/config)",
+        "Edit(/.git/config.worktree)",
+        "Edit(/.git/hooks/**)",
+        "Edit(/.git/commondir)",
+        "Edit(/.git/worktrees/*/commondir)",
+        "Edit(/.git/worktrees/*/gitdir)",
+        "Edit(/.git/worktrees/*/config.worktree)",
+        "Edit(/.git/modules/*/config)",
+        "Edit(/.git/modules/*/config.worktree)",
+        "Edit(/.git/modules/*/hooks/**)",
+        "Edit(/.git/modules/*/commondir)",
+        "Edit(/.git/worktrees/*/modules/*/config)",
+        "Edit(/.git/worktrees/*/modules/*/config.worktree)",
+        "Edit(/.git/worktrees/*/modules/*/hooks/**)",
+        "Edit(/.git/worktrees/*/modules/*/commondir)",
+    ];
 
     #[test]
     fn quotes_the_path_for_sh() {
@@ -325,6 +346,7 @@ mod tests {
             "Edit(/.claude/settings.json)".to_owned(),
         ];
         want.extend(file_tool_deny_rules());
+        want.extend(PLAIN_GIT_RULES.map(str::to_owned));
         assert_eq!(
             serde_json::to_value(&settings).unwrap(),
             json!({ "permissions": {
@@ -335,10 +357,12 @@ mod tests {
         );
         let mut bare = j(json!({}));
         add_permissions(&mut bare, &Checkout::NoRepository).unwrap();
+        let mut want: Vec<String> = deny_rules().collect();
+        want.extend(PLAIN_GIT_RULES.map(str::to_owned));
         assert_eq!(
             serde_json::to_value(&bare).unwrap(),
             json!({ "permissions": {
-                "deny": deny_rules().collect::<Vec<_>>(),
+                "deny": want,
                 "blockWritesOutsideWorkingDirectories": true
             } })
         );
@@ -406,6 +430,11 @@ mod tests {
         let checkout = Checkout::Linked {
             admin: PathBuf::from("/repo/.git/worktrees/wt"),
             common: PathBuf::from("/repo/.git"),
+            existing: Existing {
+                admin_folders: vec!["other".to_owned()],
+                modules: vec!["modules/s".to_owned()],
+            },
+            own_modules: vec!["modules/o".to_owned()],
         };
         let mut settings = j(json!({}));
         add_permissions(&mut settings, &checkout).unwrap();
@@ -419,9 +448,36 @@ mod tests {
                 "Edit(//repo/.git/worktrees/wt/commondir)",
                 "Edit(//repo/.git/worktrees/wt/gitdir)",
                 "Edit(//repo/.git/worktrees/wt/config.worktree)",
+                "Edit(//repo/.git/worktrees/wt/modules/*/config)",
+                "Edit(//repo/.git/worktrees/wt/modules/*/config.worktree)",
+                "Edit(//repo/.git/worktrees/wt/modules/*/hooks/**)",
+                "Edit(//repo/.git/worktrees/wt/modules/*/commondir)",
+                "Edit(//repo/.git/worktrees/wt/modules/o/config)",
+                "Edit(//repo/.git/worktrees/wt/modules/o/config.worktree)",
+                "Edit(//repo/.git/worktrees/wt/modules/o/hooks/**)",
+                "Edit(//repo/.git/worktrees/wt/modules/o/commondir)",
                 "Edit(//repo/.git/config)",
                 "Edit(//repo/.git/config.worktree)",
                 "Edit(//repo/.git/hooks/**)",
+                "Edit(//repo/.git/commondir)",
+                "Edit(//repo/.git/worktrees/*/commondir)",
+                "Edit(//repo/.git/worktrees/*/gitdir)",
+                "Edit(//repo/.git/worktrees/*/config.worktree)",
+                "Edit(//repo/.git/worktrees/other/commondir)",
+                "Edit(//repo/.git/worktrees/other/gitdir)",
+                "Edit(//repo/.git/worktrees/other/config.worktree)",
+                "Edit(//repo/.git/modules/*/config)",
+                "Edit(//repo/.git/modules/*/config.worktree)",
+                "Edit(//repo/.git/modules/*/hooks/**)",
+                "Edit(//repo/.git/modules/*/commondir)",
+                "Edit(//repo/.git/worktrees/*/modules/*/config)",
+                "Edit(//repo/.git/worktrees/*/modules/*/config.worktree)",
+                "Edit(//repo/.git/worktrees/*/modules/*/hooks/**)",
+                "Edit(//repo/.git/worktrees/*/modules/*/commondir)",
+                "Edit(//repo/.git/modules/s/config)",
+                "Edit(//repo/.git/modules/s/config.worktree)",
+                "Edit(//repo/.git/modules/s/hooks/**)",
+                "Edit(//repo/.git/modules/s/commondir)",
             ]
             .map(str::to_owned),
         );
@@ -429,22 +485,40 @@ mod tests {
             serde_json::to_value(&settings).unwrap()["permissions"]["deny"],
             json!(want)
         );
-        // A plain checkout: its config and hooks, relative to the worktree.
-        let mut settings = j(json!({}));
-        add_permissions(&mut settings, &Checkout::Plain).unwrap();
-        let mut want: Vec<String> = deny_rules().collect();
-        want.extend(
-            [
-                "Edit(/.git/config)",
-                "Edit(/.git/config.worktree)",
-                "Edit(/.git/hooks/**)",
-            ]
-            .map(str::to_owned),
+        // A plain checkout with no linked worktrees, and a folder with no
+        // repository yet: the same files, relative to the worktree.
+        let plain = Checkout::Plain(Existing::default());
+        for checkout in [plain, Checkout::NoRepository] {
+            let mut settings = j(json!({}));
+            add_permissions(&mut settings, &checkout).unwrap();
+            let mut want: Vec<String> = deny_rules().collect();
+            want.extend(PLAIN_GIT_RULES.map(str::to_owned));
+            assert_eq!(
+                serde_json::to_value(&settings).unwrap()["permissions"]["deny"],
+                json!(want),
+                "{checkout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fault_in_the_checkout_fails_the_install_with_its_own_path() {
+        // The text itself is checked in sandbox.rs and end to end in the
+        // CLI tests; here only that the install passes it through as it is.
+        let dir = crate::sandbox::tests::scratch("install-commondir");
+        let admin = dir.join("admin");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: ./admin\n").unwrap();
+        std::fs::write(admin.join("commondir"), "../nowhere\n").unwrap();
+        let want = checkout(&dir).unwrap_err();
+        assert_eq!(want.path, admin.join("commondir"));
+        let err = install(&dir, Path::new("/osti"), &Agent::None).unwrap_err();
+        assert!(
+            matches!(&err, GuardError::Settings { path, why } if *path == want.path && *why == want.why),
+            "{err}"
         );
-        assert_eq!(
-            serde_json::to_value(&settings).unwrap()["permissions"]["deny"],
-            json!(want)
-        );
+        assert!(!dir.join(LOCAL_SETTINGS).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

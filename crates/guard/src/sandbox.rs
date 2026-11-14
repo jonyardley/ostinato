@@ -77,53 +77,137 @@ pub const SESSION_ENV: &str = "~/.claude/session-env";
 /// at a config holding `core.fsmonitor`, which the owner's next git
 /// command in the worktree runs outside the sandbox. The rest of the
 /// admin folder (HEAD, the index, logs) stays writable, or commits fail.
+/// They are denied in the worktree's own admin folder and, through a
+/// pattern, in every admin folder under the repository's git folder, since
+/// git reads another worktree's from that worktree; each admin folder there
+/// at install time also gets them by its own name, so it cannot be renamed
+/// aside, changed and renamed back.
 pub const ADMIN_FILES: [&str; 3] = ["commondir", "gitdir", "config.worktree"];
 
 /// The files and folder in a repository's own git folder (a plain
 /// checkout's `.git`, or a linked worktree's common git dir) whose change
-/// runs code: the config, the per worktree config and the hooks. Claude
-/// Code's sandbox already denies writes to `config` and `hooks` there;
-/// they are written so the block holds on its own. HEAD, the index, refs,
-/// objects and logs stay writable, or commits fail.
-pub const GIT_DIR_FILES: [&str; 3] = ["config", "config.worktree", "hooks"];
+/// runs code or moves where git reads config: the config, the per worktree
+/// config, the hooks, and `commondir`, which git reads in any git folder
+/// and follows to the config it then reads. Claude Code's sandbox already
+/// denies writes to `config` and `hooks` there; they are written so the
+/// block holds on its own. HEAD, the index, refs, objects and logs stay
+/// writable, or commits fail. They are denied in every submodule's git
+/// folder under it too, through a pattern and by path for each there at
+/// install time, since the owner's git status in the repository looks into
+/// each submodule and reads its config.
+pub const GIT_DIR_FILES: [&str; 4] = ["config", "config.worktree", "hooks", "commondir"];
+
+/// The folder in a repository's own git folder that holds each linked
+/// worktree's admin folder.
+const WORKTREES: &str = "worktrees";
+
+/// The folder in a repository's own git folder, and in an admin folder,
+/// that holds each submodule's git folder, at the submodule's name, which
+/// may hold a `/`. A submodule's own git folder holds its submodules' the
+/// same way.
+const MODULES: &str = "modules";
+
+/// How many folders deep below a `modules` folder the install looks for
+/// submodule git folders before it fails; git makes nothing near as deep.
+const MAX_DEPTH: usize = 32;
+
+/// What a repository's own git folder held at install time, as far as the
+/// install names it: paths relative to that git folder, each holding no
+/// character a rule would read as a pattern.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Existing {
+    /// The name of each admin folder under `worktrees`, in order; in a
+    /// linked worktree, never its own.
+    pub admin_folders: Vec<String>,
+    /// The path of each submodule git folder at any depth under `modules`
+    /// and under each of [`Existing::admin_folders`]' `modules`, such as
+    /// `modules/a/modules/b` or `worktrees/wt/modules/vendor/lib`, in
+    /// order.
+    pub modules: Vec<String>,
+}
 
 /// What kind of git checkout the worktree is, as far as the install's
 /// protection goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checkout {
-    /// No `.git` at all.
+    /// No `.git` at all. It gets the same entries as a plain checkout with
+    /// no linked worktrees, so a repository made there inside the session
+    /// would start with its config and hooks protected; in practice the
+    /// sandbox refuses `git init` there (docs/guards.md).
     NoRepository,
-    /// A `.git` folder: a plain checkout.
-    Plain,
-    /// A `.git` file naming the admin folder of a linked worktree, and the
-    /// common git dir that admin folder's `commondir` names, both by their
-    /// real, absolute paths.
+    /// A `.git` folder: a plain checkout, with what `.git` held.
+    Plain(Existing),
+    /// A `.git` file naming a git folder elsewhere: the admin folder of a
+    /// linked worktree, and the common git dir that admin folder's
+    /// `commondir` names, both by their real, absolute paths. A git folder
+    /// with no `commondir` (a submodule's, or one made by `git init` or
+    /// `git clone` with `--separate-git-dir`) is its own common git dir, as
+    /// git reads it.
     Linked {
-        /// `<common git dir>/worktrees/<name>`.
+        /// `<common git dir>/worktrees/<name>`, or the git folder itself.
         admin: PathBuf,
         /// The repository's shared git folder.
         common: PathBuf,
+        /// What the common git dir held.
+        existing: Existing,
+        /// The path, relative to `admin`, of each submodule git folder
+        /// under the admin folder's own `modules`, in order; none when the
+        /// admin folder is the common git dir, whose `existing` holds them.
+        own_modules: Vec<String>,
     },
 }
 
-/// Characters a permission rule or a sandbox path would read as a pattern
-/// or as the rule's end, so a path holding one cannot be written literally.
-const PATTERN_CHARS: [char; 8] = ['*', '?', '[', ']', '{', '}', '(', ')'];
+/// Why the worktree's git files could not be protected: the file or folder
+/// at fault, and what is wrong with it, which reads on from the path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutError {
+    /// The file or folder at fault.
+    pub path: PathBuf,
+    /// What is wrong with it, ending with what that leaves undone.
+    pub why: String,
+}
+
+impl std::fmt::Display for CheckoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.path.display(), self.why)
+    }
+}
+
+/// How every [`CheckoutError`] ends.
+const UNPROTECTED: &str = "so the worktree's git files could not be protected";
+
+/// A [`CheckoutError`] for `path`, with `why` before [`UNPROTECTED`].
+fn unprotected(path: &Path, why: &str) -> CheckoutError {
+    CheckoutError {
+        path: path.to_path_buf(),
+        why: format!("{why}, {UNPROTECTED}"),
+    }
+}
+
+/// Characters a permission rule or a sandbox path would read as a pattern,
+/// an escape or the rule's end, so a path holding one cannot be written
+/// literally.
+const PATTERN_CHARS: [char; 9] = ['*', '?', '[', ']', '{', '}', '(', ')', '\\'];
 
 /// Works out what kind of checkout `worktree` is. A linked worktree's
 /// admin folder is read from its `.git` file (`gitdir: <path>`, relative to
 /// the worktree when not absolute) and its common git dir from the admin
 /// folder's `commondir` (relative to the admin folder when not absolute),
 /// each resolved to its real path, since the sandbox matches real paths.
+/// When the admin folder has no `commondir`, it is the common git dir, as
+/// long as it holds a `HEAD` file, as every git folder does. What the
+/// repository's git folder holds is then looked through ([`existing`]).
 ///
 /// # Errors
 ///
-/// A message when `.git` is a symbolic link or something other than a
-/// file or a folder, when it cannot be looked at, when it is a file that
-/// does not name a folder, when `commondir` does not, or when either path
-/// holds a character a rule would read as a pattern: a silent skip would
-/// leave the files open.
-pub fn checkout(worktree: &Path) -> Result<Checkout, String> {
+/// A [`CheckoutError`] naming the file or folder at fault when `.git` is a
+/// symbolic link or something other than a file or a folder, when it
+/// cannot be looked at, when it is a file that does not name a folder,
+/// when `commondir` cannot be looked at or does not name a folder, when
+/// the folder `.git` names has no `commondir` and no `HEAD` file, when
+/// either folder's path holds a character a rule would read as a pattern,
+/// or when [`existing`] fails: a silent skip would leave the files open.
+pub fn checkout(worktree: &Path) -> Result<Checkout, CheckoutError> {
     let dot_git = worktree.join(".git");
     let meta = match std::fs::symlink_metadata(&dot_git) {
         Ok(meta) => meta,
@@ -131,109 +215,334 @@ pub fn checkout(worktree: &Path) -> Result<Checkout, String> {
             return Ok(Checkout::NoRepository);
         }
         Err(err) => {
-            return Err(format!(
-                "could not look at {} ({err}), so the worktree's git files could \
-                 not be protected",
-                dot_git.display()
+            return Err(unprotected(
+                &dot_git,
+                &format!("could not be looked at ({err})"),
             ));
         }
     };
     if meta.is_dir() {
-        return Ok(Checkout::Plain);
+        return Ok(Checkout::Plain(existing(&dot_git, None)?));
     }
     if !meta.is_file() {
-        return Err(format!(
-            "{} is a symbolic link or not a plain file or folder, so the \
-             worktree's git files could not be protected",
-            dot_git.display()
+        return Err(unprotected(
+            &dot_git,
+            "is a symbolic link or not a plain file or folder",
         ));
     }
     let admin = named_folder(&dot_git, "gitdir:", worktree)?;
     let commondir = admin.join("commondir");
-    let common = named_folder(&commondir, "", &admin)?;
+    // Git's own rule: a git folder with no commondir is its own common
+    // git dir. Only a folder that looks like a git folder is taken as one,
+    // so a .git file naming any other folder fails. Any other fault in
+    // looking for commondir fails too.
+    let common = match std::fs::symlink_metadata(&commondir) {
+        Ok(_) => named_folder(&commondir, "", &admin)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if !is_git_folder(&admin) {
+                return Err(unprotected(
+                    &admin,
+                    "is not a git folder: it has no commondir and no HEAD file",
+                ));
+            }
+            admin.clone()
+        }
+        Err(err) => {
+            return Err(unprotected(
+                &commondir,
+                &format!("could not be looked at ({err})"),
+            ));
+        }
+    };
     for path in [&admin, &common] {
-        let text = path.to_string_lossy();
-        if text.contains(PATTERN_CHARS) || text.chars().any(char::is_control) {
-            return Err(format!(
-                "{} holds a character a permission rule or a sandbox path would \
-                 read as a pattern, so the worktree's git files could not be \
-                 protected",
-                path.display()
+        literal(path, &path.to_string_lossy())?;
+    }
+    let existing = existing(&common, Some(&admin))?;
+    let own_modules = if admin == common {
+        Vec::new()
+    } else {
+        module_folders(&admin)?
+    };
+    Ok(Checkout::Linked {
+        admin,
+        common,
+        existing,
+        own_modules,
+    })
+}
+
+/// Whether `folder` holds a `HEAD` file, a plain file, as every git
+/// folder does.
+fn is_git_folder(folder: &Path) -> bool {
+    std::fs::symlink_metadata(folder.join("HEAD")).is_ok_and(|meta| meta.is_file())
+}
+
+/// Fails, naming `path`, when `text`, its path or name as the install
+/// writes it, holds a character a rule would read as a pattern, or a
+/// control character.
+fn literal(path: &Path, text: &str) -> Result<(), CheckoutError> {
+    if text.contains(PATTERN_CHARS) || text.chars().any(char::is_control) {
+        return Err(unprotected(
+            path,
+            "holds a character a permission rule or a sandbox path would read \
+             as a pattern",
+        ));
+    }
+    Ok(())
+}
+
+/// What the repository's own git folder, `git_dir`, holds: each folder
+/// under its `worktrees` but `own`, and the submodule git folders under
+/// its `modules` and under each of those folders' ([`module_folders`]).
+///
+/// # Errors
+///
+/// A [`CheckoutError`] naming the folder at fault when [`folder_entries`]
+/// fails for `worktrees`, when a folder there has a name that holds a
+/// character a rule would read as a pattern, or when [`module_folders`]
+/// fails.
+fn existing(git_dir: &Path, own: Option<&Path>) -> Result<Existing, CheckoutError> {
+    let worktrees = git_dir.join(WORKTREES);
+    let mut admin_folders = Vec::new();
+    for (name, path) in folder_entries(&worktrees)?.unwrap_or_default() {
+        if own == Some(path.as_path()) {
+            continue;
+        }
+        match literal(&path, &name) {
+            Ok(()) => admin_folders.push(name),
+            // A name a rule would read as a pattern (git allows `wt(2)`)
+            // is left to the `worktrees/*` pattern, as a folder added after
+            // the install is, rather than failing every install in the
+            // repository; but not one holding a control character, nor one
+            // holding submodule git folders, which no pattern would reach.
+            Err(err) => {
+                if name.chars().any(char::is_control) || !module_folders(&path)?.is_empty() {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    let mut modules = module_folders(git_dir)?;
+    for name in &admin_folders {
+        let rel = format!("{WORKTREES}/{name}");
+        let found = module_folders(&git_dir.join(&rel))?;
+        modules.extend(found.into_iter().map(|path| format!("{rel}/{path}")));
+    }
+    Ok(Existing {
+        admin_folders,
+        modules,
+    })
+}
+
+/// The name and path of each folder in `folder`, in name order, leaving
+/// out what is not a folder; `None` when `folder` is not there. The
+/// sandbox matches real paths, so a symbolic link to a folder, whose
+/// files a path through the link would not cover, is refused, and one to
+/// anything else, or to nothing, is left out with the other files.
+///
+/// # Errors
+///
+/// A [`CheckoutError`] naming the folder at fault when `folder` cannot be
+/// looked at or listed or is a symbolic link or not a folder, or when it
+/// holds a symbolic link to a folder or a folder whose name is not UTF-8.
+fn folder_entries(folder: &Path) -> Result<Option<Vec<(String, PathBuf)>>, CheckoutError> {
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.is_symlink() => return Err(unprotected(folder, "is a symbolic link")),
+        Ok(meta) if !meta.is_dir() => return Err(unprotected(folder, "is not a folder")),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(unprotected(
+                folder,
+                &format!("could not be looked at ({err})"),
             ));
         }
     }
-    Ok(Checkout::Linked { admin, common })
+    let unlisted =
+        |err: std::io::Error| unprotected(folder, &format!("could not be listed ({err})"));
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).map_err(unlisted)? {
+        let entry = entry.map_err(unlisted)?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|err| unprotected(&path, &format!("could not be looked at ({err})")))?;
+        if kind.is_symlink() {
+            if std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                return Err(unprotected(&path, "is a symbolic link to a folder"));
+            }
+            continue;
+        }
+        if !kind.is_dir() {
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| unprotected(&path, "has a name that is not UTF-8"))?;
+        found.push((name, path));
+    }
+    found.sort();
+    Ok(Some(found))
+}
+
+/// The path, relative to `git_dir`, of each submodule git folder under its
+/// `modules`, at any depth, in order: every folder there is looked
+/// through, a git folder's included, since a submodule's name may hold a
+/// `/` and so sit inside another's git folder, and each folder that
+/// [`may_be_git_folder`] is taken as one.
+///
+/// # Errors
+///
+/// As [`folder_entries`], for any folder looked through; when a git folder
+/// found has a path that holds a character a rule would read as a pattern;
+/// and when a folder is more than [`MAX_DEPTH`] folders below `modules`.
+fn module_folders(git_dir: &Path) -> Result<Vec<String>, CheckoutError> {
+    let mut found = Vec::new();
+    let mut to_look = vec![(git_dir.join(MODULES), MODULES.to_owned(), 0)];
+    while let Some((folder, rel, depth)) = to_look.pop() {
+        let Some(entries) = folder_entries(&folder)? else {
+            continue;
+        };
+        for (name, path) in entries {
+            if depth >= MAX_DEPTH {
+                return Err(unprotected(
+                    &path,
+                    "is too many folders deep to be looked through",
+                ));
+            }
+            let rel = format!("{rel}/{name}");
+            if may_be_git_folder(&path) {
+                literal(&path, &rel)?;
+                found.push(rel.clone());
+            }
+            to_look.push((path, rel, depth + 1));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Whether `folder` has the shape git looks for in a git folder, loosely,
+/// so as to name a folder too many rather than one too few: a `HEAD` that
+/// is not a folder (a symbolic link counts, as git writes one under
+/// `core.preferSymlinkRefs`), and an `objects` folder or, for a linked
+/// worktree's admin folder, a `commondir`. A `logs` folder, which holds a
+/// `HEAD` file too, has neither.
+fn may_be_git_folder(folder: &Path) -> bool {
+    let is = |name: &str, want_folder: bool| {
+        std::fs::symlink_metadata(folder.join(name)).is_ok_and(|meta| meta.is_dir() == want_folder)
+    };
+    is("HEAD", false) && (is("objects", true) || is("commondir", false))
 }
 
 /// The real path of the folder the first line of `file` names after
 /// `prefix`, relative to `base` when not absolute.
-fn named_folder(file: &Path, prefix: &str, base: &Path) -> Result<PathBuf, String> {
-    let text = std::fs::read_to_string(file).map_err(|err| {
-        format!(
-            "could not read {} ({err}), so the worktree's git files could not \
-             be protected",
-            file.display()
-        )
-    })?;
+fn named_folder(file: &Path, prefix: &str, base: &Path) -> Result<PathBuf, CheckoutError> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|err| unprotected(file, &format!("could not be read ({err})")))?;
     let named = text
         .lines()
         .next()
         .and_then(|line| line.strip_prefix(prefix))
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "{} does not name a folder on its first line, so the worktree's \
-                 git files could not be protected",
-                file.display()
-            )
-        })?;
+        .ok_or_else(|| unprotected(file, "does not name a folder on its first line"))?;
     let path = base.join(named);
     let real = std::fs::canonicalize(&path).map_err(|err| {
-        format!(
-            "{} names {}, which could not be found ({err}), so the worktree's \
-             git files could not be protected",
-            file.display(),
-            path.display()
+        unprotected(
+            file,
+            &format!("names {}, which could not be found ({err})", path.display()),
         )
     })?;
     if !real.is_dir() {
-        return Err(format!(
-            "{} names {}, which is not a folder, so the worktree's git files \
-             could not be protected",
-            file.display(),
-            real.display()
+        return Err(unprotected(
+            file,
+            &format!("names {}, which is not a folder", real.display()),
         ));
     }
     Ok(real)
 }
 
 /// The paths of the git files the install protects in `checkout`, each
-/// with whether it is a folder: in a plain checkout the [`GIT_DIR_FILES`]
-/// under `./.git`, relative to the worktree; in a linked worktree its
-/// `.git` file, then the [`ADMIN_FILES`] and the common git dir's
-/// [`GIT_DIR_FILES`] by absolute path. None outside a repository.
+/// with whether it is a folder, once each in this order. In a plain
+/// checkout, and in a folder with no repository, the paths of `./.git`
+/// ([`git_dir_paths`]), relative to the worktree. In a linked worktree its
+/// `.git` file, then its own [`ADMIN_FILES`], then, when the admin folder
+/// is not the common git dir, the [`GIT_DIR_FILES`] of every submodule git
+/// folder under its `modules`, by a pattern and by path, then the paths of
+/// the common git dir, all by absolute path. When the admin folder is the
+/// common git dir, only its admin files that are not among the
+/// [`GIT_DIR_FILES`] come before the common git dir's paths, so none is
+/// named twice.
 fn git_paths(checkout: &Checkout) -> Vec<(String, bool)> {
-    let is_folder = |file: &str| file == "hooks";
+    let mut paths = Vec::new();
     match checkout {
-        Checkout::NoRepository => Vec::new(),
-        Checkout::Plain => GIT_DIR_FILES
+        Checkout::NoRepository => git_dir_paths(&mut paths, "./.git", &Existing::default()),
+        Checkout::Plain(existing) => git_dir_paths(&mut paths, "./.git", existing),
+        Checkout::Linked {
+            admin,
+            common,
+            existing,
+            own_modules,
+        } => {
+            paths.push(("./.git".to_owned(), false));
+            let own = ADMIN_FILES
+                .iter()
+                .filter(|file| admin != common || !GIT_DIR_FILES.contains(file));
+            let admin_text = admin.to_string_lossy();
+            paths.extend(own.map(|file| (format!("{admin_text}/{file}"), false)));
+            if admin != common {
+                let modules = std::iter::once(format!("{admin_text}/{MODULES}/*"))
+                    .chain(own_modules.iter().map(|rel| format!("{admin_text}/{rel}")));
+                for folder in modules {
+                    paths.extend(git_dir_files(&folder));
+                }
+            }
+            git_dir_paths(&mut paths, &common.to_string_lossy(), existing);
+        }
+    }
+    paths
+}
+
+/// The [`GIT_DIR_FILES`] of the git folder `folder`, each with whether it
+/// is a folder.
+fn git_dir_files(folder: &str) -> impl Iterator<Item = (String, bool)> + '_ {
+    GIT_DIR_FILES
+        .iter()
+        .map(move |file| (format!("{folder}/{file}"), *file == "hooks"))
+}
+
+/// Adds the paths of a repository's own git folder, `git_dir`, to `paths`:
+/// its [`GIT_DIR_FILES`]; the [`ADMIN_FILES`] of every admin folder under
+/// it, by a pattern that matches any one folder name, then of each of
+/// `existing`'s admin folders by name; then the [`GIT_DIR_FILES`] of every
+/// submodule's git folder one folder down under its `modules` and under
+/// each admin folder's, by patterns, then of each of `existing`'s
+/// submodule git folders, at any depth, by path.
+fn git_dir_paths(paths: &mut Vec<(String, bool)>, git_dir: &str, existing: &Existing) {
+    paths.extend(git_dir_files(git_dir));
+    let admin_folders = existing.admin_folders.iter().map(String::as_str);
+    for folder in std::iter::once("*").chain(admin_folders) {
+        paths.extend(
+            ADMIN_FILES
+                .iter()
+                .map(|file| (format!("{git_dir}/{WORKTREES}/{folder}/{file}"), false)),
+        );
+    }
+    let modules = [
+        format!("{git_dir}/{MODULES}/*"),
+        format!("{git_dir}/{WORKTREES}/*/{MODULES}/*"),
+    ]
+    .into_iter()
+    .chain(
+        existing
+            .modules
             .iter()
-            .map(|file| (format!("./.git/{file}"), is_folder(file)))
-            .collect(),
-        Checkout::Linked { admin, common } => std::iter::once(("./.git".to_owned(), false))
-            .chain(
-                ADMIN_FILES
-                    .iter()
-                    .map(|file| (admin.join(file).to_string_lossy().into_owned(), false)),
-            )
-            .chain(GIT_DIR_FILES.iter().map(|file| {
-                (
-                    common.join(file).to_string_lossy().into_owned(),
-                    is_folder(file),
-                )
-            }))
-            .collect(),
+            .map(|rel| format!("{git_dir}/{rel}")),
+    );
+    for folder in modules {
+        paths.extend(git_dir_files(&folder));
     }
 }
 
@@ -241,7 +550,8 @@ fn git_paths(checkout: &Checkout) -> Vec<(String, bool)> {
 /// install protects, relative to the worktree (a leading `./` anchors a
 /// sandbox path in the local settings at the session's working folder);
 /// then the checkout's git files (a leading `/` is the root of the disk
-/// in a sandbox path, and a folder covers all it holds).
+/// in a sandbox path, a folder covers all it holds, and a `*` matches any
+/// one folder name).
 pub fn deny_write(checkout: &Checkout) -> impl Iterator<Item = String> {
     crate::install::PROTECTED
         .iter()
@@ -253,7 +563,7 @@ pub fn deny_write(checkout: &Checkout) -> impl Iterator<Item = String> {
 /// the file tools, which run outside the sandbox. In a permission rule a
 /// single leading `/` anchors at the session's working folder, so a
 /// `./` path becomes `/...` and an absolute path `//...`; a folder gets
-/// `/**`.
+/// `/**`, and a `*` keeps matching any one folder name.
 pub fn git_edit_rules(checkout: &Checkout) -> impl Iterator<Item = String> {
     git_paths(checkout).into_iter().map(|(path, folder)| {
         let rule = path
@@ -366,7 +676,7 @@ fn add_all(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -402,7 +712,24 @@ mod tests {
                     "denyWrite": [
                         "./.claude/settings.local.json",
                         "./.claude/ostinato-session",
-                        "./.claude/settings.json"
+                        "./.claude/settings.json",
+                        // No repository yet: the entries a plain checkout
+                        // with no linked worktrees gets.
+                        "./.git/config",
+                        "./.git/config.worktree",
+                        "./.git/hooks",
+                        "./.git/commondir",
+                        "./.git/worktrees/*/commondir",
+                        "./.git/worktrees/*/gitdir",
+                        "./.git/worktrees/*/config.worktree",
+                        "./.git/modules/*/config",
+                        "./.git/modules/*/config.worktree",
+                        "./.git/modules/*/hooks",
+                        "./.git/modules/*/commondir",
+                        "./.git/worktrees/*/modules/*/config",
+                        "./.git/worktrees/*/modules/*/config.worktree",
+                        "./.git/worktrees/*/modules/*/hooks",
+                        "./.git/worktrees/*/modules/*/commondir"
                     ]
                 },
                 "network": {
@@ -545,8 +872,9 @@ mod tests {
         );
     }
 
-    /// A fresh scratch folder for one test, by its real path.
-    fn scratch(name: &str) -> PathBuf {
+    /// A fresh scratch folder for one test, by its real path. The caller
+    /// removes it.
+    pub(crate) fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("osti-sandbox-{}-{name}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
@@ -569,6 +897,17 @@ mod tests {
         let admin = common.join("worktrees/wt");
         std::fs::create_dir_all(&admin).unwrap();
         std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        // Another worktree's admin folder, and a stray file beside it,
+        // which is no admin folder.
+        std::fs::create_dir_all(common.join("worktrees/other")).unwrap();
+        std::fs::write(common.join("worktrees/stray"), "").unwrap();
+        // Submodule git folders: one whose name holds a slash, with one of
+        // its own; one in the other worktree's admin folder; one in this
+        // worktree's own.
+        git_folder(&common.join("modules/vendor/lib"));
+        git_folder(&common.join("modules/vendor/lib/modules/inner"));
+        git_folder(&common.join("worktrees/other/modules/s"));
+        git_folder(&admin.join("modules/own"));
         let worktree = dir.join("wt");
         std::fs::create_dir_all(&worktree).unwrap();
         // Relative, as `git worktree add --relative-paths` writes it.
@@ -578,7 +917,17 @@ mod tests {
             found,
             Checkout::Linked {
                 admin: admin.clone(),
-                common: common.clone()
+                common: common.clone(),
+                existing: Existing {
+                    // Its own admin folder is not among the others.
+                    admin_folders: vec!["other".to_owned()],
+                    modules: vec![
+                        "modules/vendor/lib".to_owned(),
+                        "modules/vendor/lib/modules/inner".to_owned(),
+                        "worktrees/other/modules/s".to_owned(),
+                    ],
+                },
+                own_modules: vec!["modules/own".to_owned()],
             }
         );
         let mut settings = j(json!({}));
@@ -586,21 +935,43 @@ mod tests {
         add_sandbox(&mut settings, &found).unwrap();
         let admin_text = admin.to_string_lossy();
         let common_text = common.to_string_lossy();
-        assert_eq!(
-            deny_write_of(&settings),
-            [
-                "./.claude/settings.local.json".to_owned(),
-                "./.claude/ostinato-session".to_owned(),
-                "./.claude/settings.json".to_owned(),
-                "./.git".to_owned(),
-                format!("{admin_text}/commondir"),
-                format!("{admin_text}/gitdir"),
-                format!("{admin_text}/config.worktree"),
-                format!("{common_text}/config"),
-                format!("{common_text}/config.worktree"),
-                format!("{common_text}/hooks"),
-            ]
-        );
+        let mut want = vec![
+            "./.claude/settings.local.json".to_owned(),
+            "./.claude/ostinato-session".to_owned(),
+            "./.claude/settings.json".to_owned(),
+            "./.git".to_owned(),
+            format!("{admin_text}/commondir"),
+            format!("{admin_text}/gitdir"),
+            format!("{admin_text}/config.worktree"),
+        ];
+        // Its own submodules' git files, by pattern and by path.
+        want.extend(four(&format!("{admin_text}/modules/*")));
+        want.extend(four(&format!("{admin_text}/modules/own")));
+        want.extend([
+            format!("{common_text}/config"),
+            format!("{common_text}/config.worktree"),
+            format!("{common_text}/hooks"),
+            // Git reads commondir in the common git dir too.
+            format!("{common_text}/commondir"),
+            // Every other worktree's admin files, by pattern.
+            format!("{common_text}/worktrees/*/commondir"),
+            format!("{common_text}/worktrees/*/gitdir"),
+            format!("{common_text}/worktrees/*/config.worktree"),
+            // And by name, for each there at install time.
+            format!("{common_text}/worktrees/other/commondir"),
+            format!("{common_text}/worktrees/other/gitdir"),
+            format!("{common_text}/worktrees/other/config.worktree"),
+        ]);
+        // Every submodule's git files, by pattern, in the common git dir
+        // and in every admin folder, then by path for each there.
+        want.extend(four(&format!("{common_text}/modules/*")));
+        want.extend(four(&format!("{common_text}/worktrees/*/modules/*")));
+        want.extend(four(&format!("{common_text}/modules/vendor/lib")));
+        want.extend(four(&format!(
+            "{common_text}/modules/vendor/lib/modules/inner"
+        )));
+        want.extend(four(&format!("{common_text}/worktrees/other/modules/s")));
+        assert_eq!(deny_write_of(&settings), want);
         // Never the admin folder or the common git dir itself, which hold
         // HEAD, the index, refs and objects that a commit writes.
         let denied = deny_write_of(&settings);
@@ -616,26 +987,403 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn a_plain_checkout_denies_only_its_config_and_hooks() {
-        let dir = scratch("plain");
-        assert_eq!(checkout(&dir).unwrap(), Checkout::NoRepository);
-        let mut settings = j(json!({}));
-        add_sandbox(&mut settings, &Checkout::NoRepository).unwrap();
-        assert!(!deny_write_of(&settings).iter().any(|p| p.contains(".git")));
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        assert_eq!(checkout(&dir).unwrap(), Checkout::Plain);
-        let mut settings = j(json!({}));
-        add_sandbox(&mut settings, &Checkout::Plain).unwrap();
-        // The .git folder itself, HEAD, the index, refs and objects stay
-        // writable, or commits fail.
-        let git: Vec<String> = deny_write_of(&settings)
+    /// The git entries of `settings`' denyWrite.
+    fn git_entries(settings: &Json) -> Vec<String> {
+        deny_write_of(settings)
             .into_iter()
             .filter(|p| p.contains(".git"))
-            .collect();
+            .collect()
+    }
+
+    /// The four entries of the git folder `folder`, in order.
+    fn four(folder: &str) -> [String; 4] {
+        [
+            format!("{folder}/config"),
+            format!("{folder}/config.worktree"),
+            format!("{folder}/hooks"),
+            format!("{folder}/commondir"),
+        ]
+    }
+
+    /// Makes `folder` look like a git folder: a HEAD file and an objects
+    /// folder in it.
+    fn git_folder(folder: &Path) {
+        std::fs::create_dir_all(folder.join("objects")).unwrap();
+        std::fs::write(folder.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    #[test]
+    fn a_plain_checkout_and_a_folder_with_no_repository_deny_the_same_git_files() {
+        let dir = scratch("plain");
+        assert_eq!(checkout(&dir).unwrap(), Checkout::NoRepository);
+        let mut none = j(json!({}));
+        add_sandbox(&mut none, &Checkout::NoRepository).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let found = checkout(&dir).unwrap();
+        assert_eq!(found, Checkout::Plain(Existing::default()));
+        let mut plain = j(json!({}));
+        add_sandbox(&mut plain, &found).unwrap();
+        // The .git folder itself, HEAD, the index, refs and objects stay
+        // writable, or commits fail; the files that move config or run
+        // code do not, in .git and in every admin folder under it.
         assert_eq!(
-            git,
-            ["./.git/config", "./.git/config.worktree", "./.git/hooks"]
+            git_entries(&plain),
+            [
+                "./.git/config",
+                "./.git/config.worktree",
+                "./.git/hooks",
+                "./.git/commondir",
+                "./.git/worktrees/*/commondir",
+                "./.git/worktrees/*/gitdir",
+                "./.git/worktrees/*/config.worktree",
+                "./.git/modules/*/config",
+                "./.git/modules/*/config.worktree",
+                "./.git/modules/*/hooks",
+                "./.git/modules/*/commondir",
+                "./.git/worktrees/*/modules/*/config",
+                "./.git/worktrees/*/modules/*/config.worktree",
+                "./.git/worktrees/*/modules/*/hooks",
+                "./.git/worktrees/*/modules/*/commondir",
+            ]
+        );
+        // With no repository yet, the same entries.
+        assert_eq!(git_entries(&none), git_entries(&plain));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_admin_folder_there_at_install_time_is_also_named() {
+        let dir = scratch("plain-admin-folders");
+        let worktrees = dir.join(".git/worktrees");
+        // Made out of order: the entries come in name order.
+        for name in ["b", "a"] {
+            std::fs::create_dir_all(worktrees.join(name)).unwrap();
+        }
+        std::fs::write(worktrees.join("stray"), "").unwrap();
+        let found = checkout(&dir).unwrap();
+        assert_eq!(
+            found,
+            Checkout::Plain(Existing {
+                admin_folders: vec!["a".to_owned(), "b".to_owned()],
+                modules: Vec::new(),
+            })
+        );
+        let mut settings = j(json!({}));
+        add_sandbox(&mut settings, &found).unwrap();
+        add_sandbox(&mut settings, &found).unwrap();
+        // Named as well as matched, so the sandbox refuses renaming the
+        // folder aside; after the pattern and before the submodules.
+        assert_eq!(
+            git_entries(&settings),
+            [
+                "./.git/config",
+                "./.git/config.worktree",
+                "./.git/hooks",
+                "./.git/commondir",
+                "./.git/worktrees/*/commondir",
+                "./.git/worktrees/*/gitdir",
+                "./.git/worktrees/*/config.worktree",
+                "./.git/worktrees/a/commondir",
+                "./.git/worktrees/a/gitdir",
+                "./.git/worktrees/a/config.worktree",
+                "./.git/worktrees/b/commondir",
+                "./.git/worktrees/b/gitdir",
+                "./.git/worktrees/b/config.worktree",
+                "./.git/modules/*/config",
+                "./.git/modules/*/config.worktree",
+                "./.git/modules/*/hooks",
+                "./.git/modules/*/commondir",
+                "./.git/worktrees/*/modules/*/config",
+                "./.git/worktrees/*/modules/*/config.worktree",
+                "./.git/worktrees/*/modules/*/hooks",
+                "./.git/worktrees/*/modules/*/commondir",
+            ]
+        );
+        // A folder name a rule would read as a pattern, which git allows
+        // (`git worktree add ../wt(3)`), is not named and does not fail
+        // the install: the `worktrees/*` pattern covers it, as it covers a
+        // folder added later. What is found is the same as without it.
+        for odd in ["odd*", "wt(3)", "a[1]", "b{2}", "c\\4"] {
+            let odd = worktrees.join(odd);
+            std::fs::create_dir_all(&odd).unwrap();
+            assert_eq!(checkout(&dir).unwrap(), found, "{}", odd.display());
+            std::fs::remove_dir_all(&odd).unwrap();
+        }
+        // But one holding a submodule git folder still fails, since the
+        // patterns reach only one level below it, and so does a control
+        // character.
+        let odd = worktrees.join("wt(3)");
+        let sub = odd.join("modules/a");
+        std::fs::create_dir_all(sub.join("objects")).unwrap();
+        std::fs::write(sub.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, odd);
+        assert!(err.why.contains("pattern"), "{err}");
+        std::fs::remove_dir_all(&odd).unwrap();
+        let odd = worktrees.join("wt\u{7}");
+        std::fs::create_dir_all(&odd).unwrap();
+        assert_eq!(checkout(&dir).unwrap_err().path, odd);
+        std::fs::remove_dir_all(&odd).unwrap();
+        // So does a symbolic link, which git never puts there.
+        let link = worktrees.join("link");
+        std::os::unix::fs::symlink(worktrees.join("a"), &link).unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, link);
+        assert!(err.why.starts_with("is a symbolic link"), "{err}");
+        std::fs::remove_file(&link).unwrap();
+        // A worktrees that is not a folder, or is a symbolic link, whose
+        // entries would not be where the sandbox looks, fails, naming it.
+        std::fs::rename(&worktrees, dir.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &worktrees).unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, worktrees);
+        assert_eq!(err.why, format!("is a symbolic link, {UNPROTECTED}"));
+        std::fs::remove_file(&worktrees).unwrap();
+        std::fs::write(&worktrees, "").unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, worktrees);
+        assert!(err.why.starts_with("is not a folder"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_submodule_git_folder_there_at_install_time_is_named_at_any_depth() {
+        let dir = scratch("plain-modules");
+        let git = dir.join(".git");
+        git_folder(&git.join("modules/a"));
+        git_folder(&git.join("modules/a/modules/b"));
+        // A submodule named after its path, vendor/lib: vendor is no git
+        // folder, so it is looked through.
+        git_folder(&git.join("modules/vendor/lib"));
+        // Submodules a and a/c: a/c sits inside a's git folder, which is
+        // looked through as well as its modules.
+        git_folder(&git.join("modules/a/c"));
+        // A HEAD planted above a real submodule git folder hides nothing.
+        git_folder(&git.join("modules/x"));
+        git_folder(&git.join("modules/x/y/z"));
+        // A git folder whose HEAD is a symbolic link counts as one.
+        std::fs::create_dir_all(git.join("modules/linked/objects")).unwrap();
+        std::os::unix::fs::symlink(git.join("modules/a/HEAD"), git.join("modules/linked/HEAD"))
+            .unwrap();
+        // An odd name that is no git folder and holds none does not fail:
+        // nothing is written for it.
+        std::fs::create_dir_all(git.join("modules/a/refs/odd*")).unwrap();
+        // A logs folder holds a HEAD file but is no git folder; a linked
+        // worktree's admin folder, with a commondir and no objects, is.
+        std::fs::create_dir_all(git.join("modules/a/logs")).unwrap();
+        std::fs::write(git.join("modules/a/logs/HEAD"), "").unwrap();
+        let sub_admin = git.join("modules/a/worktrees/w");
+        std::fs::create_dir_all(&sub_admin).unwrap();
+        std::fs::write(sub_admin.join("HEAD"), "").unwrap();
+        std::fs::write(sub_admin.join("commondir"), "../..\n").unwrap();
+        // Nor does a symbolic link to a file, such as a hook.
+        std::fs::create_dir_all(git.join("modules/a/hooks")).unwrap();
+        std::os::unix::fs::symlink(
+            git.join("modules/a/HEAD"),
+            git.join("modules/a/hooks/pre-commit"),
+        )
+        .unwrap();
+        // One in an admin folder.
+        git_folder(&git.join("worktrees/wt/modules/s"));
+        std::fs::write(git.join("modules/stray"), "").unwrap();
+        let found = checkout(&dir).unwrap();
+        assert_eq!(
+            found,
+            Checkout::Plain(Existing {
+                admin_folders: vec!["wt".to_owned()],
+                modules: vec![
+                    "modules/a".to_owned(),
+                    "modules/a/c".to_owned(),
+                    "modules/a/modules/b".to_owned(),
+                    "modules/a/worktrees/w".to_owned(),
+                    "modules/linked".to_owned(),
+                    "modules/vendor/lib".to_owned(),
+                    "modules/x".to_owned(),
+                    "modules/x/y/z".to_owned(),
+                    "worktrees/wt/modules/s".to_owned(),
+                ],
+            })
+        );
+        let mut settings = j(json!({}));
+        add_sandbox(&mut settings, &found).unwrap();
+        let entries = git_entries(&settings);
+        // Named after both patterns, so none can be renamed aside, nor
+        // can a folder holding one.
+        let named: Vec<String> = [
+            "./.git/modules/a",
+            "./.git/modules/a/c",
+            "./.git/modules/a/modules/b",
+            "./.git/modules/a/worktrees/w",
+            "./.git/modules/linked",
+            "./.git/modules/vendor/lib",
+            "./.git/modules/x",
+            "./.git/modules/x/y/z",
+            "./.git/worktrees/wt/modules/s",
+        ]
+        .iter()
+        .flat_map(|folder| four(folder))
+        .collect();
+        assert_eq!(entries[entries.len() - named.len()..], named[..]);
+        let mut rules = git_edit_rules(&found);
+        assert!(rules.any(|rule| rule == "Edit(/.git/modules/a/modules/b/hooks/**)"));
+
+        // A symbolic link to a folder anywhere looked through fails,
+        // naming it.
+        let link = git.join("modules/vendor/link");
+        std::os::unix::fs::symlink(git.join("modules/a"), &link).unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, link);
+        assert!(err.why.starts_with("is a symbolic link"), "{err}");
+        std::fs::remove_file(&link).unwrap();
+        // So does a git folder whose path a rule would read as a pattern.
+        let odd = git.join("modules/a/modules/odd[1]");
+        git_folder(&odd);
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, odd);
+        assert!(err.why.contains("pattern"), "{err}");
+        std::fs::remove_dir_all(&odd).unwrap();
+        // And a modules that is a symbolic link.
+        let modules = git.join("modules/a/modules");
+        std::fs::rename(&modules, dir.join("moved")).unwrap();
+        std::os::unix::fs::symlink(dir.join("moved"), &modules).unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, modules);
+        std::fs::remove_file(&modules).unwrap();
+        std::fs::remove_dir_all(dir.join("moved")).unwrap();
+        // Folders deeper than the walk goes fail, naming the first too
+        // deep; one less is fine.
+        let mut deep = git.join("modules/deep");
+        for _ in 1..MAX_DEPTH {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        assert!(checkout(&dir).is_ok());
+        std::fs::create_dir_all(deep.join("d")).unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, deep.join("d"));
+        assert!(err.why.starts_with("is too many folders deep"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_git_folder_with_no_commondir_is_its_own_common_git_dir() {
+        // A submodule's .git file, or one git clone --separate-git-dir
+        // writes, names a git folder that has no commondir.
+        let dir = scratch("no-commondir");
+        let git_dir = dir.join("main/.git/modules/sub");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let worktree = dir.join("main/sub");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        let found = checkout(&worktree).unwrap();
+        assert_eq!(
+            found,
+            Checkout::Linked {
+                admin: git_dir.clone(),
+                common: git_dir.clone(),
+                existing: Existing::default(),
+                own_modules: Vec::new(),
+            }
+        );
+        let mut settings = j(json!({}));
+        add_sandbox(&mut settings, &found).unwrap();
+        let git = git_dir.to_string_lossy();
+        // Each file once, though the folder is both admin and common: of
+        // its admin files only gitdir comes before its own git files.
+        // The superproject's git folder gets no entries.
+        assert_eq!(
+            git_entries(&settings),
+            [
+                "./.git".to_owned(),
+                format!("{git}/gitdir"),
+                format!("{git}/config"),
+                format!("{git}/config.worktree"),
+                format!("{git}/hooks"),
+                format!("{git}/commondir"),
+                format!("{git}/worktrees/*/commondir"),
+                format!("{git}/worktrees/*/gitdir"),
+                format!("{git}/worktrees/*/config.worktree"),
+                format!("{git}/modules/*/config"),
+                format!("{git}/modules/*/config.worktree"),
+                format!("{git}/modules/*/hooks"),
+                format!("{git}/modules/*/commondir"),
+                format!("{git}/worktrees/*/modules/*/config"),
+                format!("{git}/worktrees/*/modules/*/config.worktree"),
+                format!("{git}/worktrees/*/modules/*/hooks"),
+                format!("{git}/worktrees/*/modules/*/commondir"),
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_commondir_that_cannot_be_looked_at_or_read_fails() {
+        let dir = scratch("bad-commondir");
+        let admin = dir.join("admin");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: ./admin\n").unwrap();
+        // A commondir that is a link to nothing is there, but cannot be
+        // read: not taken as missing.
+        std::os::unix::fs::symlink(dir.join("nowhere"), admin.join("commondir")).unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, admin.join("commondir"));
+        assert!(err.why.starts_with("could not be read ("), "{err}");
+        std::fs::remove_file(admin.join("commondir")).unwrap();
+        // An admin folder that cannot be searched: whether commondir is
+        // there cannot be told, which is not the same as its being missing.
+        // This assumes the tests do not run as root, which could search it.
+        std::fs::set_permissions(
+            &admin,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .unwrap();
+        let err = checkout(&dir);
+        std::fs::set_permissions(
+            &admin,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        )
+        .unwrap();
+        let err = err.unwrap_err();
+        assert_eq!(err.path, admin.join("commondir"));
+        assert!(err.why.starts_with("could not be looked at ("), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_error_names_the_file_at_fault_once() {
+        let dir = scratch("error-text");
+        let admin = dir.join("admin");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: ./admin\n").unwrap();
+        std::fs::write(admin.join("commondir"), "../nowhere\n").unwrap();
+        // The fault is in commondir, so commondir is named, not .git.
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, admin.join("commondir"));
+        let text = err.to_string();
+        let commondir = admin.join("commondir").display().to_string();
+        assert!(
+            text.starts_with(&format!(
+                "{commondir} names {}/../nowhere, which could not be found (",
+                admin.display()
+            )),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("), so the worktree's git files could not be protected"),
+            "{text}"
+        );
+        assert_eq!(text.matches(&commondir).count(), 1, "{text}");
+        assert!(!text.contains(&format!("{}/.git", dir.display())), "{text}");
+        // A fault in the .git file names the .git file, once.
+        std::fs::write(dir.join(".git"), "not a gitdir line\n").unwrap();
+        let dot_git = dir.join(".git").display().to_string();
+        assert_eq!(
+            checkout(&dir).unwrap_err().to_string(),
+            format!(
+                "{dot_git} does not name a folder on its first line, so the \
+                 worktree's git files could not be protected"
+            )
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -649,30 +1397,55 @@ mod tests {
             "gitdir:\n",
             "gitdir: ./missing\n",
             "gitdir: ./a-file\n",
-            // An admin folder with no commondir.
-            "gitdir: ./admin\n",
         ] {
-            std::fs::create_dir_all(dir.join("admin")).unwrap();
             std::fs::write(dir.join(".git"), text).unwrap();
             let err = checkout(&dir).unwrap_err();
-            assert!(err.contains("could not be protected"), "{text}: {err}");
+            assert_eq!(err.path, dir.join(".git"), "{text}");
+            assert!(err.why.contains("could not be protected"), "{text}: {err}");
         }
-        // A commondir that names no folder.
-        std::fs::write(dir.join("admin/commondir"), "../nowhere\n").unwrap();
+        // A .git file naming an ordinary folder, with no commondir and no
+        // HEAD file, is not taken as naming a git folder.
+        let admin = dir.join("admin");
+        std::fs::create_dir_all(&admin).unwrap();
         std::fs::write(dir.join(".git"), "gitdir: ./admin\n").unwrap();
-        assert!(checkout(&dir).is_err());
-        // A path a rule would read as a pattern.
-        let odd = dir.join("odd[1]");
-        std::fs::create_dir_all(&odd).unwrap();
-        std::fs::write(odd.join("commondir"), ".\n").unwrap();
-        std::fs::write(dir.join(".git"), "gitdir: ./odd[1]\n").unwrap();
         let err = checkout(&dir).unwrap_err();
-        assert!(err.contains("pattern"), "{err}");
+        assert_eq!(err.path, admin);
+        assert!(err.why.starts_with("is not a git folder: "), "{err}");
+        // Nor is one whose HEAD is a folder, or a symbolic link to a file.
+        std::fs::create_dir_all(admin.join("HEAD")).unwrap();
+        assert_eq!(checkout(&dir).unwrap_err().path, admin);
+        std::fs::remove_dir_all(admin.join("HEAD")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a-file"), admin.join("HEAD")).unwrap();
+        assert_eq!(checkout(&dir).unwrap_err().path, admin);
+        std::fs::remove_file(admin.join("HEAD")).unwrap();
+        // With a HEAD file it is its own common git dir.
+        std::fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(matches!(
+            checkout(&dir).unwrap(),
+            Checkout::Linked { common, .. } if common == admin
+        ));
+        // A commondir that names no folder.
+        std::fs::write(dir.join("admin/commondir"), "../a-file\n").unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: ./admin\n").unwrap();
+        let err = checkout(&dir).unwrap_err();
+        assert_eq!(err.path, dir.join("admin/commondir"));
+        assert!(err.why.contains("which is not a folder"), "{err}");
+        // A path a rule would read as a pattern, or as an escape.
+        for odd in ["odd[1]", "odd*", "odd\\1"] {
+            let odd_dir = dir.join(odd);
+            std::fs::create_dir_all(&odd_dir).unwrap();
+            std::fs::write(odd_dir.join("commondir"), ".\n").unwrap();
+            std::fs::write(dir.join(".git"), format!("gitdir: ./{odd}\n")).unwrap();
+            let err = checkout(&dir).unwrap_err();
+            assert_eq!(err.path, odd_dir, "{odd}");
+            assert!(err.why.contains("pattern"), "{err}");
+        }
         // A .git that is a symbolic link, even to a folder, is refused.
         std::fs::remove_file(dir.join(".git")).unwrap();
         std::os::unix::fs::symlink(dir.join("admin"), dir.join(".git")).unwrap();
         let err = checkout(&dir).unwrap_err();
-        assert!(err.contains("symbolic link"), "{err}");
+        assert_eq!(err.path, dir.join(".git"));
+        assert!(err.why.contains("symbolic link"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
