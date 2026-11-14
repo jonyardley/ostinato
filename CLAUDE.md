@@ -8,9 +8,11 @@ guards an unattended session against marking ready or merging. Readers such
 as the Cockpit and the weekly report read the record files. GitHub only to
 start; items are host neutral keys such as `intrada#2806`.
 
-The plan: docs/plan.md holds the build plan page's lane table and ownership
-map, plus the foundation's additions to the map, listed there. The page
-stays the source of truth.
+The plan: docs/plan.md is the source of truth for the plan across Ostinato,
+Intrada and the Cockpit: the lane table, the ownership map, the identity work
+and the foundation's additions to the map. The build plan page is history, and
+this file supersedes it. The Build order board
+(https://github.com/users/jonyardley/projects/3) is the plan's live view.
 
 ## Where code goes
 
