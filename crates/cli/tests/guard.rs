@@ -939,6 +939,23 @@ fn install_with_force_names_this_osti_from_a_build_folder() -> TestResult {
     );
     // Without --default-branch, install writes no marker.
     assert!(!worktree.join(".claude/ostinato-session").exists());
+
+    // The variable still wins over --force.
+    let out = osti(
+        &["guard", "install", "--worktree", &worktree_arg, "--force"],
+        "",
+        &dir,
+        &[
+            ("PATH", &empty.to_string_lossy()),
+            (OSTI_VAR, "/opt/osti/bin/osti"),
+        ],
+    )?;
+    assert_eq!(code(&out), Some(0));
+    let text = std::fs::read_to_string(worktree.join(".claude/settings.local.json"))?;
+    assert!(
+        text.contains("'/opt/osti/bin/osti' guard || exit 2"),
+        "{text}"
+    );
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
