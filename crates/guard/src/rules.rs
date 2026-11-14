@@ -703,6 +703,13 @@ impl Walk<'_> {
         if head.text == "function" {
             return self.function(args, cmd);
         }
+        // `NAME() { BODY; }`: the reader takes `()` as an empty subshell,
+        // so the body's first command follows `{` among this one's words.
+        // A command given a lone `{` as its first argument is read the
+        // same way, which only checks more.
+        if args.first().is_some_and(|w| !w.dynamic && w.text == "{") {
+            return self.function(words, cmd);
+        }
         let name = head.base();
         if ZSH_MODIFIERS.contains(&name.as_str()) {
             return self.inner(cmd, args.to_vec());
@@ -774,8 +781,9 @@ impl Walk<'_> {
         None
     }
 
-    /// `function NAME { BODY; }`: the body's first command shares this
-    /// one's words, so it is checked as a command of its own.
+    /// `function NAME { BODY; }` or `NAME() { BODY; }`, given the words
+    /// from NAME on: the body's first command shares this one's words, so
+    /// it is checked as a command of its own.
     fn function(&mut self, args: &[Word], cmd: &Simple) -> Verdict {
         if self.mentions.strict() {
             return Some(format!(
@@ -4194,6 +4202,23 @@ mod tests {
             "env --default-signal=INT cargo test",
             "env -v FOO=1 cargo test",
             "env -- FOO=1 cargo test",
+        ]);
+    }
+
+    #[test]
+    fn checks_a_functions_body_from_its_first_word() {
+        assert_refused(&[
+            "f() { unset GH_TOKEN; }; f",
+            "f() { env -u GIT_CONFIG_COUNT git credential fill; }; f",
+            "f() { GIT_CONFIG_COUNT=0 git credential fill; }; f",
+            "f () { unset GIT_CONFIG_COUNT; }",
+            "function f() { unset GH_TOKEN; }",
+            "f() { rm .claude/ostinato-session; }",
+        ]);
+        assert_allowed(&[
+            "f() { echo hi; }; f",
+            "f () { cargo test; }",
+            "f()\n{\n  ls\n}",
         ]);
     }
 

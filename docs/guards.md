@@ -244,11 +244,12 @@ Hiding what runs:
   wrapper's arguments (`timeout 60 gh api ...`, `command git send-pack`,
   `sudo -u me bash -c ...`), every argument of a shell (`bash -c`, `sh
   -c`, `eval`, `ssh`, `trap`, `alias` and the like) read as shell, and the
-  body of `function f { ...; }`. A shell string the reader cannot follow,
-  or one built from a variable (`bash -c "$X"`), is refused; nesting is
-  followed eight deep. The same goes for any other command given gh or
-  git as an argument (zsh's `noglob git ...`, `p git ...` after a
-  function `p`): what follows is read as a command. For `bisect run` and
+  body of `function f { ...; }` and `f() { ...; }`, from its first word. A
+  shell string the reader cannot follow, or one built from a variable
+  (`bash -c "$X"`), is refused; nesting is followed eight deep. The same
+  goes for any other command given gh, git or env as an argument (zsh's
+  `noglob git ...`, `p git ...` after a function `p`): what follows is
+  read as a command. For `bisect run` and
   `submodule foreach`, which run their arguments, the first gh, git or
   wrapper after the subcommand, every word naming gh or git, and the
   words joined into one line are read as shell, so `run 'g\it' ...` is
