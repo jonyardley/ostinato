@@ -2004,6 +2004,15 @@ fn env_long<'w>(
         [only] => **only,
         _ => return Err(env_unknown(&word.text)),
     };
+    // `--spl` and the like: env splits the value into options and a
+    // command the guard cannot see.
+    if name == "split-string" {
+        return Err(
+            "env -S splits a string into a command line the guard cannot \
+             follow. Write the command out after env."
+                .to_owned(),
+        );
+    }
     if name == "ignore-environment" {
         return Err(env_clears_all());
     }
@@ -4318,6 +4327,9 @@ mod tests {
             "env -P /bin -u GH_TOKEN gh pr list",
             "env -0v -u GH_TOKEN gh pr list",
             "env --uns GH_TOKEN gh pr list",
+            // GNU takes any unique abbreviation of --split-string.
+            "env --spl '-u GH_TOKEN' gh pr list",
+            "env --split=-i gh pr list",
             "env --unse=GH_TOKEN gh pr list",
             "env --ign gh pr list",
             "env -Z -u GH_TOKEN gh pr list",
