@@ -582,7 +582,7 @@ fn deny_rules() -> serde_json::Value {
 /// `Edit` rules for the files that keep the guard in place, then the
 /// `Read` rules for the owner's credentials, a folder's contents as well
 /// as the folder, then the `Edit` rules for every session's env file and
-/// cargo's unpacked sources.
+/// the five cargo folders builds compile from.
 fn base_deny_rules() -> serde_json::Value {
     serde_json::json!([
         "Edit(/.claude/settings.local.json)",

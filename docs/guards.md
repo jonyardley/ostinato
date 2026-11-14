@@ -1208,7 +1208,10 @@ sets `"blockWritesOutsideWorkingDirectories": true`.
   blocks the Keychain: with it left out, `security find-generic-password`
   worked inside the sandbox in the research run. `~/.claude` as a whole
   cannot be denied, since the session's env file lives under it.
-- `allowWrite` holds the folders cargo writes to outside the worktree; a
+- `allowWrite` holds `~/.cargo/advisory-dbs`, where `cargo deny` writes
+  its advisories, and cargo's registry and git folders, out of which
+  `denyWrite` carves every folder cargo fetches into, so in practice a
+  session's cargo writes only the advisories outside the worktree; a
   sandboxed command may otherwise write only to its working folder and
   the temporary folder. `~/.rustup` is not among them, since its
   toolchains run outside the sandbox too, so the toolchain a project
