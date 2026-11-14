@@ -102,18 +102,26 @@ fn bash_event(command: &str, cwd: &Path) -> String {
 
 /// A `PreToolUse` event for a Monitor command, in the shape Claude Code
 /// 2.1.325 sent (docs/guards.md, "Monitor").
-fn monitor_event(command: &str, cwd: &Path) -> String {
-    serde_json::json!({
+fn monitor_event(command: &str, cwd: &Path) -> Result<String, Box<dyn Error>> {
+    monitor_input_event(
+        &serde_json::json!({ "description": "a test", "timeout_ms": 60000, "command": command }),
+        cwd,
+    )
+}
+
+/// A `PreToolUse` event for the Monitor tool with `input` as its
+/// `tool_input`, whatever shape that has.
+fn monitor_input_event(input: &serde_json::Value, cwd: &Path) -> Result<String, Box<dyn Error>> {
+    Ok(serde_json::to_string(&serde_json::json!({
         "session_id": "00000000-0000-0000-0000-000000000000",
         "transcript_path": "/nowhere/session.jsonl",
         "cwd": cwd.to_string_lossy(),
         "permission_mode": "auto",
         "hook_event_name": "PreToolUse",
         "tool_name": "Monitor",
-        "tool_input": { "description": "a test", "timeout_ms": 60000, "command": command },
+        "tool_input": input,
         "tool_use_id": "toolu_test",
-    })
-    .to_string()
+    }))?)
 }
 
 /// Runs the hook for `command` in `dir`, in an Ostinato session or not.
@@ -194,31 +202,34 @@ fn a_monitor_command_is_guarded_like_a_bash_one() -> TestResult {
         ("gh run watch 5 --exit-status", 0),
         ("tail -f build.log", 0),
     ] {
-        let out = osti(&["guard"], &monitor_event(command, &dir), &dir, &session)?;
+        let out = osti(&["guard"], &monitor_event(command, &dir)?, &dir, &session)?;
         assert_eq!(out.status.code(), Some(code), "{command}");
-        let out = osti(&["guard"], &monitor_event(command, &dir), &dir, &[])?;
+        let out = osti(&["guard"], &monitor_event(command, &dir)?, &dir, &[])?;
         assert_eq!(out.status.code(), Some(0), "outside a session: {command}");
     }
     // A Monitor that watches a WebSocket runs no shell command; one with
     // neither a command nor a WebSocket is refused in any session.
-    let event = |input: serde_json::Value| {
-        serde_json::json!({
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Monitor",
-            "cwd": dir.to_string_lossy(),
-            "tool_input": input,
-        })
-        .to_string()
-    };
-    let ws =
-        event(serde_json::json!({ "description": "x", "ws": { "url": "wss://example.test" } }));
+    let ws = monitor_input_event(
+        &serde_json::json!({ "description": "x", "ws": { "url": "wss://example.test" } }),
+        &dir,
+    )?;
     assert_eq!(
         osti(&["guard"], &ws, &dir, &session)?.status.code(),
         Some(0)
     );
-    let bare = event(serde_json::json!({ "description": "x" }));
-    for env in [&session[..], &[]] {
-        assert_eq!(osti(&["guard"], &bare, &dir, env)?.status.code(), Some(2));
+    for input in [
+        serde_json::json!({ "description": "x" }),
+        serde_json::json!({ "description": "x", "ws": null }),
+        serde_json::json!({ "description": "x", "ws": "wss://example.test" }),
+    ] {
+        let bad = monitor_input_event(&input, &dir)?;
+        for env in [&session[..], &[]] {
+            assert_eq!(
+                osti(&["guard"], &bad, &dir, env)?.status.code(),
+                Some(2),
+                "{input}"
+            );
+        }
     }
     std::fs::remove_dir_all(&dir)?;
     Ok(())
@@ -415,7 +426,7 @@ fn install_writes_the_hook_once_and_keeps_other_settings() -> TestResult {
     let file = dir.join(".claude/settings.local.json");
     std::fs::write(
         &file,
-        r#"{"permissions":{"allow":["Bash(ls)"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"other"}]}]}}"#,
+        r#"{"disableAllHooks":true,"permissions":{"allow":["Bash(ls)"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"other"}]}]}}"#,
     )?;
     let worktree = dir.to_string_lossy().into_owned();
     for _ in 0..2 {
@@ -438,15 +449,20 @@ fn install_writes_the_hook_once_and_keeps_other_settings() -> TestResult {
     }
     let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
     assert_eq!(settings["permissions"]["allow"][0], "Bash(ls)");
-    // The session's file tools may not change the hook's settings or the
-    // marker, and only those: written once, however often the install runs.
+    // The session's file tools may not change the hook's settings, the
+    // marker or the project settings, and only those: written once, however
+    // often the install runs.
     assert_eq!(
         settings["permissions"]["deny"],
         serde_json::json!([
             "Edit(/.claude/settings.local.json)",
-            "Edit(/.claude/ostinato-session)"
+            "Edit(/.claude/ostinato-session)",
+            "Edit(/.claude/settings.json)"
         ])
     );
+    // Hooks are switched on here, where the project settings cannot turn
+    // them off.
+    assert_eq!(settings["disableAllHooks"], false);
     let pre = settings["hooks"]["PreToolUse"]
         .as_array()
         .ok_or("no PreToolUse list")?;
@@ -464,8 +480,8 @@ fn install_writes_the_hook_once_and_keeps_other_settings() -> TestResult {
     for (event, session, code) in [
         (bash_event("gh pr merge 12", &dir), true, 2),
         (bash_event("gh pr merge 12", &dir), false, 0),
-        (monitor_event("gh pr merge 12", &dir), true, 2),
-        (monitor_event("gh pr merge 12", &dir), false, 0),
+        (monitor_event("gh pr merge 12", &dir)?, true, 2),
+        (monitor_event("gh pr merge 12", &dir)?, false, 0),
     ] {
         let mut sh = Command::new("sh");
         sh.arg("-c")

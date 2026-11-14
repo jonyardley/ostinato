@@ -301,8 +301,8 @@ struct Event {
 impl Event {
     /// Reads the event. Only `hook_event_name`, `tool_name` and, for Bash
     /// and Monitor, `tool_input.command` are required (a Monitor may name
-    /// a WebSocket, `ws`, instead); other fields are ignored, so a
-    /// field Claude Code adds later does not refuse every command.
+    /// a WebSocket instead, as a `ws` object); other fields are ignored, so
+    /// a field Claude Code adds later does not refuse every command.
     fn parse(hook_input: &str) -> Result<Self, GuardError> {
         let bad = |why: &str| GuardError::BadEvent(why.to_owned());
         let value: Value = serde_json::from_str(hook_input)
@@ -338,7 +338,7 @@ impl Event {
         let command = match input.get("command") {
             Some(Value::String(command)) => command,
             // A Monitor that watches a WebSocket runs no shell command.
-            None if tool == "Monitor" && input.contains_key("ws") => {
+            None if tool == "Monitor" && matches!(input.get("ws"), Some(Value::Object(_))) => {
                 return Ok(Self { command: None, cwd });
             }
             _ => {
@@ -423,12 +423,14 @@ fn is_session_start(hook_input: &str) -> bool {
 /// (`.claude/settings.local.json`) and returns the file it wrote. The hook
 /// runs the osti at `osti`, by its full path, so it does not depend on the
 /// session's PATH, and matches Bash and Monitor. Deny rules go in too, so
-/// the session's file tools cannot change this file or the marker. With an
-/// agent account, a `SessionStart` hook that hands
-/// the session the agent's GitHub identity goes in too; with
-/// [`Agent::None`], any such hook from an earlier install is removed. Other
-/// settings and hooks in the file are kept; older guard and identity hooks
-/// are replaced, so running it twice adds nothing.
+/// the session's file tools cannot change this file, the marker or the
+/// project's `.claude/settings.json`, and `disableAllHooks` is set to
+/// false, so the project settings cannot turn the hook off. With an agent
+/// account, a `SessionStart` hook that hands the session the agent's
+/// GitHub identity goes in too; with [`Agent::None`], any such hook from an
+/// earlier install is removed. Other settings and hooks in the file are
+/// kept; older guard and identity hooks are replaced, so running it twice
+/// adds nothing.
 ///
 /// # Errors
 ///
@@ -530,6 +532,8 @@ mod tests {
             r#"{"command":5}"#,
             r#"{"ws":{},"command":5}"#,
             r#"{"ws":{},"command":null}"#,
+            r#"{"ws":null}"#,
+            r#"{"ws":"x"}"#,
             r#""gh pr merge 1""#,
         ] {
             for session in [Session::Ostinato, Session::Other] {

@@ -6,9 +6,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::GuardError;
 use crate::identity::{Agent, HOOK_TAIL, HOOK_TIMEOUT_SECS, shell_quote};
 use crate::json::{Json, entry};
+use crate::{GuardError, MARKER};
 
 /// What every guard hook command ends with, so a reinstall can find the
 /// old one, wherever osti lived then, and replace it.
@@ -33,7 +33,7 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
         return Err(settings_err(worktree, "is not a folder".to_owned()));
     }
     let dir = worktree.join(".claude");
-    let file = dir.join("settings.local.json");
+    let file = worktree.join(LOCAL_SETTINGS);
     // A settings file that is a symbolic link is written through to its
     // target, so the link stays a link.
     let target = match fs::symlink_metadata(&file) {
@@ -52,15 +52,16 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
         Err(err) if err.kind() == ErrorKind::NotFound => Json::Object(Vec::new()),
         Err(err) => return Err(settings_err(&file, err.to_string())),
     };
-    // Both hooks and the deny rules are put in place before anything is
-    // written, so a file of
-    // an odd shape is left as it is.
+    // Both hooks, the deny rules and the hooks switch are put in place
+    // before anything is written, so a file of an odd shape is left as it
+    // is.
     let start = match agent {
         Agent::Account(identity) => Some(identity.hook_command(osti)),
         Agent::None => None,
     };
     add_hook(&mut settings, &hook_command(osti)).map_err(|why| settings_err(&file, why))?;
     add_deny_rules(&mut settings).map_err(|why| settings_err(&file, why))?;
+    keep_hooks_on(&mut settings).map_err(|why| settings_err(&file, why))?;
     set_identity_hook(&mut settings, start.as_deref()).map_err(|why| settings_err(&file, why))?;
 
     let folder = target.parent().unwrap_or(&dir);
@@ -83,17 +84,32 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
 /// The tools the guard's hook matches: the two that run a shell command.
 pub const MATCHER: &str = "Bash|Monitor";
 
-/// The deny rules the install writes, so a session's own file tools cannot
-/// change the settings that hold the hook, or the marker. Claude Code
-/// checks every built-in tool that edits a file, the Write tool included,
-/// against `Edit` rules; a `Write(path)` rule is accepted but never
-/// matches. A leading `/` anchors a rule in the local settings at the
-/// session's working folder, the worktree. Nothing wider: a session may
-/// still edit the rest of `.claude`, such as `.claude/commands`.
-pub const DENY_RULES: &[&str] = &[
-    "Edit(/.claude/settings.local.json)",
-    "Edit(/.claude/ostinato-session)",
-];
+/// The worktree's local settings file, relative to the worktree: the file
+/// the install writes.
+pub const LOCAL_SETTINGS: &str = ".claude/settings.local.json";
+
+/// The worktree's shared project settings file, relative to the worktree.
+/// It can turn every hook off, so it is protected too.
+pub const PROJECT_SETTINGS: &str = ".claude/settings.json";
+
+/// The files the install's deny rules protect, relative to the worktree:
+/// the settings that hold the hook, the marker, and the project settings
+/// that could turn the hook off. Nothing wider: a session may still edit
+/// the rest of `.claude`, such as `.claude/commands`.
+pub const PROTECTED: [&str; 3] = [LOCAL_SETTINGS, MARKER, PROJECT_SETTINGS];
+
+/// The deny rules the install writes, one per [`PROTECTED`] file, so a
+/// session's own file tools cannot change them. Claude Code checks every
+/// built-in tool that edits a file, the Write tool included, against
+/// `Edit` rules; a `Write(path)` rule is accepted but never matches. A
+/// leading `/` anchors a rule in the local settings at the session's
+/// working folder, the worktree.
+pub fn deny_rules() -> impl Iterator<Item = String> {
+    PROTECTED.iter().map(|path| format!("Edit(/{path})"))
+}
+
+/// The settings key that turns every hook off, the guard's included.
+const DISABLE_ALL_HOOKS: &str = "disableAllHooks";
 
 /// Puts the guard's `PreToolUse` hook on Bash and Monitor into `settings`,
 /// replacing an older guard hook and leaving every other hook, and the
@@ -130,7 +146,7 @@ fn add_hook(settings: &mut Json, command: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Adds each of [`DENY_RULES`] that `settings` does not already hold to
+/// Adds each of [`deny_rules`] that `settings` does not already hold to
 /// the end of `permissions.deny`, leaving every other rule, and the order
 /// of every key, alone.
 fn add_deny_rules(settings: &mut Json) -> Result<(), String> {
@@ -144,10 +160,24 @@ fn add_deny_rules(settings: &mut Json) -> Result<(), String> {
     let Some(Json::Array(deny)) = entry(permissions, "deny", || Json::Array(Vec::new())) else {
         return Err("has a permissions.deny that is not a list; left as it is".to_owned());
     };
-    for rule in DENY_RULES {
-        if !deny.iter().any(|have| have.as_str() == Some(rule)) {
-            deny.push(Json::String((*rule).to_owned()));
+    for rule in deny_rules() {
+        if !deny.iter().any(|have| have.as_str() == Some(rule.as_str())) {
+            deny.push(Json::String(rule));
         }
+    }
+    Ok(())
+}
+
+/// Sets `disableAllHooks` to false in `settings`, replacing any value it
+/// held and leaving the order of every key alone. Claude Code takes the
+/// local settings' value over the project settings', so a `true` in
+/// `.claude/settings.json` does not turn the guard off.
+fn keep_hooks_on(settings: &mut Json) -> Result<(), String> {
+    let Json::Object(root) = settings else {
+        return Err("does not hold a JSON object; left as it is".to_owned());
+    };
+    if let Some(value) = entry(root, DISABLE_ALL_HOOKS, || Json::Bool(false)) {
+        *value = Json::Bool(false);
     }
     Ok(())
 }
@@ -273,7 +303,8 @@ mod tests {
                     "deny": [
                         "Read(./.env)",
                         "Edit(/.claude/ostinato-session)",
-                        "Edit(/.claude/settings.local.json)"
+                        "Edit(/.claude/settings.local.json)",
+                        "Edit(/.claude/settings.json)"
                     ]
                 }
             })
@@ -282,17 +313,21 @@ mod tests {
         add_deny_rules(&mut bare).unwrap();
         assert_eq!(
             serde_json::to_value(&bare).unwrap(),
-            json!({ "permissions": { "deny": DENY_RULES } })
+            json!({ "permissions": { "deny": deny_rules().collect::<Vec<_>>() } })
         );
-        // Only the two files, nothing wider: the rest of .claude, such as
-        // .claude/commands, stays editable.
+        // Only the three files, nothing wider: the rest of .claude, such as
+        // .claude/commands, stays editable. The rules are built from the
+        // marker the guard reads and the file the install writes.
         assert_eq!(
-            DENY_RULES,
+            deny_rules().collect::<Vec<_>>(),
             [
                 "Edit(/.claude/settings.local.json)",
-                "Edit(/.claude/ostinato-session)"
+                "Edit(/.claude/ostinato-session)",
+                "Edit(/.claude/settings.json)"
             ]
         );
+        assert_eq!(MARKER, ".claude/ostinato-session");
+        assert_eq!(PROTECTED, [LOCAL_SETTINGS, MARKER, ".claude/settings.json"]);
         for bad in [
             json!([]),
             json!({ "permissions": [] }),
@@ -303,6 +338,42 @@ mod tests {
             assert!(add_deny_rules(&mut settings).is_err(), "{bad}");
             assert_eq!(settings, j(bad));
         }
+    }
+
+    #[test]
+    fn hooks_stay_on_in_place_and_odd_shapes_are_left_alone() {
+        // A true is turned false where it stands, keeping every other key
+        // and their order.
+        let mut settings: Json =
+            serde_json::from_str(r#"{"model":"opus","disableAllHooks":true,"z":1}"#).unwrap();
+        keep_hooks_on(&mut settings).unwrap();
+        keep_hooks_on(&mut settings).unwrap();
+        assert_eq!(
+            serde_json::to_string(&settings).unwrap(),
+            r#"{"model":"opus","disableAllHooks":false,"z":1}"#
+        );
+        // Any other value is replaced too, and a file without the key gains
+        // it at the end.
+        for have in [r#""yes""#, "null", "{}"] {
+            let mut settings: Json =
+                serde_json::from_str(&format!(r#"{{"disableAllHooks":{have}}}"#)).unwrap();
+            keep_hooks_on(&mut settings).unwrap();
+            assert_eq!(
+                serde_json::to_string(&settings).unwrap(),
+                r#"{"disableAllHooks":false}"#,
+                "{have}"
+            );
+        }
+        let mut bare: Json = serde_json::from_str(r#"{"model":"opus"}"#).unwrap();
+        keep_hooks_on(&mut bare).unwrap();
+        assert_eq!(
+            serde_json::to_string(&bare).unwrap(),
+            r#"{"model":"opus","disableAllHooks":false}"#
+        );
+        let bad = json!([]);
+        let mut settings = j(bad.clone());
+        assert!(keep_hooks_on(&mut settings).is_err());
+        assert_eq!(settings, j(bad));
     }
 
     #[test]
