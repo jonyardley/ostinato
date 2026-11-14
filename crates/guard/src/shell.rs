@@ -1,9 +1,8 @@
 //! A small shell reader: enough of sh, bash and zsh to find every simple
 //! command a Bash tool call runs, at every depth, and to notice what it
-//! cannot follow. It began as a port of the reader in
-//! `scripts/hooks/guard_ready.py`; since then it also follows `case`, keeps
-//! redirection targets and limits nesting depth, which the Python reader
-//! does not, so the two no longer read every command the same way.
+//! cannot follow. The guard reads every command with it, and so does the
+//! repository's own `gh pr ready` hook in crates/repo-tools, so the two
+//! read commands the same way.
 //!
 //! It knows quotes, escapes, comments, redirections, heredocs, `$(...)`,
 //! backticks, subshells and `case`, and splits at `;`, `&&`, `||`, `|`, `&`
@@ -325,16 +324,16 @@ impl<'a> Reader<'a> {
     /// Where arithmetic whose body starts at `from`, just after its `((`,
     /// ends: the index past its closing `))`. `None` when the parentheses
     /// close another way, as in `((cmd) )`, which is two subshells.
+    ///
+    /// Quotes are not skipped: zsh runs `((echo ')'; cmd; echo '('))` as
+    /// nested subshells, the quotes inside them, so a `)` in quotes counts
+    /// here as it does there. Arithmetic with a quoted parenthesis in it is
+    /// then read as subshells, which refuses more, never less.
     fn arith_end(&self, from: usize) -> Option<usize> {
         let mut depth = 0_usize;
         let mut at = from;
         while let Some(&c) = self.src.get(at) {
             match c {
-                '\'' | '"' => {
-                    let close = (at + 1..self.src.len()).find(|&k| self.src.get(k) == Some(&c))?;
-                    at = close + 1;
-                    continue;
-                }
                 '(' => depth += 1,
                 ')' if depth > 0 => depth -= 1,
                 ')' => return (self.src.get(at + 1) == Some(&')')).then_some(at + 2),
@@ -624,6 +623,13 @@ impl<'a> Reader<'a> {
                         return Ok(());
                     }
                 }
+            }
+            Some('"') if !quoted => {
+                // bash's locale quoting, `$"..."`, translates its text, so
+                // the shell may run something other than what is written.
+                word.dynamic = true;
+                self.i += 2;
+                self.double_quoted(parsed, word)
             }
             Some('~') if !quoted => Err(Syntax::new(
                 "zsh's $~x, which runs the variable's value as a pattern whose \
@@ -998,5 +1004,49 @@ mod tests {
         assert!(parse("f() { echo; }").is_ok());
         assert!(parse("xs=(a b)").is_ok());
         assert!(parse("[[ ( -f x ) ]]").is_ok());
+    }
+
+    #[test]
+    fn a_quoted_parenthesis_does_not_close_arithmetic() {
+        // zsh runs these as nested subshells, the quotes inside them, so
+        // the gh in the middle is a command.
+        for command in [
+            "((echo ')'; gh pr ready 14; echo '('))",
+            "echo $((echo ')'; gh pr ready 14; echo '('))",
+            "((echo \")\"; gh pr ready 14; echo \"(\"))",
+        ] {
+            let parsed = parse(command).unwrap();
+            assert!(
+                parsed
+                    .commands
+                    .iter()
+                    .any(|c| c.words.first().is_some_and(|w| w.text == "gh")),
+                "{command}"
+            );
+            assert!(!parsed.indirect.is_empty(), "{command}");
+        }
+        // Arithmetic with no quotes in it is still arithmetic.
+        for command in [
+            "for ((i=0; i<3; i++)); do echo $i; done",
+            "echo $(( 2 * (3 + 4) ))",
+            "(( n > (m + 1) )) && echo y",
+        ] {
+            let parsed = parse(command).unwrap();
+            assert!(parsed.indirect.is_empty(), "{command}");
+        }
+    }
+
+    #[test]
+    fn locale_quoting_makes_a_word_dynamic() {
+        let parsed = parse("$\"gh\" pr ready 14").unwrap();
+        assert!(parsed.commands[0].words[0].dynamic);
+        assert_eq!(parsed.commands[0].words[0].text, "gh");
+        let parsed = parse("gh pr $\"ready\" 14").unwrap();
+        assert!(parsed.commands[0].words[2].dynamic);
+        // Inside double quotes, `$"` is a dollar sign and the closing
+        // quote.
+        let parsed = parse("echo \"cost $\"").unwrap();
+        assert_eq!(parsed.commands[0].words[1].text, "cost $");
+        assert!(!parsed.commands[0].words[1].dynamic);
     }
 }
