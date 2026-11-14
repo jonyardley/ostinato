@@ -1183,8 +1183,10 @@ session's env file: it holds the agent's token and runs before each
 command, so a session that could append to it could hide a shell
 function from the guard. Then `Edit(~/.cargo/registry/src/**)` and
 `Edit(~/.cargo/git/checkouts/**)`, which keep the file tools off cargo's
-unpacked sources, as every other `denyWrite` entry has its `Edit` rule
-(`blockWritesOutsideWorkingDirectories` refuses them anyway). Then an `Edit` rule for each git entry above:
+unpacked sources, as every other `denyWrite` entry has its `Edit` rule;
+`blockWritesOutsideWorkingDirectories` refuses those edits too, unless
+`~/.cargo` is added as a working folder. Then an `Edit` rule for each
+git entry above:
 `Edit(/.git/config)` and the like for a path relative to the worktree,
 `Edit(//<absolute path>)` for an absolute one (a single leading `/`
 anchors a permission rule at the working folder, so an absolute path
@@ -1206,11 +1208,11 @@ sets `"blockWritesOutsideWorkingDirectories": true`.
   cannot be denied, since the session's env file lives under it.
 - `allowWrite` holds the folders cargo writes to outside the worktree; a
   sandboxed command may otherwise write only to its working folder and
-  the temporary folder. The two cargo entries in `denyWrite` carve the
-  unpacked sources back out of it (see below). `~/.rustup` is not among them, since its
+  the temporary folder. `~/.rustup` is not among them, since its
   toolchains run outside the sandbox too, so the toolchain a project
   pins must be installed before the session, and rustup's host is not
-  on the network list.
+  on the network list. The two cargo entries in `denyWrite` carve the
+  unpacked sources back out of these folders (see below).
 - `denyWrite` holds the files that keep the guard and the sandbox in
   place. A sandboxed command could otherwise rewrite its own settings,
   since the worktree is writable. A leading `./` anchors a sandbox path in
@@ -1234,8 +1236,16 @@ sets `"blockWritesOutsideWorkingDirectories": true`.
   before it builds. The loop, or the owner, runs `cargo fetch` (or a
   build) outside the session first, which unpacks every crate the lock
   file names; a session that changes `Cargo.lock` then needs the same
-  again before it can build. Builds of what is already unpacked are as
-  fast as before (see "What it blocks").
+  again before it can build. Where `~/.cargo/git` does not exist yet, a
+  session cannot make it (`~/.cargo` itself is not writable), so a git
+  dependency needs the same fetch outside the session. Builds of what is
+  already unpacked are as fast as before (see "What it blocks"). The
+  paths are written under `~/.cargo`: with `CARGO_HOME` set elsewhere,
+  the cargo home is not in `allowWrite` at all, so nothing there is
+  writable and a build that needs to fetch fails. Checked on macOS only;
+  Claude Code's sandboxing page says an entry for a path that does not
+  exist has no effect on Linux, so there a missing `git/checkouts` would
+  be open.
 - The git entries close a way out found in the second review. Claude
   Code lets a sandboxed command in a linked worktree write the main
   repository's shared `.git` (it denies `hooks` and `config` there, and,
@@ -1657,10 +1667,19 @@ second of each other. Each session was stopped, and `claude agents
     for it, and the owner's build that first unpacks it, outside the
     sandbox, compiles what the session wrote, `build.rs` included. A
     planted index entry could likewise change what a new resolution
-    picks; not tried. Denying `cache` and the index too would close it,
-    at the cost of every fetch happening outside the session; a
-    `CARGO_HOME` of the session's own would close it at the cost of
-    fetching every crate again. The decision of 14 November 2026 locked
+    picks; not tried. `~/.cargo/git/db` holds a bare git repository per
+    git dependency, also writable: should the owner have cargo fetch
+    with the git program (`net.git-fetch-with-cli`, or
+    `CARGO_NET_GIT_FETCH_WITH_CLI`), a `config` or hook a session
+    planted there (`core.sshCommand`, a credential helper,
+    `core.hooksPath`) would run on the owner's next fetch of that
+    dependency, outside the sandbox, with no version to guess. Not
+    tried; cargo's built in git, the default and what this machine uses,
+    runs no hooks. Denying `git/db/*/config` and `git/db/*/hooks` would
+    close that part. Denying `cache` and the index too would close the
+    planted `.crate`, at the cost of every fetch happening outside the
+    session; a `CARGO_HOME` of the session's own would close both at the
+    cost of fetching every crate again. The decision of 14 November 2026 locked
     the unpacked sources only, so these stay writable.
 - Tokens outlive their sessions. Every session's env file stays in
   `~/.claude/session-env`, and the sandbox cannot deny that folder (each

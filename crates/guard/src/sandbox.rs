@@ -956,10 +956,14 @@ pub(crate) mod tests {
             );
         }
         // The one the project lacked follows the install's own files.
-        let src = denied.iter().position(|p| p == "~/.cargo/registry/src");
+        let src = denied
+            .iter()
+            .position(|p| p == "~/.cargo/registry/src")
+            .unwrap();
         let marker = denied
             .iter()
-            .position(|p| p == "./.claude/ostinato-session");
+            .position(|p| p == "./.claude/ostinato-session")
+            .unwrap();
         assert!(src > marker, "{denied:?}");
     }
 
