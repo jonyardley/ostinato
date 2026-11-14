@@ -88,7 +88,8 @@ and does not depend on either.
 
 ## How the guard works
 
-`osti guard` runs as a Claude Code `PreToolUse` hook on Bash. It reads the
+`osti guard` runs as a Claude Code `PreToolUse` hook on Bash and Monitor,
+the two tools that run a shell command. It reads the
 event on standard input and exits 0 to let the command run, or 2 to refuse
 it with the reason on standard error. Claude Code refuses only on exit 2,
 so every error and every panic exits 2 too.
@@ -117,8 +118,10 @@ repository the guard and the owner's review are all there is.
 In order:
 
 1. The event is checked. It must be JSON with `hook_event_name` set to
-   `PreToolUse` and a `tool_name`; a Bash event needs a text
-   `tool_input.command`. Anything else is refused, in any session, except
+   `PreToolUse` and a `tool_name`; a Bash or Monitor event needs a text
+   `tool_input.command`, and the guard reads a Monitor command exactly as
+   it reads a Bash one. A Monitor that watches a WebSocket (`ws` in
+   place of `command`) runs no shell command and is allowed. Anything else is refused, in any session, except
    a `SessionStart` event, which hands the session the agent's identity
    (see "The agent's identity" below). Other fields are ignored, so a
    field Claude Code adds later refuses nothing.
@@ -640,8 +643,34 @@ permissions. A settings file that is a symbolic link is written through to
 its target, so the link stays a link. The hook runs osti by its full path,
 as `'<path to osti>' guard || exit 2`, so it does not depend on the
 session's PATH, and a missing osti (which the shell reports as exit 127)
-still refuses. Running it again replaces the old guard hook rather than
-adding a second. A settings file that is not valid JSON, or not of the
+still refuses. The hook's matcher is `Bash|Monitor`, so a command the
+Monitor tool runs in the background, such as watching CI to a
+conclusion, is read as a Bash one is. Running it again replaces the old
+guard hook, an older one that matched `Bash` alone included, rather than
+adding a second.
+
+It also adds two deny rules to the file's `permissions.deny`, keeping any
+already there and adding neither twice:
+
+    Edit(/.claude/settings.local.json)
+    Edit(/.claude/ostinato-session)
+
+Claude Code applies settings file changes to a running session, so a
+session that edited its own `.claude/settings.local.json` could drop the
+guard, and one that edited the marker could remove a default branch. The
+rules stop the session's file tools doing either. Claude Code checks
+every built-in tool that edits a file, Write included, against `Edit`
+rules, and accepts a `Write(path)` rule but never matches it (its
+permissions page, "`Write(path)`, `Glob(path)`, and `Grep(path)` rules
+don't match"), so only `Edit` rules are written. The leading `/` anchors
+a rule in the local settings at the session's primary working folder,
+the worktree the loop starts it in. The rules name those two files and
+nothing wider, so a session may still edit the rest of `.claude`, such
+as `.claude/commands`. Claude Code also applies these rules to file
+commands it recognises in Bash (`sed`, `tee` and the like) and to
+redirections such as `> .claude/settings.local.json`.
+
+A settings file that is not valid JSON, or not of the
 expected shape, is left alone and the install fails.
 
 Which osti the hook names: `OSTINATO_GUARD_OSTI` when it is set; otherwise
@@ -745,7 +774,8 @@ one written with no hooks stays.
 
 `osti guard` reads the `SessionStart` event and appends to the file
 Claude Code names in `CLAUDE_ENV_FILE`, which Claude Code runs as shell
-before every shell command the session sends. First, before asking the
+before every shell command the session sends, through Bash and through
+Monitor alike (see "Monitor" below). First, before asking the
 Keychain anything, the safe lines:
 
     export GH_TOKEN=osti-agent-token-missing
@@ -866,17 +896,58 @@ check that a second start on the same file adds nothing, and that a start
 on a file cut short after the safe lines finishes it. The 30 second hook
 timeout was not tried in a live session either.
 
+### Monitor
+
+Claude Code's Monitor tool runs a shell command in the background and
+streams what it prints; a session uses it to watch CI to a conclusion.
+The guard reads its command, and the question was whether that command
+also gets the env file's lines, the agent's `GH_TOKEN` among them. If it
+did not, gh run through Monitor would act as the owner, and the guard
+would have to refuse gh there.
+
+On 14 November 2026, with Claude Code 2.1.325, a throwaway background
+session (`claude --bg --model haiku`) in a scratch folder under the
+system's temporary folder, with a `SessionStart` hook that appended
+`export OSTI_PROBE_MARKER=marker-from-env-file` to `CLAUDE_ENV_FILE` (a
+harmless marker, never a token), and a `PreToolUse` hook on
+`Bash|Monitor` that recorded each event. The session ran `echo
+"bash:$OSTI_PROBE_MARKER"` through Bash and `echo
+"monitor:$OSTI_PROBE_MARKER"` through Monitor. Nothing set the variable
+in the environment the session was started from.
+
+- Bash printed `bash:marker-from-env-file`, and Monitor's output file
+  held `monitor:marker-from-env-file`: a Monitor command gets the env
+  file's lines, as a Bash one does.
+- The Monitor event's `tool_input` held `description`, `timeout_ms` and
+  `command`; the tests use that shape.
+
+So gh in Monitor acts as the agent, and the guard does not refuse it.
+Not checked: a failing lookup line's `exit 2` under Monitor. Whatever it
+does, the safe lines come first, so gh and git there fail rather than act
+as the owner.
+
+A second throwaway session the same day checked the deny rules, with the
+two rules above in its local settings and Edit and Write allowed. Write
+and Edit on `.claude/ostinato-session` and Write on
+`.claude/settings.local.json` were refused ("File is in a directory that
+is denied by your permission settings."), and an Edit to
+`.claude/commands/probe.md` beside them went through.
+
 ## Known limits
 
-- The hook covers Bash only: `osti guard install` writes it with the
-  matcher `Bash`. A GitHub MCP tool, or any other tool that merges, marks
-  ready or pushes, is outside it. So is Claude Code's Monitor tool, which
-  runs a shell command in the background, and the Edit or Write tool
-  changing the marker, `.claude/settings.local.json` (and so the hook
-  itself), `.git/config` or a script. The push rule reads git's push
-  settings at push time, so an edited `.git/config` is still caught
-  there. Widening the matcher would change what the install writes, and
-  is left for its own change.
+- The hook covers Bash and Monitor only. A GitHub MCP tool, or any other
+  tool that merges, marks ready or pushes, is outside it, and so are the
+  Edit and Write tools changing `.git/config` or a script. The push rule
+  reads git's push settings at push time, so an edited `.git/config` is
+  still caught there.
+- The deny rules cover the worktree's own `.claude/settings.local.json`
+  and marker, anchored at the folder the session starts in. A session
+  started in a folder below the worktree, or a marker in a folder above
+  it (which the guard still reads), is not covered. Nor is code the
+  guard does not read writing either file: a script, python, or a shell
+  command Claude Code does not recognise as writing a file. A settings
+  file that is a symbolic link is protected only where Claude Code
+  matches the link or its target.
 - The hook runs osti by its full path, and nothing stops a session
   replacing the program at that path (`just install`, `cargo install`
   over an osti the hook names, or a copy into place), which would run in
@@ -898,8 +969,9 @@ timeout was not tried in a live session either.
   there is nowhere to write, so the session starts as the owner with only
   a notice saying so. The check above found it set in a background
   session.
-- The identity covers Bash only. A GitHub MCP tool or another tool that
-  talks to GitHub uses its own login.
+- The identity covers Bash and Monitor only, the two tools that run the
+  env file. A GitHub MCP tool or another tool that talks to GitHub uses
+  its own login.
 - The token sits in the environment of every shell command, so a command
   that prints the environment (`env`, `printenv`, `set`) puts it in the
   session's transcript on disk. The guard does not refuse those, since

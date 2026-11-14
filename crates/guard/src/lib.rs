@@ -282,18 +282,26 @@ fn read_marker(path: &Path) -> Result<Vec<String>, GuardError> {
     Ok(marker_branches(&bytes))
 }
 
+/// The Claude Code tools that run a shell command given as
+/// `tool_input.command`: Bash, and Monitor, which runs its command in the
+/// background and streams what it prints. The installed hook matches
+/// both, and the guard reads both commands the same way.
+const SHELL_TOOLS: &[&str] = &["Bash", "Monitor"];
+
 /// One `PreToolUse` event, checked for the fields the guard needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Event {
-    /// The shell command, for a Bash call; `None` for any other tool.
+    /// The shell command, for a Bash or Monitor call; `None` for any other
+    /// tool, and for a Monitor that watches a WebSocket.
     command: Option<String>,
     /// The session's working directory, when the event names one.
     cwd: Option<PathBuf>,
 }
 
 impl Event {
-    /// Reads the event. Only `hook_event_name`, `tool_name` and, for Bash,
-    /// `tool_input.command` are required; other fields are ignored, so a
+    /// Reads the event. Only `hook_event_name`, `tool_name` and, for Bash
+    /// and Monitor, `tool_input.command` are required (a Monitor may name
+    /// a WebSocket, `ws`, instead); other fields are ignored, so a
     /// field Claude Code adds later does not refuse every command.
     fn parse(hook_input: &str) -> Result<Self, GuardError> {
         let bad = |why: &str| GuardError::BadEvent(why.to_owned());
@@ -320,18 +328,27 @@ impl Event {
             Some(Value::String(cwd)) => Some(PathBuf::from(cwd)),
             Some(_) => return Err(bad("has a cwd that is not text")),
         };
-        if tool != "Bash" {
+        if !SHELL_TOOLS.contains(&tool) {
             return Ok(Self { command: None, cwd });
         }
-        let command = event
+        let input = event
             .get("tool_input")
             .and_then(Value::as_object)
-            .ok_or_else(|| bad("is a Bash call with no tool_input"))?
-            .get("command")
-            .and_then(Value::as_str)
-            .ok_or_else(|| bad("is a Bash call with no command"))?;
+            .ok_or_else(|| GuardError::BadEvent(format!("is a {tool} call with no tool_input")))?;
+        let command = match input.get("command") {
+            Some(Value::String(command)) => command,
+            // A Monitor that watches a WebSocket runs no shell command.
+            None if tool == "Monitor" && input.contains_key("ws") => {
+                return Ok(Self { command: None, cwd });
+            }
+            _ => {
+                return Err(GuardError::BadEvent(format!(
+                    "is a {tool} call with no command"
+                )));
+            }
+        };
         Ok(Self {
-            command: Some(command.to_owned()),
+            command: Some(command.clone()),
             cwd,
         })
     }
@@ -405,7 +422,9 @@ fn is_session_start(hook_input: &str) -> bool {
 /// Writes the guard hook into `worktree`'s local Claude settings
 /// (`.claude/settings.local.json`) and returns the file it wrote. The hook
 /// runs the osti at `osti`, by its full path, so it does not depend on the
-/// session's PATH. With an agent account, a `SessionStart` hook that hands
+/// session's PATH, and matches Bash and Monitor. Deny rules go in too, so
+/// the session's file tools cannot change this file or the marker. With an
+/// agent account, a `SessionStart` hook that hands
 /// the session the agent's GitHub identity goes in too; with
 /// [`Agent::None`], any such hook from an earlier install is removed. Other
 /// settings and hooks in the file are kept; older guard and identity hooks
@@ -464,6 +483,61 @@ mod tests {
             evaluate(BASH, Session::Ostinato).unwrap(),
             Decision::Refuse(_)
         ));
+    }
+
+    /// A Monitor event in the shape Claude Code 2.1.325 sent in the probe
+    /// (docs/guards.md, "Monitor").
+    fn monitor(input: &str) -> String {
+        format!(
+            r#"{{"session_id":"s","cwd":"/tmp","hook_event_name":"PreToolUse","tool_name":"Monitor","tool_input":{input},"tool_use_id":"t"}}"#
+        )
+    }
+
+    #[test]
+    fn monitor_commands_are_read_like_bash() {
+        let event = Event::parse(&monitor(
+            r#"{"description":"watch CI","timeout_ms":60000,"command":"gh pr merge 1"}"#,
+        ))
+        .unwrap();
+        assert_eq!(event.command.as_deref(), Some("gh pr merge 1"));
+        assert_eq!(event.cwd, Some(PathBuf::from("/tmp")));
+        assert!(matches!(
+            evaluate(
+                &monitor(r#"{"description":"x","command":"gh pr merge 1"}"#),
+                Session::Ostinato
+            )
+            .unwrap(),
+            Decision::Refuse(_)
+        ));
+        assert_eq!(
+            evaluate(
+                &monitor(r#"{"description":"x","command":"gh run watch 5"}"#),
+                Session::Ostinato
+            )
+            .unwrap(),
+            Decision::Allow
+        );
+        // A WebSocket monitor runs no shell command.
+        let ws = monitor(r#"{"description":"x","ws":{"url":"wss://example.test"}}"#);
+        assert_eq!(Event::parse(&ws).unwrap().command, None);
+        assert_eq!(evaluate(&ws, Session::Ostinato).unwrap(), Decision::Allow);
+    }
+
+    #[test]
+    fn refuses_malformed_monitor_events() {
+        for input in [
+            r#"{"description":"x"}"#,
+            r#"{"command":5}"#,
+            r#"{"ws":{},"command":5}"#,
+            r#"{"ws":{},"command":null}"#,
+            r#""gh pr merge 1""#,
+        ] {
+            for session in [Session::Ostinato, Session::Other] {
+                assert!(evaluate(&monitor(input), session).is_err(), "{input}");
+            }
+        }
+        let none = r#"{"hook_event_name":"PreToolUse","tool_name":"Monitor"}"#;
+        assert!(evaluate(none, Session::Other).is_err());
     }
 
     #[test]

@@ -52,13 +52,15 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
         Err(err) if err.kind() == ErrorKind::NotFound => Json::Object(Vec::new()),
         Err(err) => return Err(settings_err(&file, err.to_string())),
     };
-    // Both hooks are put in place before anything is written, so a file of
+    // Both hooks and the deny rules are put in place before anything is
+    // written, so a file of
     // an odd shape is left as it is.
     let start = match agent {
         Agent::Account(identity) => Some(identity.hook_command(osti)),
         Agent::None => None,
     };
     add_hook(&mut settings, &hook_command(osti)).map_err(|why| settings_err(&file, why))?;
+    add_deny_rules(&mut settings).map_err(|why| settings_err(&file, why))?;
     set_identity_hook(&mut settings, start.as_deref()).map_err(|why| settings_err(&file, why))?;
 
     let folder = target.parent().unwrap_or(&dir);
@@ -78,7 +80,22 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
     Ok(file)
 }
 
-/// Puts the guard's `PreToolUse` hook on Bash into `settings`, replacing an
+/// The tools the guard's hook matches: the two that run a shell command.
+pub const MATCHER: &str = "Bash|Monitor";
+
+/// The deny rules the install writes, so a session's own file tools cannot
+/// change the settings that hold the hook, or the marker. Claude Code
+/// checks every built-in tool that edits a file, the Write tool included,
+/// against `Edit` rules; a `Write(path)` rule is accepted but never
+/// matches. A leading `/` anchors a rule in the local settings at the
+/// session's working folder, the worktree. Nothing wider: a session may
+/// still edit the rest of `.claude`, such as `.claude/commands`.
+pub const DENY_RULES: &[&str] = &[
+    "Edit(/.claude/settings.local.json)",
+    "Edit(/.claude/ostinato-session)",
+];
+
+/// Puts the guard's `PreToolUse` hook on Bash and Monitor into `settings`, replacing an
 /// older guard hook and leaving every other hook, and the order of every
 /// key, alone.
 fn add_hook(settings: &mut Json, command: &str) -> Result<(), String> {
@@ -101,7 +118,7 @@ fn add_hook(settings: &mut Json, command: &str) -> Result<(), String> {
     pre.retain(|item| !matches!(item.get("hooks"), Some(Json::Array(list)) if list.is_empty()));
     let text = |value: &str| Json::String(value.to_owned());
     pre.push(Json::Object(vec![
-        ("matcher".to_owned(), text("Bash")),
+        ("matcher".to_owned(), text(MATCHER)),
         (
             "hooks".to_owned(),
             Json::Array(vec![Json::Object(vec![
@@ -110,6 +127,28 @@ fn add_hook(settings: &mut Json, command: &str) -> Result<(), String> {
             ])]),
         ),
     ]));
+    Ok(())
+}
+
+/// Adds each of [`DENY_RULES`] that `settings` does not already hold to
+/// the end of `permissions.deny`, leaving every other rule, and the order
+/// of every key, alone.
+fn add_deny_rules(settings: &mut Json) -> Result<(), String> {
+    let Json::Object(root) = settings else {
+        return Err("does not hold a JSON object; left as it is".to_owned());
+    };
+    let Some(Json::Object(permissions)) = entry(root, "permissions", || Json::Object(Vec::new()))
+    else {
+        return Err("has a permissions that is not a JSON object; left as it is".to_owned());
+    };
+    let Some(Json::Array(deny)) = entry(permissions, "deny", || Json::Array(Vec::new())) else {
+        return Err("has a permissions.deny that is not a list; left as it is".to_owned());
+    };
+    for rule in DENY_RULES {
+        if !deny.iter().any(|have| have.as_str() == Some(rule)) {
+            deny.push(Json::String((*rule).to_owned()));
+        }
+    }
     Ok(())
 }
 
@@ -208,12 +247,62 @@ mod tests {
                 "hooks": {
                     "PreToolUse": [
                         { "matcher": "Bash", "hooks": [{ "type": "command", "command": "other" }] },
-                        { "matcher": "Bash", "hooks": [{ "type": "command", "command": "'/new/osti' guard || exit 2" }] }
+                        { "matcher": "Bash|Monitor", "hooks": [{ "type": "command", "command": "'/new/osti' guard || exit 2" }] }
                     ],
                     "Stop": [{ "hooks": [{ "type": "command", "command": "bye" }] }]
                 }
             })
         );
+    }
+
+    #[test]
+    fn deny_rules_are_added_once_and_keep_the_others() {
+        let mut settings = j(json!({
+            "permissions": {
+                "allow": ["Bash(ls)"],
+                "deny": ["Read(./.env)", "Edit(/.claude/ostinato-session)"]
+            }
+        }));
+        add_deny_rules(&mut settings).unwrap();
+        add_deny_rules(&mut settings).unwrap();
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap(),
+            json!({
+                "permissions": {
+                    "allow": ["Bash(ls)"],
+                    "deny": [
+                        "Read(./.env)",
+                        "Edit(/.claude/ostinato-session)",
+                        "Edit(/.claude/settings.local.json)"
+                    ]
+                }
+            })
+        );
+        let mut bare = j(json!({}));
+        add_deny_rules(&mut bare).unwrap();
+        assert_eq!(
+            serde_json::to_value(&bare).unwrap(),
+            json!({ "permissions": { "deny": DENY_RULES } })
+        );
+        // Only the two files, nothing wider: the rest of .claude, such as
+        // .claude/commands, stays editable.
+        assert_eq!(
+            DENY_RULES,
+            [
+                "Edit(/.claude/settings.local.json)",
+                "Edit(/.claude/ostinato-session)"
+            ]
+        );
+        for bad in [
+            json!([]),
+            json!({ "permissions": [] }),
+            json!({ "permissions": { "deny": {} } }),
+            json!({ "permissions": { "deny": "Edit(x)" } }),
+        ] {
+            let mut settings = j(bad.clone());
+            assert!(add_deny_rules(&mut settings).is_err(), "{bad}");
+            assert_eq!(settings, j(bad));
+        }
     }
 
     #[test]
