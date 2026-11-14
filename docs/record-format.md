@@ -103,21 +103,31 @@ might add `criteria` or `retro`.
 
 A stage line holds no model, tokens or cost. A reader that wants them
 runs `osti price --session ID` for each session in `sessions`, adding
-`--cwd` with the session's working directory as a search hint, and sums
-the results for the stage. It prints JSON with the session's `total_usd`,
-its `unknown_models`, and a `models` list giving each model's `model`,
+`--cwd` with the session's working directory when it knows it (the
+record does not hold it; without it the search covers every project
+folder), and sums the results for the stage. It prints JSON with the
+session's `total_usd`, its `unknown_models`, `unreadable_files` and
+`malformed_lines`, and a `models` list giving each model's `model`,
 `input_tokens`, `output_tokens`, `cache_read_tokens`,
 `cache_write_5m_tokens`, `cache_write_1h_tokens` and `cost_usd`,
-subagents included. Costs are at API prices: a weight, never a bill. A
-model in `unknown_models` has its tokens counted but costs nothing.
+subagents included. Costs are at API prices: a weight, never a bill.
+
+As on `attempt_ended`, a session with anything in `unknown_models`, or
+`unreadable_files` above zero, is not priced in full, and a stage with
+such a session gets no cost rather than a partial sum. Its tokens may
+still be shown.
 
 Limits:
 
 - The figures come from Claude Code's chat logs, which it clears after
-  its `cleanupPeriodDays` setting (30 days by default), so a reader that
-  needs them later stores them itself.
-- A session behind more than one stage is priced whole, not split by
-  stage, so summing across stages counts it more than once.
+  its `cleanupPeriodDays` setting (30 days by default). Once a log is
+  gone, `osti price` exits non-zero with nothing on standard output, so
+  a reader that needs the figures later stores them itself.
+  `attempt_ended`'s `session_costs` keeps each session's total, though
+  not its tokens or a split by stage.
+- A session is priced whole: its whole run up to when `osti price` runs,
+  not its share for one stage. A session behind more than one stage,
+  item or attempt is counted once for each when summed across them.
 - A stage line with no `sessions` has no figures.
 - Time spent comes from the lines' `at` timestamps, not from
   `osti price`.
