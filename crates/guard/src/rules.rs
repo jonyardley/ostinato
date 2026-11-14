@@ -347,6 +347,21 @@ fn arithmetic(command: &str, parsed: &shell::Parsed) -> Option<String> {
                     .to_owned(),
             );
         }
+        // A leading rtk runs the rest as it stands, so the command it runs
+        // decides.
+        let mut rest = rest;
+        if rest
+            .first()
+            .is_some_and(|w| !w.dynamic && w.base() == "rtk")
+        {
+            rest = rest.get(1..).unwrap_or_default();
+            if rest
+                .first()
+                .is_some_and(|w| !w.dynamic && w.text == "proxy")
+            {
+                rest = rest.get(1..).unwrap_or_default();
+            }
+        }
         let name = rest.first().map_or_else(String::new, |w| w.base());
         let blind = NAME_BLIND.contains(&name.as_str());
         if words.iter().any(|w| {
@@ -1461,6 +1476,13 @@ fn repoints_hook(name: &str, args: &[Word]) -> Verdict {
             .find(|var| SESSION_VARS.contains(var))
     {
         return Some(session_var(var));
+    }
+    if matches!(name, "xargs" | "parallel") && args.iter().any(|w| w.base() == "osti") {
+        return Some(format!(
+            "{name} builds the rest of an osti command from its input, which \
+             the guard cannot see, so it could run osti guard install. Run \
+             osti directly."
+        ));
     }
     let refusal = |how: &str| {
         Some(format!(
@@ -3419,6 +3441,9 @@ mod tests {
             "bash -c 'osti guard install --worktree .'",
             "cargo run -p ostinato-cli -- guard install --worktree .",
             "cargo run --bin osti guard install --worktree .",
+            "echo guard install --worktree . | xargs osti",
+            "echo guard install | xargs -I{} /usr/local/bin/osti {}",
+            "printf 'guard install' | parallel osti",
             "osti $SUB install --worktree .",
             "osti guard $WHAT --worktree .",
             // The variable install reads to name the osti.
@@ -3526,6 +3551,8 @@ mod tests {
             "export GIT_PAGER=cat; git push origin feature",
             "git commit -m '[WIP] tidy' && git push origin feature",
             "git commit -m 'Fix `foo`' && git push origin feature",
+            "rtk git commit -m '[WIP] tidy' && rtk git push origin feature",
+            "rtk proxy git commit -m 'Fix `foo`' && rtk proxy git push origin feature",
             "grep -n '[a-z]' x && git push origin feature",
             "[ -f x ] && git push origin feature",
             "echo \"cost $\"",

@@ -405,8 +405,9 @@ Keeping the guard in place:
   install` by any path (`./target/debug/osti guard install`), through a
   wrapper (`env`, `timeout`, `bash -c`) or another runner (`cargo run --
   guard install`: any command but a printer whose arguments hold `guard`
-  and later `install`), or with its subcommand built from a variable
-  (`osti $X install`); and setting or clearing `OSTINATO_GUARD_OSTI`, the
+  and later `install`), with its subcommand built from a variable
+  (`osti $X install`), or from standard input (`xargs osti`, `parallel
+  osti`); and setting or clearing `OSTINATO_GUARD_OSTI`, the
   variable the install reads to name the osti, the same ways as the
   session variables above. Writing `.claude/settings.local.json`, which
   holds the hook, is refused by the `.claude` rule at the top of this
