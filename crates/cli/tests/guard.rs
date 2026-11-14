@@ -26,8 +26,21 @@ fn scratch(name: &str) -> Result<PathBuf, Box<dyn Error>> {
     Ok(dir.canonicalize()?)
 }
 
+/// Says on purpose that the project has no agent account.
+const AGENT_VAR: &str = "OSTINATO_AGENT";
+const SERVICE_VAR: &str = "OSTINATO_AGENT_KEYCHAIN_SERVICE";
+const ACCOUNT_VAR: &str = "OSTINATO_AGENT_KEYCHAIN_ACCOUNT";
+const NAME_VAR: &str = "OSTINATO_AGENT_NAME";
+const EMAIL_VAR: &str = "OSTINATO_AGENT_EMAIL";
+/// Names the Keychain program; the tests name a stand-in, so no test reads
+/// the real Keychain.
+const SECURITY_VAR: &str = "OSTINATO_GUARD_SECURITY";
+
 /// Runs osti with `args` and `stdin` in `dir`, with `env` set and the
-/// session markers cleared.
+/// session markers cleared. The agent settings and `CLAUDE_ENV_FILE` are
+/// cleared too; when `env` names no agent setting, `OSTINATO_AGENT=none` is
+/// set, so an install that is not about the identity runs as before. A
+/// test that wants no agent setting at all passes `OSTINATO_AGENT` empty.
 fn osti(
     args: &[&str],
     stdin: &str,
@@ -41,7 +54,18 @@ fn osti(
         .env_remove("OSTINATO_RUN")
         .env_remove("OSTINATO_PROJECT")
         .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("CLAUDE_ENV_FILE")
         .env_remove(OSTI_VAR)
+        .env_remove(SECURITY_VAR);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with(AGENT_VAR) {
+            command.env_remove(key);
+        }
+    }
+    if !env.iter().any(|(key, _)| key.starts_with(AGENT_VAR)) {
+        command.env(AGENT_VAR, "none");
+    }
+    command
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1416,6 +1440,517 @@ fn a_session_cannot_repoint_its_own_hook() -> TestResult {
         let out = hook(command, &dir, false)?;
         assert_eq!(out.status.code(), Some(0), "{command}");
     }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// The stand-in token the stand-in Keychain program prints. No real token
+/// is ever read by a test.
+const FAKE_TOKEN: &str = "stand-in-token-for-tests-0000";
+
+/// Writes a stand-in for `/usr/bin/security` into `dir`: it prints
+/// `FAKE_TOKEN` for the service and account the tests use, and fails as
+/// the real one does when the item is missing, or once a file named `fail`
+/// sits beside it. Run with `CLAUDE_ENV_FILE` set, as at session start, it
+/// first copies that file to `snapshot.sh` beside it, so a test can see
+/// what the file held while the Keychain was being asked.
+fn fake_security(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("security");
+    let fail = dir.join("fail");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n\
+             [ -n \"$CLAUDE_ENV_FILE\" ] && cp \"$CLAUDE_ENV_FILE\" '{}'\n\
+             [ -e '{}' ] && {{ echo 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.' >&2; exit 44; }}\n\
+             [ \"$*\" = 'find-generic-password -s test-service -a test-bot -w' ] || {{ echo \"security: unexpected $*\" >&2; exit 45; }}\n\
+             echo '{FAKE_TOKEN}'\n",
+            dir.join("snapshot.sh").display(),
+            fail.display()
+        ),
+    )?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(path)
+}
+
+/// The agent settings the tests install with, the Keychain program being
+/// the stand-in at `security`.
+fn agent_env<'a>(security: &'a str, osti_path: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![
+        (SERVICE_VAR, "test-service"),
+        (ACCOUNT_VAR, "test-bot"),
+        (NAME_VAR, "Test Bot"),
+        (EMAIL_VAR, "1+test-bot@users.noreply.github.com"),
+        (SECURITY_VAR, security),
+        (OSTI_VAR, osti_path),
+    ]
+}
+
+/// Installs into `dir` with the agent settings and returns the settings.
+fn install_agent(
+    dir: &Path,
+    security: &Path,
+    osti_path: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let worktree = dir.to_string_lossy().into_owned();
+    let security = security.to_string_lossy().into_owned();
+    let out = osti(
+        &["guard", "install", "--worktree", &worktree],
+        "",
+        dir,
+        &agent_env(&security, osti_path),
+    )?;
+    if out.status.code() != Some(0) {
+        return Err(format!("install failed: {}", String::from_utf8_lossy(&out.stderr)).into());
+    }
+    let text = std::fs::read_to_string(dir.join(".claude/settings.local.json"))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// The identity hook's command from installed settings.
+fn start_command(settings: &serde_json::Value) -> Result<String, Box<dyn Error>> {
+    let start = settings
+        .pointer("/hooks/SessionStart")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("no SessionStart list")?;
+    if start.len() != 1 {
+        return Err(format!("{} SessionStart entries, not one", start.len()).into());
+    }
+    Ok(settings
+        .pointer("/hooks/SessionStart/0/hooks/0/command")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("no command")?
+        .to_owned())
+}
+
+/// Runs `command` with sh, as Claude Code runs a hook, with a
+/// `SessionStart` event on standard input and `CLAUDE_ENV_FILE` set to
+/// `env_file` (left unset when `None`). The agent settings are cleared, so
+/// only what the command sets reaches osti.
+fn run_start(
+    command: &str,
+    dir: &Path,
+    env_file: Option<&Path>,
+    extra: &[(&str, &str)],
+) -> Result<Output, Box<dyn Error>> {
+    let mut sh = Command::new("sh");
+    sh.arg("-c")
+        .arg(command)
+        .current_dir(dir)
+        .env_remove("CLAUDE_ENV_FILE")
+        .env_remove("OSTINATO_RUN")
+        .env_remove(SECURITY_VAR)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with(AGENT_VAR) {
+            sh.env_remove(key);
+        }
+    }
+    if let Some(file) = env_file {
+        sh.env("CLAUDE_ENV_FILE", file);
+    }
+    sh.envs(extra.iter().copied());
+    let mut child = sh.spawn()?;
+    let event = serde_json::json!({
+        "session_id": "00000000-0000-0000-0000-000000000000",
+        "transcript_path": "/nowhere/session.jsonl",
+        "cwd": dir.to_string_lossy(),
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    });
+    child
+        .stdin
+        .take()
+        .ok_or("sh has no standard input")?
+        .write_all(event.to_string().as_bytes())?;
+    Ok(child.wait_with_output()?)
+}
+
+/// Runs `then` with sh after reading `env_file`, as Claude Code does before
+/// each shell command, in `dir`.
+fn after_env(env_file: &Path, then: &str, dir: &Path) -> Result<Output, Box<dyn Error>> {
+    after_env_in("sh", env_file, then, dir, &[])
+}
+
+/// [`after_env`] with the shell `shell`, and `launcher` set as the
+/// environment whoever launched the session passed on.
+fn after_env_in(
+    shell: &str,
+    env_file: &Path,
+    then: &str,
+    dir: &Path,
+    launcher: &[(&str, &str)],
+) -> Result<Output, Box<dyn Error>> {
+    let mut sh = Command::new(shell);
+    sh.arg("-c")
+        .arg(format!(". \"$1\"\n{then}"))
+        .arg("sh")
+        .arg(env_file)
+        .current_dir(dir)
+        .env_remove("GH_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            sh.env_remove(key);
+        }
+    }
+    sh.envs(launcher.iter().copied());
+    Ok(sh.output()?)
+}
+
+/// What a command run after `env_file` sees: `GH_TOKEN`, the
+/// `safe.directory` settings and the credential helpers, each list joined
+/// with `|`, run by `shell` with the launcher's own `GIT_CONFIG_*` slot.
+fn seen_after(shell: &str, env_file: &Path, dir: &Path) -> Result<String, Box<dyn Error>> {
+    let out = after_env_in(
+        shell,
+        env_file,
+        "printf '%s#' \"$GH_TOKEN\"; \
+         git config --get-all safe.directory | tr '\\n' '|'; printf '#'; \
+         git config --get-all credential.helper | tr '\\n' '|'",
+        dir,
+        &[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "safe.directory"),
+            ("GIT_CONFIG_VALUE_0", "x"),
+        ],
+    )?;
+    if out.status.code() != Some(0) {
+        return Err(format!(
+            "{shell} after the env file failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+#[test]
+fn install_without_agent_settings_fails_and_writes_nothing() -> TestResult {
+    let dir = scratch("agent-missing")?;
+    let worktree = dir.to_string_lossy().into_owned();
+    let out = osti(
+        &["guard", "install", "--worktree", &worktree],
+        "",
+        &dir,
+        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti")), (AGENT_VAR, "")],
+    )?;
+    assert_ne!(out.status.code(), Some(0));
+    let said = String::from_utf8(out.stderr)?;
+    assert!(
+        said.contains(SERVICE_VAR) && said.contains("OSTINATO_AGENT=none"),
+        "{said}"
+    );
+    assert!(!dir.join(".claude").exists());
+
+    // Half the settings fail too, naming what is missing.
+    let out = osti(
+        &["guard", "install", "--worktree", &worktree],
+        "",
+        &dir,
+        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti")), (SERVICE_VAR, "s")],
+    )?;
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8(out.stderr)?.contains(EMAIL_VAR));
+    assert!(!dir.join(".claude").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_writes_the_identity_hook_once_and_none_removes_it() -> TestResult {
+    let dir = scratch("agent-install")?;
+    let security = fake_security(&dir)?;
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    std::fs::write(
+        dir.join(".claude/settings.local.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other"}]}]}}"#,
+    )?;
+    install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
+    let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
+    let start = settings["hooks"]["SessionStart"]
+        .as_array()
+        .ok_or("no SessionStart list")?;
+    assert_eq!(start.len(), 2, "{settings}");
+    assert_eq!(start[0]["hooks"][0]["command"], "other");
+    let command = start[1]["hooks"][0]["command"]
+        .as_str()
+        .ok_or("no command")?;
+    assert!(command.contains(&format!("{SERVICE_VAR}='test-service'")));
+    assert!(command.contains(&format!("'{}' guard ||", env!("CARGO_BIN_EXE_osti"))));
+    assert!(command.ends_with(" # osti guard agent identity"));
+    // The settings hold where the token is, never the token.
+    let text = std::fs::read_to_string(dir.join(".claude/settings.local.json"))?;
+    assert!(!text.contains(FAKE_TOKEN));
+    // The guard hook is there as before.
+    assert_eq!(
+        settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        format!("'{}' guard || exit 2", env!("CARGO_BIN_EXE_osti"))
+    );
+
+    // Installing again with no agent account removes the identity hook and
+    // keeps the rest.
+    let worktree = dir.to_string_lossy().into_owned();
+    let out = osti(
+        &["guard", "install", "--worktree", &worktree],
+        "",
+        &dir,
+        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+    )?;
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8(out.stderr)?.contains("no agent account"));
+    let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        dir.join(".claude/settings.local.json"),
+    )?)?;
+    assert_eq!(
+        settings["hooks"]["SessionStart"],
+        serde_json::json!([{"hooks":[{"type":"command","command":"other"}]}])
+    );
+    assert!(settings["hooks"]["PreToolUse"].is_array());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
+    let dir = scratch("agent-start")?;
+    let security = fake_security(&dir)?;
+    let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
+    let command = start_command(&settings)?;
+    let env_file = dir.join("env.sh");
+
+    // Agent settings left in the environment by whoever launched the
+    // session change nothing: the hook sets every one itself.
+    let stray = [
+        (AGENT_VAR, "none"),
+        (SERVICE_VAR, "someone-else"),
+        (ACCOUNT_VAR, "someone-else"),
+        (SECURITY_VAR, "/bin/false"),
+    ];
+    let out = run_start(&command, &dir, Some(&env_file), &stray)?;
+    let said = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    // Standard output lands in the session's context, so nothing goes there.
+    assert_eq!(String::from_utf8(out.stdout)?, "");
+    assert!(!said.contains(FAKE_TOKEN));
+    // The token is looked up by each command, never written down.
+    let lines = std::fs::read_to_string(&env_file)?;
+    assert!(!lines.contains(FAKE_TOKEN), "{lines}");
+
+    // A command run after the file acts as the agent.
+    let out = after_env(
+        &env_file,
+        "printf '%s|' \"$GH_TOKEN\" \"$GIT_AUTHOR_NAME\" \"$GIT_COMMITTER_EMAIL\"; \
+         git config --get-all credential.helper | tr '\\n' '|'",
+        &dir,
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = String::from_utf8(out.stdout)?;
+    assert!(
+        got.starts_with(&format!(
+            "{FAKE_TOKEN}|Test Bot|1+test-bot@users.noreply.github.com|"
+        )),
+        "{got}"
+    );
+    // Helpers set on the machine (macOS's own osxkeychain, the owner's
+    // ~/.gitconfig) come first; the empty one clears them, so git asks only
+    // gh, which answers with GH_TOKEN.
+    assert!(got.ends_with("||!gh auth git-credential|"), "{got}");
+
+    // A GIT_CONFIG_* slot the launcher passed in survives: the identity's
+    // helpers go in the slots after it. sh is dash on CI; zsh is checked
+    // too where it is installed, as on macOS, since a session may use it.
+    let mut shells = vec!["sh"];
+    if Path::new("/bin/zsh").exists() {
+        shells.push("/bin/zsh");
+    }
+    for shell in shells {
+        let seen = seen_after(shell, &env_file, &dir)?;
+        let (token, rest) = seen.split_once('#').ok_or("no token part")?;
+        let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
+        assert_eq!(token, FAKE_TOKEN, "{shell}: {seen}");
+        // The machine's own safe.directory settings, if any, come first.
+        assert!(safe.ends_with("x|"), "{shell}: {seen}");
+        let list: Vec<&str> = helpers.split('|').collect();
+        assert!(
+            list.ends_with(&["", "!gh auth git-credential", ""]),
+            "{shell}: {seen}"
+        );
+    }
+
+    // When the lookup stops working mid-session, each command is refused
+    // rather than run with no token.
+    std::fs::write(dir.join("fail"), "")?;
+    let out = after_env(&env_file, "touch ran", &dir)?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8(out.stderr)?.contains("could not read the agent's GitHub token"));
+    assert!(!dir.join("ran").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn the_safe_lines_are_written_before_the_keychain_is_asked() -> TestResult {
+    let dir = scratch("agent-snapshot")?;
+    let security = fake_security(&dir)?;
+    let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
+    let command = start_command(&settings)?;
+    let env_file = dir.join("env.sh");
+    let out = run_start(&command, &dir, Some(&env_file), &[])?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The stand-in copied the env file while it was being asked: a hook
+    // stopped then leaves the placeholder token and the cleared helper,
+    // with gh's helper not yet added, so gh and git fail rather than act
+    // as the owner, and the launcher's own slot survives.
+    let snapshot = dir.join("snapshot.sh");
+    let held = std::fs::read_to_string(&snapshot)?;
+    assert!(!held.contains("find-generic-password"), "{held}");
+    let seen = seen_after("sh", &snapshot, &dir)?;
+    let (token, rest) = seen.split_once('#').ok_or("no token part")?;
+    let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
+    assert_eq!(token, "osti-agent-token-missing", "{seen}");
+    assert!(safe.ends_with("x|"), "{seen}");
+    assert!(
+        helpers.split('|').collect::<Vec<_>>().ends_with(&["", ""]),
+        "{seen}"
+    );
+    assert!(!helpers.contains("!gh"), "{seen}");
+
+    // A later start on that cut short file finishes it: the second copy
+    // of the safe lines reuses the same slot, so a command sees exactly
+    // what it sees after one whole start, the launcher's slot included.
+    let resumed = dir.join("resumed.sh");
+    std::fs::copy(&snapshot, &resumed)?;
+    let out = run_start(&command, &dir, Some(&resumed), &[])?;
+    assert_eq!(out.status.code(), Some(0));
+    let seen = seen_after("sh", &resumed, &dir)?;
+    assert_eq!(seen, seen_after("sh", &env_file, &dir)?);
+    let (token, rest) = seen.split_once('#').ok_or("no token part")?;
+    let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
+    assert_eq!(token, FAKE_TOKEN, "{seen}");
+    assert!(safe.ends_with("x|"), "{seen}");
+    let list: Vec<&str> = helpers.split('|').collect();
+    assert!(
+        list.ends_with(&["", "!gh auth git-credential", ""]),
+        "{seen}"
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_repeat_start_adds_no_second_identity_block() -> TestResult {
+    let dir = scratch("agent-repeat")?;
+    let security = fake_security(&dir)?;
+    let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
+    let command = start_command(&settings)?;
+    let env_file = dir.join("env.sh");
+    let out = run_start(&command, &dir, Some(&env_file), &[])?;
+    assert_eq!(out.status.code(), Some(0));
+    let first = std::fs::read_to_string(&env_file)?;
+
+    // Resume, clear and compaction run the hook again on the same file:
+    // nothing is added, so each command still pays for one lookup.
+    let out = run_start(&command, &dir, Some(&env_file), &[])?;
+    assert_eq!(out.status.code(), Some(0));
+    let again = std::fs::read_to_string(&env_file)?;
+    assert_eq!(again, first);
+    assert_eq!(again.matches("find-generic-password").count(), 1);
+    let seen = seen_after("sh", &env_file, &dir)?;
+    // The machine's own git settings come before the launcher's slot
+    // (GitHub's runners set safe.directory to *), so only the end of each
+    // part is fixed.
+    let (token, rest) = seen.split_once('#').ok_or("no token part")?;
+    let (safe, _) = rest.split_once('#').ok_or("no helper part")?;
+    assert_eq!(token, FAKE_TOKEN, "{seen}");
+    assert!(safe.ends_with("x|"), "{seen}");
+    assert!(seen.ends_with("|!gh auth git-credential|"), "{seen}");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_failed_lookup_at_start_refuses_every_command() -> TestResult {
+    let dir = scratch("agent-fail")?;
+    let security = fake_security(&dir)?;
+    let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
+    let command = start_command(&settings)?;
+    let env_file = dir.join("env.sh");
+    std::fs::write(dir.join("fail"), "")?;
+
+    let out = run_start(&command, &dir, Some(&env_file), &[])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(String::from_utf8(out.stdout)?, "");
+    let said = String::from_utf8(out.stderr)?;
+    assert!(
+        said.contains("could not be found") && said.contains("refused"),
+        "{said}"
+    );
+
+    // Even with the Keychain working again, the session stays refused: it
+    // was never given the identity.
+    std::fs::remove_file(dir.join("fail"))?;
+    let out = after_env(&env_file, "touch ran", &dir)?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8(out.stderr)?.contains("no agent GitHub identity"));
+    assert!(!dir.join("ran").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_missing_osti_at_start_refuses_every_command() -> TestResult {
+    let dir = scratch("agent-no-osti")?;
+    let security = fake_security(&dir)?;
+    let settings = install_agent(&dir, &security, "/no/such/osti")?;
+    let command = start_command(&settings)?;
+    let env_file = dir.join("env.sh");
+
+    let out = run_start(&command, &dir, Some(&env_file), &[])?;
+    assert_eq!(out.status.code(), Some(2));
+    let out = after_env(&env_file, "touch ran", &dir)?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8(out.stderr)?.contains("osti failed or could not run"));
+    assert!(!dir.join("ran").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_start_with_no_env_file_or_no_settings_exits_2() -> TestResult {
+    let dir = scratch("agent-no-env")?;
+    let security = fake_security(&dir)?;
+    let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
+    let command = start_command(&settings)?;
+    let out = run_start(&command, &dir, None, &[])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8(out.stderr)?.contains("CLAUDE_ENV_FILE"));
+
+    // Bare osti guard on a start-up event with no settings refuses, and
+    // writes the refusing lines.
+    let env_file = dir.join("env.sh");
+    let quoted = format!("'{}' guard", env!("CARGO_BIN_EXE_osti"));
+    let out = run_start(&quoted, &dir, Some(&env_file), &[])?;
+    assert_eq!(out.status.code(), Some(2));
+    let out = after_env(&env_file, "touch ran", &dir)?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!dir.join("ran").exists());
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

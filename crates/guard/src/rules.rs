@@ -130,6 +130,20 @@ const SAFE_GIT_VARS: &[&str] = &[
 /// which a command may not set or clear.
 const SESSION_VARS: &[&str] = &["OSTINATO_RUN", "CLAUDE_PROJECT_DIR", "OSTINATO_GUARD_OSTI"];
 
+/// The variables that choose which GitHub account gh acts as. `osti guard
+/// install` hands a session the agent's token in `GH_TOKEN`; a command that
+/// set or cleared one could act as someone else, the owner among them.
+const IDENTITY_VARS: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+
+/// zsh's precommand modifiers, which run the rest of the line as a
+/// command, so it is read as one.
+const ZSH_MODIFIERS: &[&str] = &["noglob", "nocorrect", "-"];
+
 /// Commands that set or clear shell variables named as their arguments.
 const SETTERS: &[&str] = &["export", "declare", "typeset", "local", "readonly", "unset"];
 
@@ -502,6 +516,10 @@ pub fn check(command: &str, cwd: Option<&Path>, branches: &[String], repo: &dyn 
         ));
     }
 
+    if let Some(reason) = assigns_in_expansion(&command.to_ascii_lowercase()) {
+        return Some(reason);
+    }
+
     let mut walk = Walk {
         cwd: cwd.map(Path::to_path_buf),
         prev_sep: String::new(),
@@ -639,8 +657,8 @@ impl Walk<'_> {
             if LEADING_RESERVED.contains(&first.text.as_str()) {
                 words = rest;
             } else if let Some(name) = assignment(&first.text) {
-                if SESSION_VARS.contains(&name) {
-                    return Some(session_var(name));
+                if let Some(reason) = guarded_var(name) {
+                    return Some(reason);
                 }
                 if let Some(reason) = programs::variable(name, Some(&value_of(first))) {
                     return Some(reason);
@@ -663,31 +681,21 @@ impl Walk<'_> {
             return self.assignments_alone(cmd, &assigned, git_env);
         };
         let strict = self.mentions.strict();
-
-        if strict && args.iter().any(is_gh_or_git) {
-            return Some(format!(
-                "gh or git is an argument of {} in a command that mentions {}, \
-                 so the guard cannot tell whether it runs. Run it directly.",
-                shown(head),
-                self.mentions.topic()
-            ));
-        }
-        if head.dynamic {
-            return Some(format!(
-                "the command name {} is built from a variable, a substitution \
-                 or a pattern, so the guard cannot tell what runs.",
-                shown(head)
-            ));
+        if let Some(reason) = self.unreadable_head(head, args) {
+            return Some(reason);
         }
         if head.text == "function" {
             return self.function(args, cmd);
         }
         let name = head.base();
+        if ZSH_MODIFIERS.contains(&name.as_str()) {
+            return self.inner(cmd, args.to_vec());
+        }
         if let Some(reason) = self.hidden_text(&name, args, &assigned, cmd) {
             return Some(reason);
         }
         if HEADERS.contains(&head.text.as_str()) {
-            return None;
+            return loop_var(head, args);
         }
         if let Some(reason) = repoints_hook(&name, args, &self.raw_lower) {
             return Some(reason);
@@ -699,8 +707,8 @@ impl Walk<'_> {
             return Some(reason);
         }
         // gh or git among the arguments of a command that is not a wrapper
-        // the guard knows, such as zsh's `noglob git ...` or a name an alias
-        // or a runner gives: what follows is read as a command of its own.
+        // the guard knows, such as a name an alias or a runner gives: what
+        // follows is read as a command of its own.
         if !is_wrapper(&name)
             && !is_gh_or_git(head)
             && !TEXT_ONLY.contains(&name.as_str())
@@ -725,6 +733,28 @@ impl Walk<'_> {
             self.head_moved = true;
         }
         verdict
+    }
+
+    /// A command whose name is built from a variable, a substitution or a
+    /// pattern, or one given gh or git as an argument on a line that
+    /// mentions the rules: the guard cannot tell what runs.
+    fn unreadable_head(&self, head: &Word, args: &[Word]) -> Verdict {
+        if self.mentions.strict() && args.iter().any(is_gh_or_git) {
+            return Some(format!(
+                "gh or git is an argument of {} in a command that mentions {}, \
+                 so the guard cannot tell whether it runs. Run it directly.",
+                shown(head),
+                self.mentions.topic()
+            ));
+        }
+        if head.dynamic {
+            return Some(format!(
+                "the command name {} is built from a variable, a substitution \
+                 or a pattern, so the guard cannot tell what runs.",
+                shown(head)
+            ));
+        }
+        None
     }
 
     /// `function NAME { BODY; }`: the body's first command shares this
@@ -826,6 +856,19 @@ impl Walk<'_> {
             return Some(
                 "env -S splits a string into a command line the guard cannot \
                  follow. Write the command out after env."
+                    .to_owned(),
+            );
+        }
+        if bare == "env"
+            && let Some(reason) = env_clears(args)
+        {
+            return Some(reason);
+        }
+        if bare == "exec" && exec_clears(args) {
+            return Some(
+                "exec -c runs the command with the environment cleared, which \
+                 drops the agent's GitHub token, so gh would act as the owner. \
+                 Run the command without -c."
                     .to_owned(),
             );
         }
@@ -1085,6 +1128,9 @@ impl Walk<'_> {
         if let Some(reason) = programs::builtin(name, args, is_wrapper) {
             return Some(reason);
         }
+        if let Some(reason) = sets_by_name(name, args) {
+            return Some(reason);
+        }
         if SETTERS.contains(&name) {
             return sets_variables(name, args, &self.raw_lower);
         }
@@ -1110,6 +1156,13 @@ impl Walk<'_> {
                 self.git(&words, git_env)
             }
             "just" | "make" => recipe(name, args),
+            "security" => Some(
+                "security reads the macOS Keychain, which holds the owner's own \
+                 GitHub login, so an Ostinato session leaves it alone. Where the \
+                 project has an agent account, each command already gets its \
+                 token in GH_TOKEN, so the session never needs to run security."
+                    .to_owned(),
+            ),
             _ => None,
         }
     }
@@ -1188,6 +1241,11 @@ impl Walk<'_> {
                 Some("an Ostinato session never merges: every merge is the owner's.".to_owned())
             }
             ("api", _) => api::check(args),
+            ("auth", Some(sub)) if sub != "status" || shows_token(args) => Some(format!(
+                "gh auth {sub} would show or change which GitHub account gh \
+                 acts as, and this Ostinato session acts as the agent account \
+                 it was given. gh auth status without --show-token is fine."
+            )),
             ("alias", Some("set" | "import")) => Some(
                 "an Ostinato session sets no gh aliases: an alias can run \
                  anything, out of the guard's sight."
@@ -1333,6 +1391,16 @@ impl Walk<'_> {
                 "git {sub} {} would change .claude or the Ostinato marker, which \
                  keep this session guarded. Leave them to the loop.",
                 word.text
+            ));
+        }
+        // git's credential helpers run directly, `git credential-osxkeychain
+        // get` or `git-credential-store get`, print a stored login, the
+        // owner's among them. macOS finds a program whatever its case.
+        if sub.to_ascii_lowercase().starts_with("credential-") {
+            return Some(format!(
+                "git {sub} runs one of git's credential helpers directly, which \
+                 would print a stored login, the owner's among them. git \
+                 credential fill asks only this session's own helpers."
             ));
         }
         match sub {
@@ -1725,6 +1793,93 @@ fn session_var(name: &str) -> String {
     )
 }
 
+/// The reason a command may not set or clear `name`, when it marks the
+/// session or chooses gh's account.
+fn guarded_var(name: &str) -> Verdict {
+    if SESSION_VARS.contains(&name) {
+        return Some(session_var(name));
+    }
+    IDENTITY_VARS.contains(&name).then(|| identity_var(name))
+}
+
+fn identity_var(name: &str) -> String {
+    format!(
+        "{name} chooses which GitHub account gh acts as, and this Ostinato \
+         session acts as the agent account it was given, so a command may not \
+         set or clear it."
+    )
+}
+
+/// `env` run with a variable cleared that marks the session or chooses
+/// gh's account (`-u GH_TOKEN`, `--unset=GH_TOKEN`, `-uGH_TOKEN`), or with
+/// the whole environment cleared (`-i`, `--ignore-environment`, a lone
+/// `-`), which drops the agent's token and leaves gh acting as the owner.
+/// env's options end at the first word that is not one.
+fn env_clears(args: &[Word]) -> Verdict {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let text = word.text.as_str();
+        if text == "-" || text == "--ignore-environment" {
+            return Some(env_clears_all());
+        }
+        if text == "--" || !text.starts_with('-') {
+            return None;
+        }
+        let unset = if text == "--unset" {
+            words.next().map(|w| w.text.clone())
+        } else if let Some(name) = text.strip_prefix("--unset=") {
+            Some(name.to_owned())
+        } else if text.starts_with("--") {
+            None
+        } else {
+            // A short cluster: -i, -u NAME, -uNAME, -iu NAME and the like.
+            // Every short option of env that takes a value (-u, -C, -S, -P)
+            // ends the cluster, the value running on or in the next word.
+            let mut unset = None;
+            for (at, flag) in text.char_indices().skip(1) {
+                match flag {
+                    'i' => return Some(env_clears_all()),
+                    'u' | 'C' | 'S' | 'P' => {
+                        let rest = text.get(at + 1..).unwrap_or_default();
+                        let value = if rest.is_empty() {
+                            words.next().map(|w| w.text.clone())
+                        } else {
+                            Some(rest.to_owned())
+                        };
+                        if flag == 'u' {
+                            unset = value;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            unset
+        };
+        if let Some(reason) = unset.as_deref().and_then(guarded_var) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// Whether a gh auth command asks for the token to be shown: `-t`,
+/// `--show-token` in any spelling, or a short cluster holding `t`
+/// (`-at`). gh auth status's other flags take no `t`.
+fn shows_token(args: &[Word]) -> bool {
+    args.iter().any(|w| {
+        let text = w.text.as_str();
+        text.starts_with("--show-token")
+            || (text.starts_with('-') && !text.starts_with("--") && text.contains('t'))
+    })
+}
+
+fn env_clears_all() -> String {
+    "env with the environment cleared drops the agent's GitHub token, so gh \
+     would act as the owner. Run the command without -i."
+        .to_owned()
+}
+
 fn runs_text_reason(name: &str, text: &str) -> String {
     format!(
         "{name} is given \"{text}\", which reads like a gh ready or merge, or a \
@@ -1794,12 +1949,46 @@ fn runnable_words<'w>(name: &str, args: &'w [Word]) -> Vec<&'w Word> {
 }
 
 /// `export`, `declare` and the like that set a variable steering git, or
-/// set or clear one marking the session.
+/// set or clear one marking the session or choosing gh's account; that name
+/// a variable with zsh's `-m` patterns; that make a name reference (`-n`)
+/// on a line naming one of those; or whose variable's name is built from a
+/// variable.
 fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
+    if args.iter().any(|w| short_flag(w, 'm')) {
+        return Some(format!(
+            "{name} -m takes patterns, which can match a variable that marks \
+             the session or chooses gh's account. Name each variable instead."
+        ));
+    }
+    if name != "unset"
+        && args.iter().any(|w| short_flag(w, 'n'))
+        && SESSION_VARS
+            .iter()
+            .chain(IDENTITY_VARS)
+            .any(|v| raw_lower.contains(&v.to_ascii_lowercase()))
+    {
+        return Some(format!(
+            "{name} -n makes a name reference, on a line that names a variable \
+             marking the session or choosing gh's account, and setting the \
+             reference would set that variable. Leave the variable alone."
+        ));
+    }
+    // `declare -p "$v"` only prints, and `-f` names functions.
+    let not_variables = args
+        .iter()
+        .any(|w| short_flag(w, 'p') || short_flag(w, 'f'));
     for word in args.iter().filter(|w| !w.text.starts_with(['-', '+'])) {
         let var = word.text.split('=').next().unwrap_or_default();
-        if SESSION_VARS.contains(&var) {
-            return Some(session_var(var));
+        if let Some(reason) = guarded_var(var_name(&word.text)) {
+            return Some(reason);
+        }
+        // A name built from a variable, as in `unset "$N"`, `export "$V"=x`
+        // or `export "$P"_TOKEN=x`.
+        if word.dynamic
+            && !not_variables
+            && (name == "unset" || !word.text.contains('=') || computed_name(var_name(&word.text)))
+        {
+            return Some(computed_reason(name));
         }
         if name == "unset" {
             continue;
@@ -1814,26 +2003,238 @@ fn sets_variables(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
                  cannot tell which repository or branch a push updates."
             ));
         }
-        // A name built from a variable, as in export "$V"=x or export $(...).
-        if word.dynamic
-            && var.is_empty()
-            && [
-                "git_",
-                "ostinato_run",
-                "claude_project_dir",
-                "ostinato_guard_osti",
-            ]
+    }
+    None
+}
+
+/// An expansion that assigns a guarded variable, read from the whole
+/// command, lowercased: `${GH_TOKEN=x}`, `${GH_TOKEN:=x}` and zsh's
+/// unconditional `${GH_TOKEN::=}`, with or without zsh's flags in front
+/// (`${(P)...}`, `${=...}`); and any `::=` on a line naming one, since
+/// zsh's `(P)` flag assigns through a name held in another variable.
+fn assigns_in_expansion(lower: &str) -> Verdict {
+    let guarded: Vec<String> = SESSION_VARS
+        .iter()
+        .chain(IDENTITY_VARS)
+        .map(|v| v.to_ascii_lowercase())
+        .collect();
+    let flags = |seg: &str| {
+        seg.chars().all(|c| "=~^+".contains(c))
+            || (seg.starts_with('(') && seg.ends_with(')') && !seg.contains('}'))
+    };
+    for var in &guarded {
+        for (at, _) in lower.match_indices(var.as_str()) {
+            let before = lower.get(..at).unwrap_or_default();
+            let after = lower.get(at + var.len()..).unwrap_or_default();
+            let opened = before
+                .rfind("${")
+                .and_then(|open| before.get(open + 2..))
+                .is_some_and(flags);
+            if opened && (after.starts_with('=') || after.starts_with(":=")) {
+                return Some(expansion_reason(var));
+            }
+        }
+    }
+    if lower.contains("::=")
+        && let Some(var) = guarded.iter().find(|v| lower.contains(v.as_str()))
+    {
+        return Some(expansion_reason(var));
+    }
+    None
+}
+
+fn expansion_reason(var: &str) -> String {
+    format!(
+        "the command assigns a variable inside an expansion (${{NAME:=...}}, \
+         ${{NAME::=...}}) on a line naming {}, which marks the session or \
+         chooses gh's account, and a command may not set or clear it.",
+        var.to_ascii_uppercase()
+    )
+}
+
+/// The answer for a line header: `for GH_TOKEN in ''; do ...` and
+/// `select`, which set the loop's variable, are refused when it marks the
+/// session or chooses gh's account; every other header runs.
+fn loop_var(head: &Word, args: &[Word]) -> Verdict {
+    if !matches!(head.text.as_str(), "for" | "select") {
+        return None;
+    }
+    args.iter()
+        .take_while(|w| w.text != "in" && w.text != "do" && !w.text.starts_with('('))
+        .find_map(|w| guarded_var(var_name(&w.text)))
+}
+
+/// The variable a setter's word names: `NAME`, `NAME=value`,
+/// `NAME+=value`, `NAME[0]=value` and zsh's `NAME?prompt` all name `NAME`.
+fn var_name(text: &str) -> &str {
+    text.split(['=', '[', '+', '?']).next().unwrap_or_default()
+}
+
+/// Whether an assignment word that is built from a variable, and whose
+/// written name is `var`, may have its name built too, so set a guarded
+/// variable: no name written (`"$V"=x`), or the start or end of a guarded
+/// name, cut at an underscore (`GH_"$X"=x`, `"$P"_TOKEN=x`, `GIT_"$X"=x`).
+/// A whole name, as in `DIR="$1"`, has only its value built.
+fn computed_name(var: &str) -> bool {
+    let mut guarded = SESSION_VARS.iter().chain(IDENTITY_VARS);
+    var.is_empty()
+        || (var.ends_with('_') && var.starts_with("GIT_"))
+        || (var.ends_with('_') && guarded.clone().any(|g| g.starts_with(var)))
+        || (var.starts_with('_') && guarded.any(|g| g.ends_with(var)))
+}
+
+fn computed_reason(name: &str) -> String {
+    format!(
+        "{name} sets or clears a variable whose name is built from a variable, \
+         so the guard cannot tell whether it steers git, marks the session or \
+         chooses gh's account. Name the variable."
+    )
+}
+
+/// Whether `word` is a short option cluster holding `flag`, as `-n` or `-gn`.
+fn short_flag(word: &Word, flag: char) -> bool {
+    word.text.starts_with('-') && !word.text.starts_with("--") && word.text.contains(flag)
+}
+
+/// Whether `text` names one of the guarded variables as a whole word, as in
+/// `R=GH_TOKEN` or `x=GH_TOKEN=0`.
+fn holds_guarded(text: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    SESSION_VARS.iter().chain(IDENTITY_VARS).any(|var| {
+        text.match_indices(var).any(|(at, _)| {
+            let before = text.get(..at).and_then(|t| t.chars().next_back());
+            let after = text.get(at + var.len()..).and_then(|t| t.chars().next());
+            !before.is_some_and(ident) && !after.is_some_and(ident)
+        })
+    })
+}
+
+/// The words a builtin's `args` name as variables: each word that is not
+/// an option, when `positional`, and the value of each option in
+/// `name_flags`; the values of the other options in `value_flags` are
+/// skipped. An option built from a variable counts as a name, since what
+/// it names cannot be told.
+fn named_words(args: &[Word], value_flags: &str, name_flags: &str, positional: bool) -> Vec<Word> {
+    let mut names = Vec::new();
+    let mut options = true;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let text = word.text.as_str();
+        if options && text == "--" {
+            options = false;
+            continue;
+        }
+        if !(options && text.len() > 1 && text.starts_with('-')) {
+            if positional {
+                names.push(word.clone());
+            }
+            continue;
+        }
+        if word.dynamic {
+            names.push(word.clone());
+            continue;
+        }
+        for (at, flag) in text.char_indices().skip(1) {
+            if !value_flags.contains(flag) {
+                continue;
+            }
+            let rest = text.get(at + flag.len_utf8()..).unwrap_or_default();
+            let value = if rest.is_empty() {
+                words.next().cloned()
+            } else {
+                let mut glued = Word::default();
+                rest.clone_into(&mut glued.text);
+                Some(glued)
+            };
+            if name_flags.contains(flag) {
+                names.extend(value);
+            }
+            break;
+        }
+    }
+    names
+}
+
+/// The builtins other than `export` and its kin that set a variable named
+/// among their arguments, refused when that variable marks the session or
+/// chooses gh's account, or when its name is built from a variable:
+/// `read GH_TOKEN`, `printf -v GH_TOKEN`, `mapfile`, `getopts`, `let`,
+/// zsh's `vared` and `set -A`, and name references (`nameref`).
+fn sets_by_name(name: &str, args: &[Word]) -> Verdict {
+    let names = match name {
+        "read" => named_words(args, "adinNptuk", "a", true),
+        "mapfile" | "readarray" => named_words(args, "dnOsuCc", "", true),
+        // printf's other words are its format and what it prints.
+        "printf" => named_words(args, "v", "v", false),
+        "print" => named_words(args, "vfCu", "v", false),
+        "vared" => named_words(args, "prMmif", "", true),
+        "integer" | "float" => named_words(args, "", "", true),
+        // getopts OPTSTRING NAME [ARG...]
+        "getopts" => args
             .iter()
-            .any(|v| raw_lower.contains(v))
-        {
-            return Some(format!(
-                "{name} sets a variable whose name is built from a variable, on \
-                 a line that mentions GIT_, OSTINATO_RUN, CLAUDE_PROJECT_DIR or \
-                 OSTINATO_GUARD_OSTI, so the guard cannot tell what it sets."
-            ));
+            .filter(|w| !w.text.starts_with('-'))
+            .nth(1)
+            .cloned()
+            .into_iter()
+            .collect(),
+        // Every word of let is an expression that may assign; a name
+        // reference makes one variable stand for another; set -A and
+        // zparseopts fill arrays they are given by name. Resetting the
+        // arguments with set and "$@" is common, so a computed word there
+        // is not refused.
+        "let" | "nameref" | "set" | "zparseopts" => {
+            if args.iter().any(|w| holds_guarded(&w.text)) {
+                return Some(format!(
+                    "{name} here names a variable that marks the session or \
+                     chooses gh's account, which a command may not set or clear."
+                ));
+            }
+            if matches!(name, "let" | "nameref") && args.iter().any(|w| w.dynamic) {
+                return Some(computed_reason(name));
+            }
+            return None;
+        }
+        _ => return None,
+    };
+    // Each of these words is a name, or with integer and float an
+    // assignment, so one built from a variable, its value aside, is a
+    // computed name.
+    for word in &names {
+        let var = var_name(&word.text);
+        if let Some(reason) = guarded_var(var) {
+            return Some(reason);
+        }
+        if word.dynamic && (!word.text.contains('=') || computed_name(var)) {
+            return Some(computed_reason(name));
         }
     }
     None
+}
+
+/// Whether exec's own options, before the command it runs, hold `-c`,
+/// which runs the command with the environment cleared. `-a` takes a
+/// value.
+fn exec_clears(args: &[Word]) -> bool {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let text = word.text.as_str();
+        if text == "--" || !text.starts_with('-') || text == "-" {
+            return false;
+        }
+        for (at, flag) in text.char_indices().skip(1) {
+            match flag {
+                'c' => return true,
+                'a' => {
+                    if text.get(at + 1..).unwrap_or_default().is_empty() {
+                        words.next();
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Whether a `GIT_` variable can change which repository, config or branch
@@ -3126,6 +3527,179 @@ mod tests {
             "GIT_AUTHOR_NAME=x git commit -m y",
             "export RUST_LOG=debug",
             "unset GIT_DIR",
+        ]);
+    }
+
+    #[test]
+    fn refuses_changing_the_github_account() {
+        assert_refused(&[
+            // The token variables, set or cleared.
+            "unset GH_TOKEN",
+            "unset GH_TOKEN; gh pr create --draft",
+            "export GH_TOKEN=x",
+            "GH_TOKEN= gh pr list",
+            "GITHUB_TOKEN=x gh issue list",
+            "declare -x GH_ENTERPRISE_TOKEN=x",
+            "readonly GITHUB_ENTERPRISE_TOKEN",
+            "GH_TOKEN=x",
+            // env clearing one, or the whole environment.
+            "env -u GH_TOKEN gh pr list",
+            "env --unset GH_TOKEN gh pr list",
+            "env --unset=GH_TOKEN gh pr list",
+            "env -uGH_TOKEN gh pr list",
+            "env -u OSTINATO_RUN gh pr list",
+            "env -i PATH=/usr/bin gh pr list",
+            "env -iu X gh pr list",
+            "env --ignore-environment gh pr list",
+            "env - gh pr list",
+            "timeout 60 env -u GH_TOKEN gh pr list",
+            "command env -u GITHUB_TOKEN git fetch",
+            // gh's own login, shown or changed.
+            "gh auth token",
+            "gh auth login --with-token",
+            "gh auth logout",
+            "gh auth switch -u jon",
+            "gh auth refresh -s repo",
+            "gh auth setup-git",
+            "gh auth TOKEN",
+            "/opt/homebrew/bin/gh auth token",
+            "gh auth status --show-token",
+            "gh auth status -t",
+            "gh auth status --show-token=true",
+            "gh auth status -at",
+            "gh auth status --json hosts --show-token",
+            // A variable set for the command through env.
+            "env GH_TOKEN=x gh pr list",
+            "env GH_TOKEN= gh pr list",
+            "env -C /tmp GITHUB_TOKEN=x gh pr list",
+            // The Keychain, where the owner's own login lives.
+            "security find-generic-password -s gh:github.com -w",
+            "security dump-keychain",
+            "/usr/bin/security find-internet-password -s github.com",
+            "command security find-generic-password -s x -w",
+        ]);
+        assert_allowed(&[
+            "gh auth status",
+            "gh auth",
+            "env FOO=1 gh pr list",
+            "env -u RUST_LOG cargo test",
+            "env -C /tmp ls",
+            "echo GH_TOKEN",
+            "printenv HOME",
+            "grep -r GH_TOKEN docs",
+            "git commit -m 'gh auth token is refused'",
+        ]);
+    }
+
+    #[test]
+    fn refuses_every_other_way_to_set_or_clear_the_token() {
+        assert_refused(&[
+            // Set or cleared other than with export and its kin.
+            "read GH_TOKEN < /dev/null; gh pr create --draft",
+            "read -r -a GITHUB_TOKEN < /dev/null",
+            "read -aGH_TOKEN < /dev/null",
+            "read 'GH_TOKEN?token: '",
+            "printf -v GH_TOKEN %s \"\"; gh pr list",
+            "printf -vGH_TOKEN %s x",
+            "printf -v 'GH_TOKEN[0]' %s x",
+            "print -v GH_TOKEN x",
+            "mapfile GH_TOKEN < /dev/null",
+            "mapfile -t -n 1 GH_TOKEN < /dev/null",
+            "readarray -d , GH_ENTERPRISE_TOKEN < /dev/null",
+            "getopts ab GH_TOKEN",
+            "while getopts ab: GH_TOKEN; do :; done",
+            "vared GH_TOKEN",
+            "let GH_TOKEN=0",
+            "set -A GH_TOKEN x",
+            "integer GH_TOKEN",
+            "for GH_TOKEN in ''; do gh pr list; done",
+            "select GITHUB_TOKEN in a; do :; done",
+            "export GH_TOKEN+=x",
+            "declare GH_TOKEN[0]=",
+            "GH_TOKEN[0]= gh pr list",
+            "GH_TOKEN=(); gh pr list",
+            // Name references.
+            "declare -n R=GH_TOKEN; R=; gh pr list",
+            "typeset -n R=GH_TOKEN",
+            "local -n R; R=GH_TOKEN; R=x",
+            "nameref R=GH_TOKEN",
+            // zsh's patterns.
+            "unset -m 'GH_*'",
+            "typeset +x -m 'GH*'",
+            // Names built from a variable.
+            "N=GH_TOKEN; unset \"$N\"; gh pr list",
+            "unset GH_\"$X\"",
+            "export \"$V\"=",
+            "export \"$P\"_TOKEN=",
+            "export GH_\"$X\"=",
+            "read -r \"$N\" < /dev/null",
+            "printf -v \"$N\" %s x",
+            "mapfile \"$N\" < /dev/null",
+            "getopts ab \"$N\"",
+            "let \"$N=0\"",
+            // exec with the environment cleared.
+            "exec -c gh pr list",
+            "exec -cl gh pr list",
+            "exec -a x -c gh pr list",
+            "exec -lc gh pr list",
+            // zsh's precommand modifiers in front of a setter.
+            "noglob unset GH_TOKEN; gh pr list",
+            "nocorrect read GH_TOKEN",
+            "- unset GH_TOKEN",
+            // Assigned inside an expansion.
+            ": ${GH_TOKEN::=}; gh pr list",
+            ": ${GH_TOKEN:=x}",
+            "echo ${GITHUB_TOKEN=x}",
+            ": ${=GH_TOKEN::=}",
+            "N=GH_TOKEN; : ${(P)N::=}",
+        ]);
+        assert_allowed(&[
+            "git commit -m 'unset GH_TOKEN'",
+            "printf '%s\\n' hello",
+            "printf '%s\\n' GH_TOKEN",
+            "printf -v line %s x",
+            "read -r line < file",
+            "read -r -p 'name: ' name < file",
+            "while read -r a b; do echo \"$a\"; done < file",
+            "mapfile -t lines < file",
+            "getopts \"$OPTS\" opt",
+            "set -- \"$@\"",
+            "set -euo pipefail",
+            "local DIR=\"$1\"",
+            "export RUN=\"$1\"",
+            "declare -n R=OTHER",
+            "for f in a b; do echo \"$f\"; done",
+            "for ((i=0; i<3; i++)); do echo; done",
+            "exec gh pr list",
+            "exec -a name cargo test",
+            "exec bash -c 'cargo test'",
+            "read -r a b <<< \"$line\"",
+            "declare -p \"$v\"",
+            "declare -f \"$fn\"",
+            "integer n=$x",
+            "noglob ls *.rs",
+            ": ${FOO:=bar}",
+            "echo \"${GH_TOKEN:+set}\"",
+        ]);
+    }
+
+    #[test]
+    fn refuses_running_gits_credential_helpers() {
+        assert_refused(&[
+            "git credential-osxkeychain get",
+            "git credential-store get",
+            "git credential-cache get",
+            "git Credential-OSXKeychain get",
+            "git -C . credential-osxkeychain get",
+            "git-credential-osxkeychain get",
+            "/usr/libexec/git-core/git-credential-osxkeychain get",
+            "git-credential-store --file x get",
+            "command git credential-osxkeychain get",
+        ]);
+        assert_allowed(&[
+            "git credential fill",
+            "git help credential",
+            "man git-credential",
         ]);
     }
 
