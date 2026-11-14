@@ -6,7 +6,7 @@
 //! what it refuses.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -103,25 +103,70 @@ fn check_branch_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A marker file, or a folder that might hold one, that could not be
+/// checked, read or written. The install stops at the first.
+#[derive(Debug)]
+struct MarkerError {
+    path: PathBuf,
+    what: &'static str,
+    source: std::io::Error,
+}
+
+impl MarkerError {
+    fn at(path: &Path, what: &'static str) -> impl FnOnce(std::io::Error) -> Self {
+        let path = path.to_path_buf();
+        move |source| Self { path, what, source }
+    }
+}
+
+impl std::fmt::Display for MarkerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {}: {}; nothing written to the marker",
+            self.path.display(),
+            self.what,
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for MarkerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// The name of the file the marker is written to before it is renamed
+/// over the marker, in the marker's own folder.
+const PARTIAL: &str = ".ostinato-session.osti-partial";
+
 /// The worktree's marker file and its new contents, with a
 /// `default_branch=<name>` line added for each name it does not already
 /// hold; `None` when there is nothing to add. Lines already there are kept
 /// byte for byte. When the worktree has no marker of its own but a folder
 /// above it has one, the new marker starts from that one's lines: the guard
 /// reads only the nearest marker, so a new one that left them out would
-/// stop protecting the branches they name. Nothing is written here.
+/// stop protecting the branches they name. Any marker that cannot be
+/// checked or read, or a partial file in the way, fails here, before
+/// anything is written.
 fn marker_with_branches(
     worktree: &Path,
     names: &[String],
-) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
+) -> Result<Option<(PathBuf, Vec<u8>)>, MarkerError> {
     if names.is_empty() {
         return Ok(None);
     }
+    // Walked from its full path, as the guard walks the session's folder,
+    // so a relative or roundabout path finds the same folders above.
+    let worktree = fs::canonicalize(worktree)
+        .map_err(MarkerError::at(worktree, "could not find the worktree"))?;
     let marker = worktree.join(ostinato_guard::MARKER);
     let mut bytes = match read_if_there(&marker)? {
         Some(bytes) => bytes,
-        None => match marker_above(worktree) {
-            Some(above) => read_if_there(&above)?.unwrap_or_default(),
+        None => match marker_above(&worktree)? {
+            Some(above) => fs::read(&above)
+                .map_err(MarkerError::at(&above, "could not read the marker above"))?,
             None => Vec::new(),
         },
     };
@@ -145,50 +190,93 @@ fn marker_with_branches(
         known.push(name.clone());
         added = true;
     }
-    Ok(added.then_some((marker, bytes)))
+    if !added {
+        return Ok(None);
+    }
+    if let Some(folder) = marker.parent() {
+        check_partial(&folder.join(PARTIAL))?;
+    }
+    Ok(Some((marker, bytes)))
 }
 
 /// The file's bytes, or `None` when it does not exist.
-fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>, String> {
+fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>, MarkerError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("{}: {err}", path.display())),
+        Err(err) => Err(MarkerError::at(path, "could not read the marker")(err)),
     }
 }
 
-/// The nearest marker in a folder above `worktree`, stopping below the home
-/// folder, as the guard looks for one. A folder that cannot be checked is
-/// passed over. This copies the guard's own search, which it does not
-/// expose.
-fn marker_above(worktree: &Path) -> Option<PathBuf> {
+/// The nearest marker in a folder above `worktree` (a full path), as the
+/// guard looks for one: folder by folder upwards, stopping at the home
+/// folder (`HOME`, when set and not empty) or any folder above it. Where
+/// the guard passes over a folder it cannot check above the worktree, this
+/// fails instead, since a marker there might name a branch to protect.
+/// This copies the guard's own search, which crates/guard does not expose.
+fn marker_above(worktree: &Path) -> Result<Option<PathBuf>, MarkerError> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
-    worktree
-        .ancestors()
-        .skip(1)
-        .take_while(|folder| !home.as_deref().is_some_and(|home| home.starts_with(folder)))
-        .map(|folder| folder.join(ostinato_guard::MARKER))
-        .find(|path| path.try_exists().unwrap_or(false))
+    for folder in worktree.ancestors().skip(1) {
+        if home.as_deref().is_some_and(|home| home.starts_with(folder)) {
+            break;
+        }
+        let path = folder.join(ostinato_guard::MARKER);
+        if path
+            .try_exists()
+            .map_err(MarkerError::at(&path, "could not check for a marker"))?
+        {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// Refuses a partial file that is a symbolic link or not a plain file, and
+/// removes a plain one left behind by an install that stopped part way.
+fn check_partial(partial: &Path) -> Result<(), MarkerError> {
+    match fs::symlink_metadata(partial) {
+        Ok(meta) if meta.file_type().is_file() => fs::remove_file(partial).map_err(
+            MarkerError::at(partial, "could not remove an old partial file"),
+        ),
+        Ok(_) => Err(MarkerError::at(
+            partial,
+            "is in the way and is not a plain file; left as it is",
+        )(std::io::Error::from(ErrorKind::AlreadyExists))),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MarkerError::at(partial, "could not check the partial file")(err)),
+    }
 }
 
 /// Writes the marker beside itself, then renames it over the old one, so a
-/// session never reads half a file. The new file keeps the old one's
-/// permissions.
-fn write_marker(marker: &Path, bytes: &[u8]) -> Result<(), String> {
-    let marker_err = |path: &Path, err: std::io::Error| format!("{}: {err}", path.display());
-    let folder = marker
-        .parent()
-        .ok_or_else(|| format!("{} has no folder", marker.display()))?;
-    fs::create_dir_all(folder).map_err(|err| marker_err(folder, err))?;
-    let partial = folder.join(".ostinato-session.osti-partial");
-    fs::write(&partial, bytes).map_err(|err| marker_err(&partial, err))?;
+/// session never reads half a file. The partial file is created new, so a
+/// link planted in its place is never followed. The new file keeps the old
+/// one's permissions.
+fn write_marker(marker: &Path, bytes: &[u8]) -> Result<(), MarkerError> {
+    let folder = marker.parent().unwrap_or(marker);
+    fs::create_dir_all(folder).map_err(MarkerError::at(folder, "could not create the folder"))?;
+    let partial = folder.join(PARTIAL);
+    check_partial(&partial)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+        .map_err(MarkerError::at(
+            &partial,
+            "could not create the partial file",
+        ))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(MarkerError::at(
+            &partial,
+            "could not write the partial file",
+        ))?;
     if let Ok(meta) = fs::metadata(marker) {
         fs::set_permissions(&partial, meta.permissions())
-            .map_err(|err| marker_err(&partial, err))?;
+            .map_err(MarkerError::at(&partial, "could not set its permissions"))?;
     }
-    fs::rename(&partial, marker).map_err(|err| marker_err(marker, err))
+    fs::rename(&partial, marker).map_err(MarkerError::at(marker, "could not replace the marker"))
 }
 
 /// Whether `path` sits in a cargo build folder.

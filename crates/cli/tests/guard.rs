@@ -1164,3 +1164,151 @@ fn install_keeps_a_marker_above_and_bytes_that_are_not_utf8() -> TestResult {
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+/// Runs `osti guard install` for `worktree` (as given) from `dir`, adding
+/// `name` as a default branch, with the hook naming the test's osti.
+fn install_branch(dir: &Path, worktree: &str, name: &str) -> Result<Output, Box<dyn Error>> {
+    osti(
+        &[
+            "guard",
+            "install",
+            "--worktree",
+            worktree,
+            "--default-branch",
+            name,
+        ],
+        "",
+        dir,
+        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+    )
+}
+
+#[test]
+fn install_and_the_guard_pick_the_same_marker_above_a_nested_worktree() -> TestResult {
+    let dir = scratch("install-nested")?;
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    std::fs::write(
+        dir.join(".claude/ostinato-session"),
+        "default_branch=release\n",
+    )?;
+    std::fs::create_dir_all(dir.join("a/.claude"))?;
+    std::fs::write(
+        dir.join("a/.claude/ostinato-session"),
+        "default_branch=middle\n",
+    )?;
+    std::fs::create_dir_all(dir.join("a/b"))?;
+    let (clone, _remote) = remote_and_clone(&dir.join("a/b"))?;
+
+    // The guard reads only the nearest marker above the worktree.
+    assert_eq!(
+        code(&hook("git push origin feature:middle", &clone, false)?),
+        Some(2)
+    );
+    let out = hook("git push origin feature:release", &clone, false)?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The install, given a relative path, starts from that same marker.
+    let out = install_branch(&dir, "a/b/clone/../clone", "stable")?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(clone.join(".claude/ostinato-session"))?,
+        "default_branch=middle\ndefault_branch=stable\n"
+    );
+    for branch in ["middle", "stable"] {
+        let out = hook(&format!("git push origin feature:{branch}"), &clone, false)?;
+        assert_eq!(code(&out), Some(2), "{branch}");
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_fails_closed_on_a_marker_above_it_cannot_read() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("install-above-unreadable")?;
+    let worktree = dir.join("w");
+    std::fs::create_dir_all(&worktree)?;
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    let settings = worktree.join(".claude/settings.local.json");
+
+    // A marker above that is a folder cannot be read.
+    std::fs::create_dir_all(dir.join(".claude/ostinato-session"))?;
+    let out = install_branch(&dir, &worktree_arg, "stable")?;
+    assert_ne!(code(&out), Some(0));
+    assert!(String::from_utf8(out.stderr)?.contains("marker above"));
+    assert!(!settings.exists());
+    std::fs::remove_dir_all(dir.join(".claude"))?;
+
+    // A folder above that cannot be checked for a marker.
+    let locked = dir.join(".claude");
+    std::fs::create_dir_all(&locked)?;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+    // Someone who can read any folder (root) sees past the lock: skip then.
+    let blocked = locked.join("ostinato-session").try_exists().is_err();
+    let out = install_branch(&dir, &worktree_arg, "stable");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+    let out = out?;
+    if blocked {
+        assert_ne!(code(&out), Some(0));
+        assert!(String::from_utf8(out.stderr)?.contains("could not check for a marker"));
+        assert!(!settings.exists());
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_never_follows_a_link_at_the_partial_file() -> TestResult {
+    let dir = scratch("install-partial-link")?;
+    let worktree = dir.join("w");
+    std::fs::create_dir_all(worktree.join(".claude"))?;
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    let partial = worktree.join(".claude/.ostinato-session.osti-partial");
+    let elsewhere = dir.join("elsewhere");
+
+    // A link to a file that does not exist yet, and to one that does.
+    std::os::unix::fs::symlink(&elsewhere, &partial)?;
+    let out = install_branch(&dir, &worktree_arg, "stable")?;
+    assert_ne!(code(&out), Some(0));
+    assert!(!elsewhere.exists());
+    std::fs::write(&elsewhere, "keep me")?;
+    let out = install_branch(&dir, &worktree_arg, "stable")?;
+    assert_ne!(code(&out), Some(0));
+    assert_eq!(std::fs::read_to_string(&elsewhere)?, "keep me");
+    assert!(
+        std::fs::symlink_metadata(&partial)?
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!worktree.join(".claude/settings.local.json").exists());
+    assert!(!worktree.join(".claude/ostinato-session").exists());
+
+    // A plain partial file left by an install that stopped is replaced.
+    std::fs::remove_file(&partial)?;
+    std::fs::write(&partial, "half a marker")?;
+    let out = install_branch(&dir, &worktree_arg, "stable")?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join(".claude/ostinato-session"))?,
+        "default_branch=stable\n"
+    );
+    assert!(!partial.exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
