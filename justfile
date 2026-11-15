@@ -12,6 +12,11 @@ default:
 # outside fixtures/.
 check: fmt clippy test lints deny secrets jsonl
 
+# The one command a builder runs before review starts, as the global rules in
+# ~/.claude/CLAUDE.md, "Speed and reliability", ask. `just check` already is
+# it, so this is an alias.
+alias pre-review := check
+
 # What the pre-commit hook runs: the same, except the secret scan looks only
 # at what is staged and cargo deny skips advisories when offline.
 pre-commit: fmt clippy test lints deny-local secrets-staged jsonl

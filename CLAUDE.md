@@ -82,8 +82,17 @@ foundation's: ask for it.
 
 ## Draft, review, ready
 
-Review, draft and ready follow ~/.claude/CLAUDE.md, "Subagents, review and
-lane size". Local to Ostinato:
+Review, draft, ready, pull request size and the pre-review command follow
+~/.claude/CLAUDE.md, "Subagents, review and lane size" and "Speed and
+reliability". Local to Ostinato:
+
+- `just pre-review` runs before review starts. It is an alias of
+  `just check`, which already holds every fast check and repo rule.
+- CI's size job, .github/workflows/pr-size.yml, fails a pull request over
+  800 added lines (Cargo.lock and fixtures/ left out) unless the description
+  has a "## Size" section saying why.
+- The merge lock is GitHub branch protection on main. The command hook below
+  is a convenience, as docs/plan.md already says of the guard.
 
 - A pull request opens as a draft with "## Look at" saying what to check by
   hand, and "## Review" records who
@@ -103,7 +112,8 @@ lane size". Local to Ostinato:
 
 ## Commands
 
-`just check` is everything a pull request must pass. `just pre-commit` is what
+`just check` is everything a pull request must pass, and `just pre-review`
+is the same command under the name the global rules use. `just pre-commit` is what
 the pre-commit hook runs (the same checks, but secrets in staged files only
 and no cargo deny advisories offline), `just install` puts osti on your PATH,
 `just install-hooks` points git at scripts/hooks (once per clone) and

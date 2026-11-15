@@ -1,0 +1,68 @@
+name: PR size
+
+# Fails a pull request over 800 added lines, Cargo.lock and fixtures/ left
+# out, unless its description has a "## Size" section with text under it
+# saying why. The rule is the global one in ~/.claude/CLAUDE.md, "Speed and
+# reliability". Separate from CI so a description edit reruns only this.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+# Reads the pull request's file list through the API; nothing else.
+permissions:
+  pull-requests: read
+
+# Queue rather than cancel: a push and a description edit arrive together,
+# and a cancelled run shows as a red check on the PR.
+concurrency:
+  group: pr-size-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Drafts run too: a skipped run on the same commit would replace an
+  # earlier failure with a pass.
+  pr-size:
+    name: PR size
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      # The description reaches the script as data, never as code.
+      BODY: ${{ github.event.pull_request.body }}
+      LIMIT: 800
+    steps:
+      - name: Count added lines
+        shell: bash
+        run: |
+          set -euo pipefail
+          # One number per file, so a failed call fails the step rather than
+          # summing to 0.
+          gh api --paginate "repos/$REPO/pulls/$PR/files" \
+            --jq '.[] | select(.filename != "Cargo.lock"
+                    and (.filename | endswith("/Cargo.lock") | not)
+                    and (.filename | startswith("fixtures/") | not))
+                  | .additions' > additions.txt
+          added=$(awk '{ n += $1 } END { print n + 0 }' additions.txt)
+          case "$added" in
+            ''|*[!0-9]*) echo "Could not count added lines: '$added'." >&2; exit 1 ;;
+          esac
+          echo "Added lines, Cargo.lock and fixtures/ left out: $added (limit $LIMIT)."
+          if [ "$added" -le "$LIMIT" ]; then
+            exit 0
+          fi
+          # A "## Size" heading, then a line with a letter or digit in it
+          # before the next "## " heading. HTML comments and Windows line
+          # endings are ignored.
+          if printf '%s\n' "$BODY" | tr -d '\r' | awk '
+              { gsub(/<!--[^>]*-->/, "") }
+              /^## / { in_size = ($0 ~ /^## Size[[:space:]]*$/); next }
+              in_size && /^#+[[:space:]]/ { next }
+              in_size && /[[:alnum:]]/ { found = 1 }
+              END { exit !found }'; then
+            echo "Over $LIMIT, and the description's \"## Size\" section says why."
+            exit 0
+          fi
+          echo "::error::$added added lines is over $LIMIT. Split the pull request, or add a \"## Size\" section to its description saying why it cannot be split." >&2
+          exit 1
