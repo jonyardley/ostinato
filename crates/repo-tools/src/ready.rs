@@ -22,6 +22,11 @@
 //! cannot drift apart; one it cannot follow is refused. Whether it
 //! mentions gh, and ready or merge, is read from its text and from the
 //! words the reader finds, expansions left out, so `g$()h` counts as gh.
+//! Ready or merge only in values gh reads as data (`--json`, `--jq`,
+//! `-q`, `--template`, `-t`), in a line that expands nothing and runs
+//! only gh and commands that just read and print, does not count, and nor does a pattern word that is only an
+//! argument of a plain command in a line that never mentions gh or names a
+//! command by a variable.
 //! Every `gh pr ready` in it is checked, not only the first. When the
 //! command mentions gh and ready or merge, anything that could hide what
 //! runs is refused rather than guessed at: command substitution,
@@ -456,7 +461,9 @@ const PATTERN_CHARS: &[char] = &['*', '?', '[', '{'];
 /// the [`squashed`] text, and the words the reader finds, whose text
 /// leaves expansions out, so `g$()h` reads as gh. ANSI-C quoting (`$'`)
 /// can spell anything, so a command with one counts as mentioning ready,
-/// and so does a pattern word, such as `rea?y`.
+/// and so does a pattern word, such as `rea?y`, unless [`inert_pattern`]
+/// says it cannot name gh or what gh runs. Ready or merge only in values
+/// gh reads as data ([`only_gh_data_mentions`]) does not count.
 fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, Refusal> {
     let plain: String = command
         .replace("\\\n", "")
@@ -464,9 +471,11 @@ fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, R
         .filter(|c| !matches!(c, '"' | '\'' | '\\'))
         .collect();
     let squashed = squashed(command);
+    let plain_lower = plain.to_lowercase();
+    let squashed_lower = squashed.to_lowercase();
     let mut gh = mentions_gh(&plain) || mentions_gh(&squashed);
-    let mut strict = mentions_ready_or_merge(&plain.to_lowercase())
-        || mentions_ready_or_merge(&squashed.to_lowercase())
+    let mut strict = mentions_ready_or_merge(&plain_lower)
+        || mentions_ready_or_merge(&squashed_lower)
         || command.contains("$'");
     let expands = command.contains('$') || command.contains('`');
     let patterns = command.contains(PATTERN_CHARS);
@@ -498,15 +507,29 @@ fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, R
         gh = gh || mentions_gh(&word.text);
         strict = strict || mentions_ready_or_merge(&word.text.to_lowercase());
     }
-    // A pattern word can spell ready, as `rea?y` does, so any one counts as
-    // a mention. That refuses some honest lines, such as a `for` loop over
-    // `*.rs` that runs a command named by a variable; the hook leans strict.
+    if strict
+        && !expands
+        && !command.contains("$'")
+        && only_gh_data_mentions(&plain_lower, &squashed_lower, &parsed)
+    {
+        strict = false;
+    }
+    // A pattern word can spell ready, as `rea?y` does, so one counts as a
+    // mention unless it is [`inert_pattern`]. That still refuses some
+    // honest lines, such as a `for` loop over `*.rs` that runs a command
+    // named by a variable; the hook leans strict.
+    let computed_head = parsed.commands.iter().any(|cmd| {
+        let (at, _) = head_of(&cmd.words);
+        cmd.words.get(at).is_some_and(|w| w.dynamic)
+    });
     strict = strict
-        || parsed
-            .commands
-            .iter()
-            .flat_map(|cmd| &cmd.words)
-            .any(|w| w.dynamic && w.text.contains(PATTERN_CHARS));
+        || parsed.commands.iter().any(|cmd| {
+            cmd.words.iter().enumerate().any(|(at, w)| {
+                w.dynamic
+                    && w.text.contains(PATTERN_CHARS)
+                    && (gh || computed_head || !inert_pattern(&cmd.words, at))
+            })
+        });
     if !(gh || (strict && (expands || patterns))) {
         return Ok(None);
     }
@@ -527,6 +550,119 @@ fn read(command: &str) -> Result<Option<(ostinato_guard::Parsed, bool, bool)>, R
         hidden(command, &parsed)?;
     }
     Ok(Some((parsed, gh, strict)))
+}
+
+/// How many times ready or merge stands in lower cased text.
+fn ready_or_merge_count(lower: &str) -> usize {
+    lower.matches("ready").count() + lower.matches("merge").count()
+}
+
+/// Commands that only read and print, and never run their arguments or
+/// their input. A line whose ready or merge is only gh data may run these
+/// beside gh and still be read loosely ([`only_gh_data_mentions`]). sort
+/// is left out, since `--compress-program` runs a program on its input.
+const READ_ONLY: &[&str] = &[
+    "cat", "echo", "jq", "grep", "egrep", "fgrep", "head", "tail", "wc", "uniq", "cut", "tr",
+    "column", "ls", "pwd", "true",
+];
+
+/// Whether argument `word` of gh, with `before` gh's arguments ahead of
+/// it, is a value gh reads only as data ([`gh_flag_value`]): a list of
+/// JSON fields (`--json`, except under `gh workflow run`, where it takes
+/// no value), a jq filter, a Go template or a title, holding no `$`, so the
+/// [`squashed`] text cannot drop any of its letters.
+fn gh_data_value(before: &Before, word: &Word) -> bool {
+    !word.dynamic
+        && !word.text.contains('$')
+        && gh_flag_value(before, &word.text, !before.gh_workflow_run())
+}
+
+/// Whether every ready or merge in a command that expands nothing stands
+/// in a value gh reads only as data ([`gh_data_value`]), so that the
+/// command mentions ready or merge only as data and need not be read
+/// strictly. jq and Go templates do not run shell, so such a value cannot
+/// itself hide a command. The conditions rule out only what in the same
+/// line could run that value or gh's output: the reader found nothing
+/// indirect, such as a subshell or a function; no word is computed, so no
+/// substitution; every command is plain gh under a command
+/// [`Before::gh_data_command`] accepts, or one in [`READ_ONLY`], named
+/// without a path, so no wrapper, `awk`, `git`, `read`, declaring builtin
+/// or gh alias runs; no gh appears as an argument; and the text holds no
+/// `((` or `[[`, which read a value as arithmetic. They do not catch a
+/// value written to a file and run later, by this line or another, nor
+/// string building that main already lets through, such as `printf`
+/// piped to `xargs` and a command named by a variable.
+///
+/// Every word the reader finds, assignments included, must hold ready or
+/// merge only in those values, and the lower cased text, with quotes and
+/// backslashes removed (`plain_lower`) or [`squashed`] (`squashed_lower`),
+/// no more often than those values do. Both only remove characters, none
+/// of them a letter, from what a literal value's word holds, so neither
+/// can hold fewer mentions there than the value, and a mention anywhere
+/// else, such as in a heredoc body where the reader finds no words, makes
+/// the count larger.
+fn only_gh_data_mentions(
+    plain_lower: &str,
+    squashed_lower: &str,
+    parsed: &ostinato_guard::Parsed,
+) -> bool {
+    if !parsed.indirect.is_empty() || plain_lower.contains("((") || plain_lower.contains("[[") {
+        return false;
+    }
+    let mut data = 0;
+    for cmd in &parsed.commands {
+        if cmd.words.iter().any(|w| w.dynamic) {
+            return false;
+        }
+        let (head, _) = head_of(&cmd.words);
+        let name = cmd.words.get(head).map(|w| w.text.as_str());
+        let gh = name == Some("gh");
+        if name.is_some_and(|n| !gh && !READ_ONLY.contains(&n)) {
+            return false;
+        }
+        let mut before = Before::default();
+        for (at, word) in cmd.words.iter().enumerate() {
+            let mentions = ready_or_merge_count(&word.text.to_lowercase());
+            if at > head {
+                if word.base() == "gh" {
+                    return false;
+                }
+                if gh && gh_data_value(&before, word) {
+                    data += mentions;
+                } else if mentions > 0 {
+                    return false;
+                }
+                before.push(Some(word.text.as_str()));
+            } else if mentions > 0 {
+                return false;
+            }
+        }
+        if gh && !before.gh_data_command() {
+            return false;
+        }
+    }
+    data > 0
+        && ready_or_merge_count(plain_lower) <= data
+        && ready_or_merge_count(squashed_lower) <= data
+}
+
+/// Whether the pattern word at `at` in `words` cannot name gh or what gh
+/// runs: an argument of a command named plainly that is not gh, git, a
+/// wrapper, a declaring builtin, `function` or a word such as `for` or
+/// `case` whose list feeds a variable. The caller counts it anyway in a
+/// command that mentions gh or names a command by a variable.
+fn inert_pattern(words: &[Word], at: usize) -> bool {
+    let (head, _) = head_of(words);
+    let Some(name) = words.get(head).filter(|w| !w.dynamic) else {
+        return false;
+    };
+    let name = name.base();
+    at > head
+        && plain(&name)
+        && !is_wrapper(&name)
+        && !HEADERS.contains(&name.as_str())
+        && !DECLARERS.contains(&name.as_str())
+        && !matches!(name.as_str(), "gh" | "git" | "function")
 }
 
 /// In a command that mentions gh and ready or merge, refuses what could
@@ -706,12 +842,13 @@ const REDIRECTS: &[&str] = &[
 
 /// What [`data_arg`] needs of a command's arguments before a word, each
 /// pushed as its text, or `None` when the shell computes it: how many,
-/// the first and the last (`None` when computed), whether any is
-/// computed, and whether one is `--`.
+/// the first, the second and the last (`None` when computed), whether any
+/// is computed, and whether one is `--`.
 #[derive(Default)]
 struct Before {
     count: usize,
     first: Option<String>,
+    second: Option<String>,
     last: Option<String>,
     computed: bool,
     dashes: bool,
@@ -725,36 +862,60 @@ impl Before {
         let arg = arg.map(str::to_owned);
         if self.count == 1 {
             self.first.clone_from(&arg);
+        } else if self.count == 2 {
+            self.second.clone_from(&arg);
         }
         self.last = arg;
     }
 
-    /// Whether the first argument is a command in [`GH_DATA_COMMANDS`].
+    /// Whether gh's arguments so far name a command in
+    /// [`GH_DATA_COMMANDS`]: `api`, or another such command whose second
+    /// argument is a plain subcommand word, not a flag (`gh pr -b --jq
+    /// merge 5` runs `pr merge 5`) and not ready or merge.
     fn gh_data_command(&self) -> bool {
-        self.first
-            .as_deref()
-            .is_some_and(|sub| GH_DATA_COMMANDS.contains(&sub))
+        match self.first.as_deref() {
+            Some("api") => true,
+            Some(sub) if GH_DATA_COMMANDS.contains(&sub) => {
+                self.second.as_deref().is_some_and(|word| {
+                    plain(word)
+                        && !word.starts_with('-')
+                        && !mentions_ready_or_merge(&word.to_lowercase())
+                })
+            }
+            _ => false,
+        }
     }
+
+    /// Whether gh's arguments so far are `workflow run`.
+    fn gh_workflow_run(&self) -> bool {
+        self.first.as_deref() == Some("workflow") && self.second.as_deref() == Some("run")
+    }
+}
+
+/// Whether argument `word` of gh, with `before` gh's arguments ahead of
+/// it, is the value of a flag in [`GH_DATA_FLAGS`], or of `--json` when
+/// `json` is set, written apart or joined with `=`, under a command
+/// [`Before::gh_data_command`] accepts, with nothing before it computed and
+/// no `--` before it.
+fn gh_flag_value(before: &Before, word: &str, json: bool) -> bool {
+    if before.computed || before.dashes || !before.gh_data_command() {
+        return false;
+    }
+    let listed = |flag: &str| GH_DATA_FLAGS.contains(&flag) || (json && flag == "--json");
+    let flag = before.last.as_deref().filter(|_| before.count > 1);
+    flag.is_some_and(listed)
+        || word
+            .split_once('=')
+            .is_some_and(|(flag, _)| flag.starts_with("--") && listed(flag))
 }
 
 /// Whether an argument `word` of the command named `name` (lowercased, as
 /// [`Word::base`] gives it) is only ever data to it, so that bash reading
 /// its single-quoted text literally leaves nothing to run. Every argument
 /// of a command in [`NAME_BLIND`] is; for gh, only the value of a flag in
-/// [`GH_DATA_FLAGS`] under a command in [`GH_DATA_COMMANDS`], with nothing
-/// before it computed and no `--` before it.
+/// [`GH_DATA_FLAGS`] ([`gh_flag_value`]).
 fn data_arg(name: &str, before: &Before, word: &str) -> bool {
-    if NAME_BLIND.contains(&name) {
-        return true;
-    }
-    if name != "gh" || before.computed || before.dashes || !before.gh_data_command() {
-        return false;
-    }
-    let flag = before.last.as_deref().filter(|_| before.count > 1);
-    flag.is_some_and(|f| GH_DATA_FLAGS.contains(&f))
-        || ["--jq=", "--template="]
-            .iter()
-            .any(|joined| word.starts_with(joined))
+    NAME_BLIND.contains(&name) || (name == "gh" && gh_flag_value(before, word, false))
 }
 
 /// Whether a heredoc fed to the command named `name` (lowercased), with
@@ -2408,6 +2569,105 @@ mod tests {
             "for f in *.rs; do \"$TOOL\" \"$f\"; done",
         ] {
             assert!(!passed(command, &host), "{command}");
+        }
+    }
+
+    #[test]
+    fn gh_data_values_and_plain_globs_do_not_count_as_ready_or_merge() {
+        let host = Fake::new(&empty_review());
+        // Refused before #45: merge or ready only in a value of gh's
+        // `--json`, `--jq`, `-q`, `--template` or `-t`, which gh reads as
+        // data, or a pattern only in an argument of a plain command, in a
+        // line that never mentions gh.
+        for command in [
+            "gh pr list --json number,mergeable --jq \".[] | select(.mergeable == \\\"MERGEABLE\\\") | .number\"",
+            "gh pr view 5 --json reviewDecision,mergeable --jq \"[.reviewDecision, .mergeable] | @tsv\"",
+            "gh pr view 5 --json=mergeStateStatus --jq=\".statusCheckRollup[].state\"",
+            "gh api repos/jonyardley/ostinato/pulls --jq \".[] | [.number, .mergeable_state] | @tsv\"",
+            "gh pr list -q \".[].title\" --json title,mergedAt",
+            "gh pr list --json number --template \"{{range .}}{{.number}} merged{{end}}\"",
+            "ls *foo*; find \"$d\" -name x",
+            "ls crates/*/src; find \"$dir\" -name x -print",
+            "gh pr view 5 --json number,mergeable | jq -r .number",
+            "gh pr list --json number,mergeable | grep -c MERGEABLE",
+            "N=5; gh pr view 5 --json mergeStateStatus --jq .mergeStateStatus | head -1",
+        ] {
+            assert!(passed(command, &host), "{command}");
+        }
+        // A known limit: string building that runs gh by a variable is not
+        // caught. `printf %s%s rea dy | xargs $TOOL pr` already passed on
+        // main; a pattern feeding xargs passes the same way.
+        assert!(passed("ls rea?y | xargs $TOOL pr", &host));
+        // Still refused: a real mention outside those values, a value that
+        // can reach something that runs it, and patterns that can name gh
+        // or its subcommand.
+        let host = Fake::new(&filled());
+        for command in [
+            "gh api user --jq '\"ready\"' | xargs gh pr",
+            "gh api user --jq '\"gh pr ready 5\"' | bash",
+            "gh api user --jq '\"gh pr ready 5\"' | python3 -c 'import sys'",
+            "gh pr view 5 --json mergeable; $(gh api user --jq '\"gh pr ready 5\"')",
+            "gh pr view 5 --json mergeable; x='a[$(gh pr ready 5)]'; (( x ))",
+            "gh pr view 5 --json mergeable --jq \".[]\"; gh pr merge 5; (( x ))",
+            "gh pr view 5 -- --json mergeable; (( x ))",
+            "gh -R o/r pr view 5 --json mergeable; (( x ))",
+            "gh pr view 5 --json \"$F\" --jq mergeable; (( x ))",
+            "gh pr view 5 --json mergeable --jq \"$F\"; (( x ))",
+            "gh pr view 5 --json mergeable; f() { :; }; (( x ))",
+            "gh api repos/o/r/pulls/5/mer?e -X PUT",
+            "/opt/homebrew/bin/g? pr rea?y 5",
+            "for f in /opt/homebrew/bin/g?; do \"$f\" pr view 5; done",
+            "ls rea?y; $TOOL pr 5",
+            "ls rea?y; echo 5 | xargs gh pr",
+            "for f in *.rs; do \"$TOOL\" \"$f\"; done",
+            // Output reaching something that runs it.
+            "gh api user --jq '\"a[\\u0024(gh pr ready 5)]\"' > f; read x < f; (( x ))",
+            "gh api user --jq '\"a[\\u0024(gh pr ready 5)]\"' > f; read x < f; [[ x -eq 1 ]]",
+            // gh flag parsing.
+            "gh pr view 5 --json mergeable; gh pr -b --jq merge 5; (( x ))",
+            "gh pr view 5 --json mergeable; gh pr --template --jq ready 5; (( x ))",
+            "gh workflow run x --json merge; (( x ))",
+            // An assignment, `$'` or a heredoc body beside a data mention.
+            "gh pr view 5 --json mergeable; X=ready; (( x ))",
+            "gh pr view 5 --json mergeable; x=$'\\x72eady'; (( x ))",
+            "gh pr view 5 --json mergeable; cat <<EOF\nmerge\nEOF\n(( x ))",
+        ] {
+            assert!(refused(command, &host), "{command}");
+        }
+        // Read strictly, so that every check the hook makes on a line that
+        // mentions ready or merge runs: a command beside the data that can
+        // run gh's output, gh's flags read as gh reads them, an
+        // assignment, `$'` and a heredoc body.
+        for command in [
+            "gh api user --jq '\"gh pr ready 5\"' | awk 'BEGIN{getline l; system(l)}'",
+            "gh api user --jq '\"gh pr ready 5\"' | git -c alias.x='!sh' x",
+            "gh api user --jq '\"gh pr ready 5\"' | gh alias set --shell x -",
+            "gh pr view 5 --json mergeable; declare -i x=y",
+            "gh pr view 5 --json mergeable; read x < f",
+            "gh pr view 5 --json mergeable | /tmp/cat",
+            "gh pr view 5 --json mergeable; gh pr -b --jq merge 5",
+            "gh pr view 5 --json mergeable; gh pr --template --jq ready 5",
+            "gh workflow run x --json merge",
+            "gh workflow run x --json=merge",
+            "gh pr view 5 --json mergeable; X=ready",
+            "gh pr view 5 --json mergeable; echo $'\\x72eady'",
+            "gh pr view 5 --json mergeable; cat <<'EOF'\nmerge\nEOF",
+            "gh pr view 5 --json mergeable | awk 1",
+            "gh pr view 5 --json mergeable | sort",
+        ] {
+            assert!(
+                matches!(read(command), Ok(Some((_, true, true))) | Err(_)),
+                "{command}"
+            );
+        }
+        for command in [
+            "gh pr view 5 --json number,mergeable | jq -r .number",
+            "gh api repos/o/r/pulls --jq \".[].mergeable_state\"",
+        ] {
+            assert!(
+                matches!(read(command), Ok(Some((_, true, false)))),
+                "{command}"
+            );
         }
     }
 
