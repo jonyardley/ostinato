@@ -22,7 +22,12 @@ CLAUDE.md keeps what a session needs to act. This page holds the detail.
   what runs:
   - `$(...)`, backticks and subshells;
   - every place bash reads arithmetic: `((`, `[[`, `$[`, array subscripts,
-    `${v:x}`, `${!y}`, and `declare` and its kin;
+    `${v:x}`, `${!y}`, and `declare` and its kin. Single-quoted arguments
+    of echo, grep, egrep, fgrep, osti and jq, the single-quoted value
+    of gh's `--jq`, `-q`, `--template` or `-t` under gh api, cache, issue,
+    label, pr, project, release, repo, run, search or workflow, and quoted
+    heredocs fed to cat, jq, grep or one of those gh commands are not read
+    as arithmetic; everything else still is;
   - text holding `$(`;
   - `bash -c`, `eval`, `let`, `xargs` and other wrappers;
   - variables where gh's subcommand goes.
