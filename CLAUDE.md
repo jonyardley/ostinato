@@ -108,11 +108,11 @@ review and lane size". Local to Ostinato:
 
 `just check` is everything a pull request must pass, and `just pre-review`
 is the same command under the name for the step before review.
-`just pre-commit` is what the pre-commit hook runs (the same checks, but secrets in staged
-files only and no cargo deny advisories offline), `just install` puts osti
-on your PATH, `just install-hooks` points git at scripts/hooks (once per
-clone) and `just pr-body [PR]` checks a description by hand. The justfile
-comments hold the detail.
+`just pre-commit` is what the pre-commit hook runs (the same checks, but
+secrets in staged files only and no cargo deny advisories offline),
+`just install` puts osti on your PATH, `just install-hooks` points git at
+scripts/hooks (once per clone) and `just pr-body [PR]` checks a description
+by hand. The justfile comments hold the detail.
 
 ## Known limits
 
