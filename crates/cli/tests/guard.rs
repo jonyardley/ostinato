@@ -192,6 +192,39 @@ fn in_a_session_each_rule_refuses_with_exit_2() -> TestResult {
 }
 
 #[test]
+fn shapes_the_shell_reads_differently_are_refused() -> TestResult {
+    let dir = scratch("reader-holes")?;
+    for command in [
+        // A carriage return is part of a word to bash, so `\r#` opens no
+        // comment and the merge runs.
+        "echo hi \r# ; gh pr merge 12",
+        "cat <<EOF\r\nEOF\r\ngh pr merge 12\nEOF",
+        // A backslash-newline in an unquoted heredoc joins lines, so the
+        // body ends where the reader would not expect.
+        "cat <<EOF\nEO\\\nF\ngh pr merge 12\nEOF",
+        "cat <<EOF\nx\\\nEOF\n: <<'Q'\nEOF\ngh pr merge 12\nQ",
+        "cat <<EO\\\nF\n$(gh pr merge 12)\nEOF",
+    ] {
+        let out = hook(command, &dir, true)?;
+        assert_eq!(out.status.code(), Some(2), "{command:?}");
+    }
+    for command in [
+        "cat <<EOF\nfoo \\\nbar\nEOF\necho done",
+        "cat <<'EOF'\nx\\\nEOF\necho done",
+    ] {
+        let out = hook(command, &dir, true)?;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
 fn a_monitor_command_is_guarded_like_a_bash_one() -> TestResult {
     let dir = scratch("monitor")?;
     let session = [("OSTINATO_RUN", "r-test")];
