@@ -198,7 +198,7 @@ fn shapes_the_shell_reads_differently_are_refused() -> TestResult {
         // A carriage return is part of a word to bash, so `\r#` opens no
         // comment and the merge runs.
         "echo hi \r# ; gh pr merge 12",
-        "cat <<EOF\r\nEOF\nEOF\r\ngh pr merge 12",
+        "cat <<EOF\r\nEOF\r\ngh pr merge 12\nEOF",
         // A backslash-newline in an unquoted heredoc joins lines, so the
         // body ends where the reader would not expect.
         "cat <<EOF\nEO\\\nF\ngh pr merge 12\nEOF",

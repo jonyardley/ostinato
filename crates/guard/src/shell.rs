@@ -814,11 +814,14 @@ impl<'a> Reader<'a> {
         if op == "<<" || op == "<<-" {
             let raw = self.text(start, self.i);
             if raw.contains("\\\n") {
-                // bash joins the lines and reads the end word as unquoted,
-                // so its body expands; the reader would take it as quoted.
+                // The shell joins the lines into the end word, and whether
+                // the body then expands depends on quoting this reader does
+                // not follow, so every split end word is refused.
                 return Err(Syntax::new(
                     "a heredoc end word split by a backslash at the end of a \
-                     line. Write the end word on one line",
+                     line, which the shell joins into the end word, so \
+                     whether the heredoc body expands cannot be told. Write \
+                     the end word on one line",
                 ));
             }
             self.heredocs.push(Heredoc {
@@ -851,7 +854,7 @@ impl<'a> Reader<'a> {
             let from = self.i;
             let mut to = self.i;
             while self.i < self.src.len() {
-                let (line, joins) = self.heredoc_line(doc.quoted);
+                let (line, segments) = self.heredoc_line(doc.quoted);
                 let ends = |text: &str| {
                     let compared = if doc.strip_tabs {
                         text.trim_start_matches('\t')
@@ -860,13 +863,14 @@ impl<'a> Reader<'a> {
                     };
                     compared == doc.delim
                 };
-                let physical_end = joins.iter().any(|&at| {
-                    let end = (at..self.src.len())
-                        .find(|&n| self.src.get(n) == Some(&'\n'))
-                        .unwrap_or(self.src.len());
-                    ends(&self.text(at, end))
-                });
-                if !joins.is_empty() && (ends(&line) || physical_end) {
+                // Tabs are stripped from each physical line here, though
+                // bash strips them only at the start of the joined line: a
+                // deliberate over-refusal, against a shell that compares
+                // physical lines.
+                let physical_end = segments
+                    .iter()
+                    .any(|&(start, end)| ends(&self.text(start, end)));
+                if !segments.is_empty() && (ends(&line) || physical_end) {
                     return Err(Syntax::new(
                         "a heredoc line that ends in a backslash next to its \
                          end word, which the shell joins into one line, so \
@@ -893,18 +897,28 @@ impl<'a> Reader<'a> {
 
     /// Reads one line of a heredoc body and steps past its newline. In an
     /// unquoted body a backslash-newline joins the next line on, as the
-    /// shell does; the second value holds where each joined line starts.
-    fn heredoc_line(&mut self, quoted: bool) -> (String, Vec<usize>) {
+    /// shell does; the second value holds where each joined physical line
+    /// starts and where its newline (or the end of the source) is.
+    fn heredoc_line(&mut self, quoted: bool) -> (String, Vec<(usize, usize)>) {
         let mut line = String::new();
-        let mut joins = Vec::new();
+        let mut segments = Vec::new();
+        let mut joined: Option<usize> = None;
         while let Some(c) = self.peek(0) {
             self.i += 1;
             match c {
-                '\n' => break,
+                '\n' => {
+                    if let Some(start) = joined.take() {
+                        segments.push((start, self.i - 1));
+                    }
+                    break;
+                }
                 '\\' if !quoted => match self.peek(0) {
                     Some('\n') => {
+                        if let Some(start) = joined.take() {
+                            segments.push((start, self.i));
+                        }
                         self.i += 1;
-                        joins.push(self.i);
+                        joined = Some(self.i);
                     }
                     Some(next) => {
                         line.push('\\');
@@ -916,7 +930,10 @@ impl<'a> Reader<'a> {
                 _ => line.push(c),
             }
         }
-        (line, joins)
+        if let Some(start) = joined {
+            segments.push((start, self.i));
+        }
+        (line, segments)
     }
 }
 
@@ -1296,17 +1313,36 @@ mod tests {
         );
         assert_eq!(heads("cat >out\r# ; gh pr merge 1"), ["cat", "gh"]);
         // A case pattern ends at `)`, not at a carriage return.
-        assert!(parse("case x in a\r) gh pr merge 1;; esac").is_ok());
+        let parsed = parse("case x in a\r) gh pr merge 1;; esac").unwrap();
+        assert!(
+            parsed
+                .commands
+                .iter()
+                .any(|c| c.words.first().is_some_and(|w| w.text == "gh"))
+        );
+    }
+
+    fn refused_as_heredoc(command: &str) -> bool {
+        parse(command).is_err_and(|e| e.to_string().contains("heredoc"))
     }
 
     #[test]
     fn an_unquoted_heredoc_joins_a_backslash_newline() {
         // `EO\` and `F` join into the end word, so bash runs the next line.
-        assert!(parse("cat <<EOF\nEO\\\nF\ngh pr merge 1\nEOF").is_err());
+        assert!(refused_as_heredoc("cat <<EOF\nEO\\\nF\ngh pr merge 1\nEOF"));
         // `x\` and `EOF` join into `xEOF`, so the body goes on in bash.
-        assert!(parse("cat <<EOF\nx\\\nEOF\n: <<'Q'\nEOF\ngh pr merge 1\nQ").is_err());
+        assert!(refused_as_heredoc(
+            "cat <<EOF\nx\\\nEOF\n: <<'Q'\nEOF\ngh pr merge 1\nQ"
+        ));
         // With tabs stripped, a joined line still counts.
-        assert!(parse("cat <<-EOF\n\tEO\\\nF\ngh pr merge 1\n\tEOF").is_err());
+        assert!(refused_as_heredoc(
+            "cat <<-EOF\n\tEO\\\nF\ngh pr merge 1\n\tEOF"
+        ));
+        // bash strips tabs only at the start of the joined line, so it
+        // reads this body on to the last `EOF`; refusing it is deliberate.
+        assert!(refused_as_heredoc(
+            "cat <<-EOF\n\tx\\\n\tEOF\necho more\nEOF"
+        ));
         // A substitution split by a backslash-newline still runs.
         let parsed = parse("cat <<EOF\n$\\\n(gh pr merge 1)\nEOF").unwrap();
         assert_eq!(parsed.indirect, ["a heredoc that runs a substitution"]);
@@ -1323,8 +1359,11 @@ mod tests {
 
     #[test]
     fn a_heredoc_end_word_split_by_a_backslash_newline_is_refused() {
-        // bash reads `EO\` newline `F` as an unquoted `EOF`, so the body
-        // expands.
-        assert!(parse("cat <<EO\\\nF\n$(gh pr merge 1)\nEOF").is_err());
+        // The shell joins `EO\` newline `F` into the end word `EOF`.
+        assert!(refused_as_heredoc("cat <<EO\\\nF\n$(gh pr merge 1)\nEOF"));
+        // A double-quoted end word split the same way is refused too.
+        assert!(refused_as_heredoc(
+            "cat <<\"EO\\\nF\"\n$(gh pr merge 1)\nEOF"
+        ));
     }
 }
