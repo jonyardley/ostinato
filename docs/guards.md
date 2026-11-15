@@ -217,7 +217,10 @@ In order:
    quoted or escaped `)` and runs `((echo ')'; cmd; echo '('))` and
    `((echo \(; cmd; echo \)))` as nested subshells, so neither reading
    can be trusted. bash's locale quoting (`$"..."`) is read as a word
-   the shell computes.
+   the shell computes. A carriage return is part of a word, as it is to
+   bash and zsh, so `x\r#` opens no comment. In an unquoted heredoc a
+   backslash at the end of a line joins the next line on, as the shell
+   does, before the reader looks for the end word or a substitution.
 
 ## What an Ostinato session may not run
 
@@ -673,6 +676,16 @@ Added by the review of pull request 15:
   after its name and then `install`, or `guard` then such a word (`"$X"
   install`); and `xargs` or `parallel` on a line naming both guard and
   install. Write the words out.
+
+Added by issues 38 and 42:
+
+- An unquoted heredoc whose end is decided by a backslash at the end of
+  a line: a line such as `EO\` that joins the next into the end word, or
+  a line ending in `\` straight before what looks like the end word. The
+  shell joins the two lines, so where the heredoc ends cannot be told
+  safely. Quote the end word (`<<'EOF'`) or move the backslash.
+- A heredoc end word split over two lines by a backslash (`<<EO\`, then
+  `F`). Write the end word on one line.
 
 Look alikes that run: `gh pr create --draft`, `gh pr view --json
 mergeable`, `gh pr comment` with "ready" or "gh pr merge" in the text, a
