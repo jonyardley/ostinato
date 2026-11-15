@@ -8,12 +8,15 @@ on:
   pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review]
 
-# Reads the pull request's file list through the API; nothing else.
+# Reads the pull request's file list through the API, and checks out the
+# repo for the waiver script; nothing else.
 permissions:
+  contents: read
   pull-requests: read
 
-# Queue rather than cancel: a push and a description edit arrive together,
-# and a cancelled run shows as a red check on the PR.
+# Do not cancel the running check: a cancelled run shows as a red check on
+# the PR. GitHub keeps one more run waiting and drops older waiting ones, so
+# the latest event always runs, which is the one that matters.
 concurrency:
   group: pr-size-${{ github.ref }}
   cancel-in-progress: false
@@ -33,16 +36,17 @@ jobs:
       BODY: ${{ github.event.pull_request.body }}
       LIMIT: 800
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Count added lines
         shell: bash
         run: |
           set -euo pipefail
           # One number per file, so a failed call fails the step rather than
-          # summing to 0.
+          # summing to 0. Cargo.lock and fixtures/ are left out at any depth.
           gh api --paginate "repos/$REPO/pulls/$PR/files" \
-            --jq '.[] | select(.filename != "Cargo.lock"
-                    and (.filename | endswith("/Cargo.lock") | not)
-                    and (.filename | startswith("fixtures/") | not))
+            --jq '.[] | select(.filename | test("(^|/)(Cargo\\.lock$|fixtures/)") | not)
                   | .additions' > additions.txt
           added=$(awk '{ n += $1 } END { print n + 0 }' additions.txt)
           case "$added" in
@@ -52,15 +56,8 @@ jobs:
           if [ "$added" -le "$LIMIT" ]; then
             exit 0
           fi
-          # A "## Size" heading, then a line with a letter or digit in it
-          # before the next "## " heading. HTML comments and Windows line
-          # endings are ignored.
-          if printf '%s\n' "$BODY" | tr -d '\r' | awk '
-              { gsub(/<!--[^>]*-->/, "") }
-              /^## / { in_size = ($0 ~ /^## Size[[:space:]]*$/); next }
-              in_size && /^#+[[:space:]]/ { next }
-              in_size && /[[:alnum:]]/ { found = 1 }
-              END { exit !found }'; then
+          # The rules for the "## Size" waiver live in the script.
+          if printf '%s\n' "$BODY" | sh scripts/pr-size-waiver.sh; then
             echo "Over $LIMIT, and the description's \"## Size\" section says why."
             exit 0
           fi

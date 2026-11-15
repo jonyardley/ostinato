@@ -8,9 +8,9 @@ default:
     @just --list
 
 # Everything a pull request must pass: format, lints, tests, licences and
-# advisories, secrets in the whole history, no lint escapes, and no .jsonl
-# outside fixtures/.
-check: fmt clippy test lints deny secrets jsonl
+# advisories, secrets in the whole history, no lint escapes, no .jsonl
+# outside fixtures/, and the PR size waiver script's own tests.
+check: fmt clippy test lints deny secrets jsonl pr-size
 
 # The one command a builder runs before review starts, as the global rules in
 # ~/.claude/CLAUDE.md, "Speed and reliability", ask. `just check` already is
@@ -19,7 +19,7 @@ alias pre-review := check
 
 # What the pre-commit hook runs: the same, except the secret scan looks only
 # at what is staged and cargo deny skips advisories when offline.
-pre-commit: fmt clippy test lints deny-local secrets-staged jsonl
+pre-commit: fmt clippy test lints deny-local secrets-staged jsonl pr-size
 
 # Formatting, checked not applied. `cargo fmt` applies it.
 fmt:
@@ -68,6 +68,11 @@ secrets-staged:
 # No run records or transcripts outside fixtures/.
 jsonl:
     sh scripts/check-jsonl.sh
+
+# Sample descriptions through scripts/pr-size-waiver.sh, the "## Size"
+# waiver CI's size job reads.
+pr-size:
+    sh scripts/test-pr-size-waiver.sh
 
 # Checks a pull request's description by hand, before `gh pr ready`.
 pr-body pr="":
