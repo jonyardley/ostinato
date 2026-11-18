@@ -765,6 +765,12 @@ below.
 A settings file that is not valid JSON, or not of the
 expected shape, is left alone and the install fails.
 
+The install always marks the worktree as an Ostinato session: when
+`PATH/.claude/ostinato-session` is not there, it creates it, empty, or
+seeded from a marker above as below. Without it, a guarded session's
+`osti write` would find no marker and write to the record, which the
+sandbox refuses. An existing marker is kept byte for byte.
+
 Which osti the hook names: `OSTINATO_GUARD_OSTI` when it is set; otherwise
 the osti running the install, unless that one sits in a cargo build folder
 (a `target` folder, as `cargo run` gives), which `cargo clean` empties and
@@ -782,13 +788,12 @@ only that choice: `OSTINATO_GUARD_OSTI`, when set, still wins over it.
     osti guard install --worktree PATH --default-branch trunk
 
 also adds a `default_branch=trunk` line to the worktree's own marker,
-`PATH/.claude/ostinato-session`, creating it (and so marking the
-worktree as an Ostinato session) when it is not there. The flag may be
+`PATH/.claude/ostinato-session`. The flag may be
 given more than once, and a name the marker already holds is not added
 again. An existing marker is kept byte for byte, bytes that are not
 UTF-8 included; a name must be one word, with no spaces or line breaks.
 When the worktree has no marker of its own but a folder above it has
-one, the new marker starts from that one's `default_branch` lines, and
+one, the new marker, with or without `--default-branch`, starts from that one's `default_branch` lines, and
 only those (its other lines may hold anything): the guard reads only the
 nearest marker, so a new one that left them out would stop protecting
 the branches they name. The marker above is looked for in the folders
