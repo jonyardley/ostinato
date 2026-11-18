@@ -1061,6 +1061,24 @@ fn session_worktree(sandbox: &Sandbox) -> Result<PathBuf, Box<dyn Error>> {
     Ok(worktree)
 }
 
+/// The loop's `picked` line for attempt 2, which bounds the handed lines
+/// a drain takes.
+fn picked_attempt_2(sandbox: &Sandbox) -> Result<(), Box<dyn Error>> {
+    let out = sandbox.write(&[
+        "--no-note",
+        "picked",
+        "--item",
+        "intrada#2806",
+        "--attempt",
+        "2",
+    ])?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(text(&out.stderr).into())
+    }
+}
+
 const PROJECT: [&str; 6] = [
     "write",
     "--project",
@@ -1089,7 +1107,15 @@ fn a_session_hands_its_lines_to_the_outbox_and_the_loop_drains_them() -> TestRes
     ]);
     assert_quiet_success(&sandbox.osti_in(&inside, &stage, "", &[])?);
     let mut draft = PROJECT.to_vec();
-    draft.extend(["draft", "--item", "intrada#2806", "--pr", "intrada#2900"]);
+    draft.extend([
+        "--at",
+        AT,
+        "draft",
+        "--item",
+        "intrada#2806",
+        "--pr",
+        "intrada#2900",
+    ]);
     assert_quiet_success(&sandbox.osti_in(&worktree, &draft, "", &[])?);
     // Nothing reaches the record from inside the session.
     assert!(!sandbox.record().exists());
@@ -1097,6 +1123,7 @@ fn a_session_hands_its_lines_to_the_outbox_and_the_loop_drains_them() -> TestRes
     assert_eq!(std::fs::read_to_string(&outbox)?.lines().count(), 2);
 
     // The loop, outside the worktree, ends the attempt and drains it.
+    picked_attempt_2(&sandbox)?;
     let cwd = worktree.to_string_lossy().into_owned();
     let out = sandbox.write(&[
         "--no-note",
@@ -1116,12 +1143,12 @@ fn a_session_hands_its_lines_to_the_outbox_and_the_loop_drains_them() -> TestRes
     assert!(!outbox.exists());
     let lines = read(&sandbox.record())?.lines;
     let names: Vec<_> = lines.iter().map(|line| line.event.name()).collect();
-    assert_eq!(names, ["stage", "draft", "attempt_ended"]);
+    assert_eq!(names, ["picked", "stage", "draft", "attempt_ended"]);
     for line in &lines {
         assert_eq!(line.run, "r-1422");
     }
     assert!(matches!(
-        lines[0].event,
+        lines[1].event,
         Event::Stage {
             attempt: Some(2),
             ..
@@ -1174,6 +1201,7 @@ fn a_drain_problem_warns_but_the_attempt_still_ends() -> TestResult {
         worktree.join(".ostinato/outbox.jsonl"),
         "{\"v\":1,\"event\":\"attempt_ended\"}\n",
     )?;
+    picked_attempt_2(&sandbox)?;
     let cwd = worktree.to_string_lossy().into_owned();
     let out = sandbox.write(&[
         "--no-note",
@@ -1188,6 +1216,28 @@ fn a_drain_problem_warns_but_the_attempt_still_ends() -> TestResult {
     ])?;
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("only stage, draft and parked"));
-    assert_eq!(read(&sandbox.record())?.lines.len(), 1);
+    assert_eq!(read(&sandbox.record())?.lines.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_session_named_by_claude_project_dir_hands_its_lines_over_as_the_guard_finds_it() -> TestResult
+{
+    let sandbox = Sandbox::new()?;
+    let worktree = session_worktree(&sandbox)?;
+    let outside = sandbox.root.join("elsewhere");
+    std::fs::create_dir_all(&outside)?;
+    let mut stage = PROJECT.to_vec();
+    stage.extend(["stage", "built", "--item", "intrada#2806"]);
+    let project_dir = worktree.to_string_lossy().into_owned();
+    let out = sandbox.osti_in(
+        &outside,
+        &stage,
+        "",
+        &[("CLAUDE_PROJECT_DIR", project_dir.as_str())],
+    )?;
+    assert_quiet_success(&out);
+    assert!(!sandbox.record().exists());
+    assert!(worktree.join(".ostinato/outbox.jsonl").exists());
     Ok(())
 }

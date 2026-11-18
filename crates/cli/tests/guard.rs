@@ -2753,6 +2753,18 @@ fn install_refuses_an_exclude_that_is_a_symbolic_link() -> TestResult {
             .file_type()
             .is_symlink()
     );
+    // The exclude is settled before the settings are written, so a failed
+    // exclude leaves no hook behind, and no half written file either.
+    assert!(!dir.join(".claude/settings.local.json").exists());
+    assert!(!dir.join(".git/info/.exclude.osti-partial").exists());
     std::fs::remove_dir_all(&dir)?;
     Ok(())
+}
+
+#[test]
+fn the_excluded_folder_is_the_outbox_folder() {
+    let outbox = std::path::Path::new(ostinato_record::OUTBOX);
+    let folder = ostinato_guard::OUTBOX_EXCLUDE.trim_end_matches('/');
+    assert_eq!(outbox.parent(), Some(std::path::Path::new(folder)));
+    assert!(ostinato_guard::OUTBOX_EXCLUDE.ends_with('/'));
 }

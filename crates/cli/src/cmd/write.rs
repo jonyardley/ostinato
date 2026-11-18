@@ -70,7 +70,8 @@ pub fn run(args: &WriteArgs) -> CmdResult {
     // Worked out even when the line goes to the outbox, so a bad project
     // is refused there too.
     let record = ostinato_record::record_path(&ostinato_record::records_dir()?, project)?;
-    let path = match session_worktree().filter(|_| handed) {
+    let worktree = handed.then(session_worktree).transpose()?.flatten();
+    let path = match worktree {
         Some(worktree) => worktree.join(ostinato_record::OUTBOX),
         None => record,
     };
@@ -107,17 +108,15 @@ pub fn run(args: &WriteArgs) -> CmdResult {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The worktree of the guarded session osti runs in, if any: the nearest
-/// folder from the current one up, short of the home folder, holding the
-/// session marker. A session's sandbox may not write the record, so its
-/// `stage`, `draft` and `parked` lines go to the outbox there, which the
-/// loop drains at `attempt_ended` (docs/record-format.md, "The outbox").
-fn session_worktree() -> Option<PathBuf> {
-    let here = std::env::current_dir().ok()?;
-    let home = ostinato_guard::home_folder();
-    ostinato_guard::marker_folders(&here, home.as_deref())
-        .find(|folder| std::fs::symlink_metadata(folder.join(ostinato_guard::MARKER)).is_ok())
-        .map(Path::to_path_buf)
+/// The worktree of the guarded session osti runs in, if any: the folder
+/// holding the session marker, found as the guard finds it
+/// ([`ostinato_guard::session_folder`]). A session's sandbox may not write
+/// the record, so its `stage`, `draft` and `parked` lines go to the outbox
+/// there, which the loop drains at `attempt_ended` (docs/record-format.md,
+/// "The outbox").
+fn session_worktree() -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    let here = std::env::current_dir()?;
+    Ok(ostinato_guard::session_folder(&here)?)
 }
 
 /// One line on standard error, as main prints its errors. A standard error

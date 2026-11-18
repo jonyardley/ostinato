@@ -362,8 +362,9 @@ A guarded session's sandbox may not write the records folder, by design:
 the spend cap reads each session's latest cost from `attempt_ended` lines,
 so a session that could write the record could write itself a $0 attempt.
 So `osti write stage`, `draft` or `parked`, run in a worktree that holds
-the session marker (`.claude/ostinato-session`, found from the current
-folder upwards, short of the home folder), appends the line to
+the session marker (`.claude/ostinato-session`, found as the guard finds
+it: from the current folder, then from the folder in `CLAUDE_PROJECT_DIR`,
+each upwards and short of the home folder), appends the line to
 `.ostinato/outbox.jsonl` in that worktree instead, then posts the issue
 note as usual. Every other event goes to the record as before.
 `osti guard install` adds `.ostinato/` to the repository's git exclude, so
@@ -381,10 +382,33 @@ every byte of the outbox, so the drain trusts none of it:
   field whose name speaks of a cost, a price, dollars or spend;
 - `project` is dropped, and `run` and `attempt` are replaced with the
   loop's, so a line can never land in another run or attempt;
+- `sessions` is dropped: the loop names the attempt's sessions on
+  `attempt_ended`. So a handed `stage` line has no figures of its own;
+  the attempt's `session_costs` still has them;
+- a line naming another item than the `attempt_ended` is dropped;
+- a line whose `at` is after the `attempt_ended` line's `at`, or before
+  the `at` of the record's latest `picked` line for the same run, item
+  and attempt (any attempt, when `attempt_ended` names none), is dropped.
+  This keeps out an outbox left by an earlier attempt that ended without
+  `--cwd`: its lines are older than the new attempt's `picked`. With no
+  such `picked` line the drain cannot tell, so the outbox is left as it
+  is and nothing is drained. A stale line that claims a time inside the
+  window still gets through, but it says nothing the session could not
+  have said itself;
 - an outbox that is a symbolic link, sits in a `.ostinato` that is one, is
   not a plain file, has another hard link, or holds more than 64 KB is
   left as it is and nothing is drained;
 - a torn or malformed line is dropped with a warning.
+
+Before reading it, the drain renames the outbox to a private name in the
+same folder (`.outbox-PID-NANOS.draining`), opens that without following
+a link or waiting on a FIFO, and checks through the handle that it is the
+plain file it looked at. A line the session appends after that goes to a
+new outbox for the next drain. The renamed file is removed once the record
+is written; if it cannot be, it stays, but is never drained again. So the
+drain is at most once: if the record cannot be written after the rename,
+the handed lines are lost, and a check that fails after the rename leaves
+the file under its private name, which the warning names.
 
 Each warning is one line on standard error. A drain problem never stops
 `attempt_ended` being written. With no `--cwd`, as when an attempt fails
