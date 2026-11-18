@@ -501,14 +501,27 @@ fn install_writes_the_hook_once_and_keeps_other_settings() -> TestResult {
         format!("'{}' guard || exit 2", env!("CARGO_BIN_EXE_osti"))
     );
 
+    // The install marks the worktree with an empty marker, which alone
+    // makes a session.
+    let marker = dir.join(".claude/ostinato-session");
+    assert_eq!(std::fs::read(&marker)?, b"");
+
     // The written hook, run by sh as Claude Code runs it, refuses in a
-    // session and allows outside one, for Bash and Monitor alike.
-    for (event, session, code) in [
-        (bash_event("gh pr merge 12", &dir), true, 2),
-        (bash_event("gh pr merge 12", &dir), false, 0),
-        (monitor_event("gh pr merge 12", &dir)?, true, 2),
-        (monitor_event("gh pr merge 12", &dir)?, false, 0),
+    // session, marked by the file or the variable, and allows outside one,
+    // for Bash and Monitor alike.
+    for (event, marked, session, code) in [
+        (bash_event("gh pr merge 12", &dir), true, false, 2),
+        (bash_event("gh pr merge 12", &dir), false, true, 2),
+        (bash_event("gh pr merge 12", &dir), false, false, 0),
+        (monitor_event("gh pr merge 12", &dir)?, true, false, 2),
+        (monitor_event("gh pr merge 12", &dir)?, false, true, 2),
+        (monitor_event("gh pr merge 12", &dir)?, false, false, 0),
     ] {
+        if marked {
+            std::fs::write(&marker, "")?;
+        } else if marker.exists() {
+            std::fs::remove_file(&marker)?;
+        }
         let mut sh = Command::new("sh");
         sh.arg("-c")
             .arg(command)
@@ -1640,8 +1653,12 @@ fn install_with_force_names_this_osti_from_a_build_folder() -> TestResult {
         text.contains(&format!("'{}' guard || exit 2", env!("CARGO_BIN_EXE_osti"))),
         "{text}"
     );
-    // Without --default-branch, install writes no marker.
-    assert!(!worktree.join(".claude/ostinato-session").exists());
+    // Without --default-branch, install still marks the worktree, with an
+    // empty marker.
+    assert_eq!(
+        std::fs::read(worktree.join(".claude/ostinato-session"))?,
+        b""
+    );
 
     // The variable still wins over --force.
     let out = osti(
@@ -2078,6 +2095,163 @@ fn install_seeds_only_the_branch_lines_from_a_marker_above() -> TestResult {
     assert_ne!(code(&out), Some(0));
     assert!(String::from_utf8(out.stderr)?.contains("names a default branch"));
     assert!(!worktree.join(".claude").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Runs `osti guard install` for `worktree` from `dir` with no
+/// `--default-branch`, with the hook naming the test's osti.
+fn install_no_branch(dir: &Path, worktree: &Path) -> Result<Output, Box<dyn Error>> {
+    osti(
+        &[
+            "guard",
+            "install",
+            "--worktree",
+            &worktree.to_string_lossy(),
+        ],
+        "",
+        dir,
+        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+    )
+}
+
+#[test]
+fn install_without_default_branches_still_marks_the_worktree() -> TestResult {
+    let dir = scratch("install-marker-always")?;
+
+    // No marker anywhere: the new one is empty.
+    let worktree = dir.join("w");
+    std::fs::create_dir_all(&worktree)?;
+    let out = install_no_branch(&dir, &worktree)?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let marker = worktree.join(".claude/ostinato-session");
+    assert_eq!(std::fs::read(&marker)?, b"");
+    // The file alone marks the session.
+    assert_eq!(code(&hook("gh pr merge 12", &worktree, false)?), Some(2));
+
+    // The worktree's own marker is kept byte for byte.
+    std::fs::write(&marker, b"# \xff\ndefault_branch=stable")?;
+    let out = install_no_branch(&dir, &worktree)?;
+    assert_eq!(code(&out), Some(0));
+    assert_eq!(std::fs::read(&marker)?, b"# \xff\ndefault_branch=stable");
+
+    // A marker above: the new one carries its branch lines, and only those.
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    std::fs::write(
+        dir.join(".claude/ostinato-session"),
+        b"# notes\nsecret=\xff\ndefault_branch=release\n",
+    )?;
+    let worktree = dir.join("v");
+    std::fs::create_dir_all(&worktree)?;
+    let out = install_no_branch(&dir, &worktree)?;
+    assert_eq!(code(&out), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(worktree.join(".claude/ostinato-session"))?,
+        "default_branch=release\n"
+    );
+
+    // A .claude folder that is a link is still refused, with nothing
+    // written through it.
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside)?;
+    let worktree = dir.join("u");
+    std::fs::create_dir_all(&worktree)?;
+    std::os::unix::fs::symlink(&outside, worktree.join(".claude"))?;
+    let out = install_no_branch(&dir, &worktree)?;
+    assert_ne!(code(&out), Some(0));
+    assert!(String::from_utf8(out.stderr)?.contains("not a folder"));
+    assert!(!outside.join("ostinato-session").exists());
+    assert!(!outside.join("settings.local.json").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_session_after_a_no_name_install_hands_its_lines_to_the_outbox() -> TestResult {
+    let dir = scratch("install-outbox")?;
+    let worktree = dir.join("w");
+    std::fs::create_dir_all(&worktree)?;
+    let out = install_no_branch(&dir, &worktree)?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let records = dir.join("records");
+    let records_arg = records.to_string_lossy().into_owned();
+    let env = [("OSTINATO_HOME", records_arg.as_str())];
+    let record = records.join("jonyardley__intrada.jsonl");
+    let write = |args: &[&str], from: &Path| {
+        let mut line = vec![
+            "write",
+            "--project",
+            "jonyardley/intrada",
+            "--run",
+            "r-test",
+            "--no-note",
+            "--at",
+            "2026-11-18T10:00:00Z",
+        ];
+        line.extend_from_slice(args);
+        osti(&line, "", from, &env)
+    };
+
+    // The session's stage goes to the worktree's outbox, not the record.
+    let out = write(
+        &["stage", "built", "--item", "intrada#58", "--attempt", "1"],
+        &worktree,
+    )?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!record.exists());
+    let outbox = worktree.join(".ostinato/outbox.jsonl");
+    assert_eq!(std::fs::read_to_string(&outbox)?.lines().count(), 1);
+
+    // The loop ends the attempt and drains the outbox into the record.
+    let out = write(&["picked", "--item", "intrada#58", "--attempt", "1"], &dir)?;
+    assert_eq!(code(&out), Some(0));
+    let out = write(
+        &[
+            "attempt-ended",
+            "--item",
+            "intrada#58",
+            "--outcome",
+            "draft",
+            "--attempt",
+            "1",
+            "--cost-usd",
+            "1.25",
+            "--cwd",
+            &worktree.to_string_lossy(),
+        ],
+        &dir,
+    )?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!outbox.exists());
+    let text = std::fs::read_to_string(&record)?;
+    let events: Vec<String> = text
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .map(|value| value["event"].as_str().unwrap_or_default().to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    assert_eq!(events, ["picked", "stage", "attempt_ended"]);
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -2661,7 +2835,7 @@ fn a_start_with_no_env_file_or_no_settings_exits_2() -> TestResult {
 }
 
 #[test]
-fn install_keeps_the_outbox_out_of_git_once() -> TestResult {
+fn install_keeps_the_outbox_and_marker_out_of_git_once() -> TestResult {
     let dir = scratch("outbox-exclude")?;
     git(&dir, &["init", "-q"])?;
     let exclude = dir.join(".git/info/exclude");
@@ -2671,8 +2845,9 @@ fn install_keeps_the_outbox_out_of_git_once() -> TestResult {
     install_plain(&dir)?;
     assert_eq!(
         std::fs::read_to_string(&exclude)?,
-        "# mine\n*.log\n.ostinato/\n"
+        "# mine\n*.log\n.ostinato/\n.claude/ostinato-session\n"
     );
+    assert!(dir.join(".claude/ostinato-session").exists());
     std::fs::create_dir_all(dir.join(".ostinato"))?;
     std::fs::write(dir.join(".ostinato/outbox.jsonl"), "{}\n")?;
     let mut command = Command::new("git");
@@ -2685,11 +2860,9 @@ fn install_keeps_the_outbox_out_of_git_once() -> TestResult {
         }
     }
     let status = command.output()?;
-    assert!(
-        !String::from_utf8_lossy(&status.stdout).contains(".ostinato"),
-        "{}",
-        String::from_utf8_lossy(&status.stdout)
-    );
+    let shown = String::from_utf8_lossy(&status.stdout);
+    assert!(!shown.contains(".ostinato"), "{shown}");
+    assert!(!shown.contains("ostinato-session"), "{shown}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -2723,6 +2896,12 @@ fn install_in_a_linked_worktree_excludes_the_outbox_in_the_common_git_dir() -> T
     let exclude = std::fs::read_to_string(main.join(".git/info/exclude"))?;
     assert!(
         exclude.lines().any(|line| line == ".ostinato/"),
+        "{exclude}"
+    );
+    assert!(
+        exclude
+            .lines()
+            .any(|line| line == ".claude/ostinato-session"),
         "{exclude}"
     );
     std::fs::remove_dir_all(&dir)?;

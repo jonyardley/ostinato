@@ -40,7 +40,7 @@ pub fn run(args: &GuardArgs) -> CmdResult {
             // The marker is read and its new text built before anything is
             // written, so a marker that cannot be read fails the install
             // with the hook still unwritten.
-            let marker = marker_with_branches(worktree, default_branches)?;
+            let marker = marker_to_write(worktree, default_branches)?;
             let written = ostinato_guard::install(worktree, &osti, &agent)?;
             if let Some((path, bytes)) = marker {
                 write_marker(&path, &bytes)?;
@@ -158,25 +158,24 @@ const PARTIAL: &str = ".ostinato-session.osti-partial";
 
 /// The worktree's marker file and its new contents, with a
 /// `default_branch=<name>` line added for each name it does not already
-/// hold; `None` when there is nothing to add. The worktree's own marker is
-/// kept byte for byte. When the worktree has no marker of its own but a
-/// folder above it has one, the new marker starts from that one's
-/// `default_branch` lines, and only those: the guard reads only the
-/// nearest marker, so a new one that left them out would stop protecting
-/// the branches they name, and the new file alone marks the session. A
+/// hold. Every install marks the worktree: one with no marker of its own
+/// gets one, empty when no names are given, so a session there always
+/// finds it. `None` when the worktree's own marker is there and there is
+/// nothing to add; that marker is kept byte for byte. When the worktree has
+/// no marker of its own but a folder above it has one, the new marker
+/// starts from that one's `default_branch` lines, and only those: the
+/// guard reads only the nearest marker, so a new one that left them out
+/// would stop protecting the branches they name. A
 /// marker or `.claude` folder that is a link or the wrong kind of thing,
 /// one that cannot be checked or read, or a partial file in the way, fails
 /// here, before anything is written. The lines are read and added by the
 /// guard's own [`ostinato_guard::marker_branches`] and
 /// [`ostinato_guard::add_default_branches`], so the two read a marker the
 /// same way; the file handling, which never follows a link, stays here.
-fn marker_with_branches(
+fn marker_to_write(
     worktree: &Path,
     names: &[String],
 ) -> Result<Option<(PathBuf, Vec<u8>)>, MarkerError> {
-    if names.is_empty() {
-        return Ok(None);
-    }
     // Walked from its full path, as the guard walks the session's folder,
     // so a relative or roundabout path finds the same folders above.
     let worktree = fs::canonicalize(worktree)
@@ -184,7 +183,9 @@ fn marker_with_branches(
     let marker = worktree.join(ostinato_guard::MARKER);
     let folder = marker.parent().unwrap_or(&worktree).to_path_buf();
     check_folder(&folder)?;
-    let mut bytes = if let Some(bytes) = read_plain(&marker, "could not read the marker")? {
+    let own = read_plain(&marker, "could not read the marker")?;
+    let has_own = own.is_some();
+    let mut bytes = if let Some(bytes) = own {
         bytes
     } else {
         // Only the branch lines of the marker above are carried over.
@@ -207,7 +208,7 @@ fn marker_with_branches(
     // The names were checked before anything else; this cannot fail.
     let added = ostinato_guard::add_default_branches(&mut bytes, names)
         .map_err(|_| MarkerError::wrong(&marker, "a --default-branch name is not a branch name"))?;
-    if !added {
+    if has_own && !added {
         return Ok(None);
     }
     check_partial(&folder.join(PARTIAL))?;
