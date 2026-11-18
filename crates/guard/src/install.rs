@@ -70,14 +70,15 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
     add_sandbox(&mut settings, &checkout).map_err(|why| settings_err(&file, why))?;
 
     // The exclude goes first, so a session never starts in a worktree
-    // whose settings are in place but whose outbox would show to git.
+    // whose settings are in place but whose outbox or marker would show to
+    // git.
     let git_dir = match &checkout {
         Checkout::NoRepository => None,
         Checkout::Plain(_) => Some(worktree.join(".git")),
         Checkout::Linked { common, .. } => Some(common.clone()),
     };
     if let Some(git_dir) = git_dir {
-        exclude_outbox(&git_dir.join("info/exclude"))
+        exclude_from_git(&git_dir.join("info/exclude"))
             .map_err(|(path, why)| settings_err(&path, why))?;
     }
 
@@ -104,10 +105,15 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
 /// outbox sits in this folder, so the two cannot drift apart.
 pub const OUTBOX_EXCLUDE: &str = ".ostinato/";
 
-/// Adds [`OUTBOX_EXCLUDE`] to the exclude file at `exclude` unless a line
+/// The lines the install adds to the repository's git exclude: the outbox
+/// folder, and the session marker, so `git add -A` in a repository that
+/// does not ignore it cannot commit the marker.
+const EXCLUDED: [&str; 2] = [OUTBOX_EXCLUDE, MARKER];
+
+/// Adds each of [`EXCLUDED`] to the exclude file at `exclude` unless a line
 /// already says it, keeping what the file held. A file that is a symbolic
 /// link or not a plain file is left alone and fails the install.
-fn exclude_outbox(exclude: &Path) -> Result<(), (PathBuf, String)> {
+fn exclude_from_git(exclude: &Path) -> Result<(), (PathBuf, String)> {
     let fail = |why: String| (exclude.to_path_buf(), why);
     let mut text = match fs::symlink_metadata(exclude) {
         Ok(meta) if !meta.is_file() => {
@@ -119,14 +125,20 @@ fn exclude_outbox(exclude: &Path) -> Result<(), (PathBuf, String)> {
         Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
         Err(err) => return Err(fail(err.to_string())),
     };
-    if text.lines().any(|line| line.trim() == OUTBOX_EXCLUDE) {
+    let missing: Vec<&str> = EXCLUDED
+        .into_iter()
+        .filter(|wanted| !text.lines().any(|line| line.trim() == *wanted))
+        .collect();
+    if missing.is_empty() {
         return Ok(());
     }
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str(OUTBOX_EXCLUDE);
-    text.push('\n');
+    for line in missing {
+        text.push_str(line);
+        text.push('\n');
+    }
     let Some(info) = exclude.parent() else {
         return Err(fail("has no folder".to_owned()));
     };

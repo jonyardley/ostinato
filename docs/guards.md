@@ -771,6 +771,12 @@ seeded from a marker above as below. Without it, a guarded session's
 `osti write` would find no marker and write to the record, which the
 sandbox refuses. An existing marker is kept byte for byte.
 
+So an install marks the folder for good. Every later session there is
+guarded, refused ready, merge and default branch pushes, whether or not
+the loop started it, and its stage, draft and parked lines go to the
+outbox, which only the loop's `attempt-ended --cwd` drains. Removing the
+marker undoes it. Install only in worktrees a loop runs.
+
 Which osti the hook names: `OSTINATO_GUARD_OSTI` when it is set; otherwise
 the osti running the install, unless that one sits in a cargo build folder
 (a `target` folder, as `cargo run` gives), which `cargo clean` empties and
@@ -796,13 +802,20 @@ When the worktree has no marker of its own but a folder above it has
 one, the new marker, with or without `--default-branch`, starts from that one's `default_branch` lines, and
 only those (its other lines may hold anything): the guard reads only the
 nearest marker, so a new one that left them out would stop protecting
-the branches they name. The marker above is looked for in the folders
+the branches they name. The lines are copied at install time: a
+`default_branch` line added above later is not seen by this worktree.
+The marker above is looked for in the folders
 the guard's own search walks, and the lines are read and added by the
 guard's own code, so the two agree. The install is stricter than the
 guard in one place: where the guard passes over a folder above the
-worktree that it cannot check, the install fails, since a marker there
-might name a branch to keep. Everything is checked before anything is
-written, and the hook is written before the marker. A `.claude` folder
+worktree that it cannot check, or finds a marker above that is a link,
+the install fails, since a marker there might name a branch to keep.
+This search runs on every install, not only with `--default-branch`, so
+an install with no branch named can fail where it used to succeed,
+failing safe. The settings and marker are checked before either is
+written, though a stray partial file that is a plain file is removed
+first and the git exclude lines are added first; the hook is written
+before the marker. A `.claude` folder
 or marker that is a symbolic link or the wrong kind of file, here or
 above, is refused, never followed, and so is anything but a plain file
 in the way of the partial file the marker is written to; the new marker
@@ -811,7 +824,10 @@ permissions.
 
 Ostinato's own .gitignore ignores both files a session must not commit:
 `.claude/settings.local.json` and the marker, `.claude/ostinato-session`.
-A project that runs Ostinato sessions should ignore both too.
+A project that runs Ostinato sessions should ignore both too. The install
+also adds `.ostinato/` and `.claude/ostinato-session` to the repository's
+git exclude, each once, so `git add -A` cannot commit the outbox or the
+marker even where a project does not ignore them.
 
 The install must also be told who the sessions act as on GitHub, or told
 on purpose that there is no agent account; with neither, it writes nothing

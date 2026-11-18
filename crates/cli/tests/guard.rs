@@ -2835,7 +2835,7 @@ fn a_start_with_no_env_file_or_no_settings_exits_2() -> TestResult {
 }
 
 #[test]
-fn install_keeps_the_outbox_out_of_git_once() -> TestResult {
+fn install_keeps_the_outbox_and_marker_out_of_git_once() -> TestResult {
     let dir = scratch("outbox-exclude")?;
     git(&dir, &["init", "-q"])?;
     let exclude = dir.join(".git/info/exclude");
@@ -2845,8 +2845,9 @@ fn install_keeps_the_outbox_out_of_git_once() -> TestResult {
     install_plain(&dir)?;
     assert_eq!(
         std::fs::read_to_string(&exclude)?,
-        "# mine\n*.log\n.ostinato/\n"
+        "# mine\n*.log\n.ostinato/\n.claude/ostinato-session\n"
     );
+    assert!(dir.join(".claude/ostinato-session").exists());
     std::fs::create_dir_all(dir.join(".ostinato"))?;
     std::fs::write(dir.join(".ostinato/outbox.jsonl"), "{}\n")?;
     let mut command = Command::new("git");
@@ -2859,11 +2860,9 @@ fn install_keeps_the_outbox_out_of_git_once() -> TestResult {
         }
     }
     let status = command.output()?;
-    assert!(
-        !String::from_utf8_lossy(&status.stdout).contains(".ostinato"),
-        "{}",
-        String::from_utf8_lossy(&status.stdout)
-    );
+    let shown = String::from_utf8_lossy(&status.stdout);
+    assert!(!shown.contains(".ostinato"), "{shown}");
+    assert!(!shown.contains("ostinato-session"), "{shown}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -2897,6 +2896,12 @@ fn install_in_a_linked_worktree_excludes_the_outbox_in_the_common_git_dir() -> T
     let exclude = std::fs::read_to_string(main.join(".git/info/exclude"))?;
     assert!(
         exclude.lines().any(|line| line == ".ostinato/"),
+        "{exclude}"
+    );
+    assert!(
+        exclude
+            .lines()
+            .any(|line| line == ".claude/ostinato-session"),
         "{exclude}"
     );
     std::fs::remove_dir_all(&dir)?;
