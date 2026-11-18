@@ -874,9 +874,12 @@ fn an_attempt_is_priced_or_its_cost_left_out() -> TestResult {
         (&["--session", "no-such-session", "--no-price"], None),
     ];
     let left_out_because = [
-        Some(
+        // --cwd /nowhere has no session marker above it, so it is also
+        // said that no outbox is drained.
+        Some(concat!(
+            "osti: no session marker is at or above --cwd /nowhere, so no outbox is drained\n",
             r#"osti: the attempt_ended line is written without cost_usd: the session "no-such-session" could not be priced: "#,
-        ),
+        )),
         Some(
             "osti: the attempt_ended line is written without cost_usd: no sessions were named to price\n",
         ),
@@ -894,7 +897,7 @@ fn an_attempt_is_priced_or_its_cost_left_out() -> TestResult {
                 assert_eq!(text(&out.stdout), "");
                 let stderr = text(&out.stderr);
                 assert!(stderr.starts_with(why), "{stderr:?}");
-                assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+                assert_eq!(stderr.lines().count(), why.lines().count(), "{stderr:?}");
             }
             None => assert_quiet_success(&out),
         }
@@ -1239,5 +1242,65 @@ fn a_session_named_by_claude_project_dir_hands_its_lines_over_as_the_guard_finds
     assert_quiet_success(&out);
     assert!(!sandbox.record().exists());
     assert!(worktree.join(".ostinato/outbox.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn the_loop_drains_the_outbox_from_a_subfolder_of_the_worktree() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let worktree = session_worktree(&sandbox)?;
+    let inside = worktree.join("crates/deep");
+    std::fs::create_dir_all(&inside)?;
+    let mut stage = PROJECT.to_vec();
+    stage.extend(["--at", AT, "stage", "built", "--item", "intrada#2806"]);
+    assert_quiet_success(&sandbox.osti_in(&inside, &stage, "", &[])?);
+    let outbox = worktree.join(".ostinato/outbox.jsonl");
+    assert!(outbox.exists());
+    picked_attempt_2(&sandbox)?;
+    // The loop names the subfolder; the outbox is in the marked folder
+    // above it, where the session wrote it.
+    let cwd = inside.to_string_lossy().into_owned();
+    let out = sandbox.write(&[
+        "--no-note",
+        "attempt-ended",
+        "--item",
+        "intrada#2806",
+        "--outcome",
+        "draft",
+        "--attempt",
+        "2",
+        "--no-price",
+        "--cwd",
+        &cwd,
+    ])?;
+    assert_quiet_success(&out);
+    assert!(!outbox.exists());
+    let names: Vec<_> = read(&sandbox.record())?
+        .lines
+        .iter()
+        .map(|line| line.event.name())
+        .collect();
+    assert_eq!(names, ["picked", "stage", "attempt_ended"]);
+    Ok(())
+}
+
+#[test]
+fn a_marker_search_that_cannot_finish_writes_to_the_record_unless_in_a_loop() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    // A repository whose .claude folder cannot be looked into, so the
+    // search for the marker inside it fails.
+    let repo = sandbox.root.join("repo");
+    std::fs::create_dir_all(repo.join(".git"))?;
+    std::fs::create_dir_all(repo.join(".claude"))?;
+    std::fs::set_permissions(repo.join(".claude"), std::fs::Permissions::from_mode(0o000))?;
+    let mut stage = PROJECT.to_vec();
+    stage.extend(["stage", "built", "--item", "intrada#2806"]);
+    let outside_a_loop = sandbox.osti_in(&repo, &stage, "", &[]);
+    let in_a_loop = sandbox.osti_in(&repo, &stage, "", &[("OSTINATO_RUN", "r-session")]);
+    std::fs::set_permissions(repo.join(".claude"), std::fs::Permissions::from_mode(0o755))?;
+    assert_quiet_success(&outside_a_loop?);
+    assert_eq!(read(&sandbox.record())?.lines.len(), 1);
+    assert_refused(&in_a_loop?, "could not look for the Ostinato marker");
+    assert_eq!(read(&sandbox.record())?.lines.len(), 1);
     Ok(())
 }

@@ -366,12 +366,21 @@ the session marker (`.claude/ostinato-session`, found as the guard finds
 it: from the current folder, then from the folder in `CLAUDE_PROJECT_DIR`,
 each upwards and short of the home folder), appends the line to
 `.ostinato/outbox.jsonl` in that worktree instead, then posts the issue
-note as usual. Every other event goes to the record as before.
+note as usual. Every other event goes to the record as before. As for
+the guard, the marker alone makes a session, whether or not
+`OSTINATO_RUN` is set. When the search for the marker cannot finish (the
+current folder is gone, or a folder in the worktree cannot be checked),
+the line goes to the record, unless `OSTINATO_RUN` is set, when the write
+is refused.
 `osti guard install` adds `.ostinato/` to the repository's git exclude, so
 the outbox never shows as a file to commit.
 
 When the loop, outside the sandbox, runs `osti write attempt-ended ...
---cwd WORKTREE`, osti drains `WORKTREE/.ostinato/outbox.jsonl` first: the
+--cwd WORKTREE`, osti finds the folder holding the marker at or above
+`WORKTREE` (from `--cwd` alone, never `CLAUDE_PROJECT_DIR` or the loop's
+own folder, so a subfolder of the worktree still finds it) and drains
+`.ostinato/outbox.jsonl` there first. With no marker above `--cwd`, it
+says so on standard error and drains nothing. The
 handed lines, in their order, and then `attempt_ended`, go into the record
 in one write under its lock, and the outbox is removed. The session wrote
 every byte of the outbox, so the drain trusts none of it:
@@ -391,12 +400,13 @@ every byte of the outbox, so the drain trusts none of it:
   and attempt (any attempt, when `attempt_ended` names none), is dropped.
   This keeps out an outbox left by an earlier attempt that ended without
   `--cwd`: its lines are older than the new attempt's `picked`. With no
-  such `picked` line the drain cannot tell, so the outbox is left as it
-  is and nothing is drained. A stale line that claims a time inside the
+  such `picked` line, or when the latest one's `at` is not a time, the
+  drain cannot tell, so the outbox is left as it is and nothing is
+  drained. A stale line that claims a time inside the
   window still gets through, but it says nothing the session could not
   have said itself;
 - an outbox that is a symbolic link, sits in a `.ostinato` that is one, is
-  not a plain file, has another hard link, or holds more than 64 KB is
+  not a plain file, has another hard link, or holds more than 64 KiB is
   left as it is and nothing is drained;
 - a torn or malformed line is dropped with a warning.
 

@@ -70,7 +70,7 @@ pub fn run(args: &WriteArgs) -> CmdResult {
     // Worked out even when the line goes to the outbox, so a bad project
     // is refused there too.
     let record = ostinato_record::record_path(&ostinato_record::records_dir()?, project)?;
-    let worktree = handed.then(session_worktree).transpose()?.flatten();
+    let worktree = if handed { session_worktree()? } else { None };
     let path = match worktree {
         Some(worktree) => worktree.join(ostinato_record::OUTBOX),
         None => record,
@@ -81,9 +81,17 @@ pub fn run(args: &WriteArgs) -> CmdResult {
     };
     match &args.event {
         WriteEvent::AttemptEnded { cwd: Some(cwd), .. } => {
-            let outbox = cwd.join(ostinato_record::OUTBOX);
-            for warning in ostinato_record::append_draining(&path, &outbox, &line)? {
-                say(&warning);
+            if let Some(worktree) = marked_folder(cwd) {
+                let outbox = worktree.join(ostinato_record::OUTBOX);
+                for warning in ostinato_record::append_draining(&path, &outbox, &line)? {
+                    say(&warning);
+                }
+            } else {
+                say(&format!(
+                    "no session marker is at or above --cwd {}, so no outbox is drained",
+                    cwd.display()
+                ));
+                ostinato_record::append(&path, &line)?;
             }
         }
         _ => ostinato_record::append(&path, &line)?,
@@ -113,10 +121,42 @@ pub fn run(args: &WriteArgs) -> CmdResult {
 /// ([`ostinato_guard::session_folder`]). A session's sandbox may not write
 /// the record, so its `stage`, `draft` and `parked` lines go to the outbox
 /// there, which the loop drains at `attempt_ended` (docs/record-format.md,
-/// "The outbox").
+/// "The outbox"). The guard's rule is the marker alone, so the outbox is
+/// used whenever a marker is found, whether or not `OSTINATO_RUN` is set.
+///
+/// When the search cannot finish (the current folder is gone, or a folder
+/// in the worktree cannot be checked), the line goes to the record as it
+/// did before the outbox, unless `OSTINATO_RUN` says this is a loop
+/// session: then the search's error is the answer, since its line may not
+/// belong in the record.
 fn session_worktree() -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-    let here = std::env::current_dir()?;
-    Ok(ostinato_guard::session_folder(&here)?)
+    let found = std::env::current_dir()
+        .map_err(Box::<dyn std::error::Error>::from)
+        .and_then(|here| Ok(ostinato_guard::session_folder(&here)?));
+    match found {
+        Ok(folder) => Ok(folder),
+        Err(err) if std::env::var_os(ostinato_guard::RUN_VAR).is_some_and(|v| !v.is_empty()) => {
+            Err(err)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// The folder holding the session marker at or above the loop's `--cwd`,
+/// where the session wrote its outbox: the same walk the guard makes from
+/// a session's folder, starting from `--cwd` alone, so a subfolder of the
+/// worktree still finds it. A folder that cannot be checked is passed
+/// over, as the loop runs outside the sandbox.
+fn marked_folder(cwd: &Path) -> Option<PathBuf> {
+    let home = ostinato_guard::home_folder();
+    ostinato_guard::marker_folders(cwd, home.as_deref())
+        .find(|folder| {
+            folder
+                .join(ostinato_guard::MARKER)
+                .try_exists()
+                .unwrap_or(false)
+        })
+        .map(Path::to_path_buf)
 }
 
 /// One line on standard error, as main prints its errors. A standard error

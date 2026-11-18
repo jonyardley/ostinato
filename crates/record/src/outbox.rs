@@ -231,26 +231,39 @@ fn window(path: &Path, line: &Line) -> Result<Window, String> {
             ));
         }
     };
-    let start = record
+    Ok((start_of(&record, line, item, *attempt)?, end))
+}
+
+/// When the attempt `line` ends started: the time of the latest `picked`
+/// line in `record` for its run, item and attempt (any attempt, when
+/// `attempt` is `None`). Only that latest line counts, so when its time
+/// cannot be read the outbox is left rather than an older attempt's line
+/// used in its place.
+fn start_of(record: &[Line], line: &Line, item: &str, attempt: Option<u32>) -> Result<i64, String> {
+    let picked = record
         .iter()
         .rev()
-        .find_map(|earlier| match &earlier.event {
+        .find(|earlier| match &earlier.event {
             Event::Picked {
                 item: picked,
                 attempt: number,
                 ..
-            } if earlier.run == line.run
-                && picked == item
-                && attempt.is_none_or(|attempt| attempt == *number) =>
-            {
-                utc_seconds(&earlier.at)
+            } => {
+                earlier.run == line.run
+                    && picked == item
+                    && attempt.is_none_or(|attempt| attempt == *number)
             }
-            _ => None,
+            _ => false,
         })
         .ok_or_else(|| {
             format!("cannot be drained, as the record has no picked line for this attempt to say when it started{LEFT}")
         })?;
-    Ok((start, end))
+    utc_seconds(&picked.at).ok_or_else(|| {
+        format!(
+            "cannot be drained, as the picked line for this attempt has {:?}, which is not a time{LEFT}",
+            picked.at
+        )
+    })
 }
 
 /// Takes the outbox [`look`] saw: renames it to a private name in the same
@@ -464,6 +477,27 @@ mod tests {
         let left = outbox.exists();
         std::fs::remove_dir_all(dir).unwrap();
         (lines, warnings, left)
+    }
+
+    #[test]
+    fn only_the_latest_picked_line_starts_the_window() {
+        let older = picked("2026-11-13T13:00:00Z");
+        let mut latest = picked("2026-11-13T14:30:00Z");
+        assert_eq!(
+            start_of(
+                &[older.clone(), latest.clone()],
+                &ended(),
+                "intrada#1",
+                Some(2)
+            ),
+            Ok(utc_seconds("2026-11-13T14:30:00Z").unwrap())
+        );
+        // A latest picked line whose time cannot be read leaves the outbox,
+        // rather than letting an older attempt's line open the window.
+        latest.at = "not a time".to_owned();
+        let err = start_of(&[older, latest], &ended(), "intrada#1", Some(2)).unwrap_err();
+        assert!(err.contains("\"not a time\", which is not a time"), "{err}");
+        assert!(err.ends_with(LEFT), "{err}");
     }
 
     #[test]
