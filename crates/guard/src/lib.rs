@@ -30,6 +30,10 @@ pub use shell::{MAX_DEPTH, Parsed, Redirect, Simple, Syntax, Word, parse};
 /// with no command of its own, and the commands that run another command.
 pub use rules::{HEADERS, LEADING_RESERVED, WRAPPERS, is_wrapper};
 
+/// The folder `osti guard install` keeps out of git: the one that holds a
+/// session's outbox (docs/record-format.md, "The outbox").
+pub use install::OUTBOX_EXCLUDE;
+
 /// The agent's GitHub identity, which `osti guard install` hands a session
 /// (docs/guards.md, "The agent's identity"), and the variables the install
 /// reads it from.
@@ -200,6 +204,29 @@ pub fn detect_session(cwd: &Path) -> Result<Session, GuardError> {
         dirs.push(project);
     }
     detect(std::env::var_os(RUN_VAR), &dirs, home_folder().as_deref()).map(|found| found.session)
+}
+
+/// The folder holding the marker that makes the session in `cwd` a guarded
+/// one, found as [`detect_session`] finds it: from `cwd`, then from the
+/// folder in `CLAUDE_PROJECT_DIR`, each upwards and short of `$HOME`.
+/// `None` when no marker marks the session, even when `RUN_VAR` does,
+/// since then there is no marked worktree. `osti write` hands a guarded
+/// session's lines to the outbox in this folder.
+///
+/// # Errors
+///
+/// [`GuardError::Marker`] as for [`detect_session`]: a folder inside the
+/// worktree that cannot be checked for the marker.
+pub fn session_folder(cwd: &Path) -> Result<Option<PathBuf>, GuardError> {
+    let project = project_dir();
+    let home = home_folder();
+    for dir in std::iter::once(cwd).chain(project.as_deref()) {
+        if let Some(marker) = find_marker(dir, home.as_deref())? {
+            let depth = Path::new(MARKER).components().count();
+            return Ok(marker.ancestors().nth(depth).map(Path::to_path_buf));
+        }
+    }
+    Ok(None)
 }
 
 fn project_dir() -> Option<PathBuf> {

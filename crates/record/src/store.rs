@@ -53,7 +53,12 @@ pub fn record_path(dir: &Path, project: &str) -> Result<PathBuf, RecordError> {
 /// [`RecordError::Invalid`] when the line does not match the format, and
 /// [`RecordError::Io`] when the file cannot be opened, locked or written.
 pub fn append(path: &Path, line: &Line) -> Result<(), RecordError> {
-    let text = line.to_json().map_err(RecordError::Invalid)?;
+    append_lines(path, &[line.to_json().map_err(RecordError::Invalid)?])
+}
+
+/// Appends `texts`, lines already checked against the format, as
+/// [`append`] does one: in one write under the file's lock.
+pub(crate) fn append_lines(path: &Path, texts: &[String]) -> Result<(), RecordError> {
     let io = |source| RecordError::Io {
         path: path.to_path_buf(),
         source,
@@ -71,12 +76,14 @@ pub fn append(path: &Path, line: &Line) -> Result<(), RecordError> {
         .open(path)
         .map_err(io)?;
     file.lock().map_err(io)?;
-    let mut out = String::with_capacity(text.len() + 2);
+    let mut out = String::new();
     if !ends_in_newline(&mut file).map_err(io)? {
         out.push('\n');
     }
-    out.push_str(&text);
-    out.push('\n');
+    for text in texts {
+        out.push_str(text);
+        out.push('\n');
+    }
     file.write_all(out.as_bytes()).map_err(io)?;
     file.sync_data().map_err(io)?;
     file.unlock().map_err(io)

@@ -10,6 +10,7 @@
 //! `run_started`.
 
 mod line;
+mod outbox;
 mod runs;
 mod store;
 mod time;
@@ -20,6 +21,7 @@ pub use line::{
     Event, KNOWN_FIELDS, Line, LineError, Outcome, Parsed, VERSION, is_field_name, parse_line,
     round_usd,
 };
+pub use outbox::{OUTBOX, OUTBOX_LIMIT, append_draining};
 pub use runs::{Run, RunEnd};
 pub use store::{CheckReport, Record, append, check, read, record_path, records_dir};
 pub use time::{format_utc, now_utc, utc_seconds};

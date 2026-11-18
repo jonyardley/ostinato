@@ -73,8 +73,20 @@ impl Sandbox {
         stdin: &str,
         env: &[(&str, &str)],
     ) -> Result<Output, Box<dyn Error>> {
+        self.osti_in(&self.root, args, stdin, env)
+    }
+
+    /// [`Sandbox::osti`] with `dir` as the current folder.
+    fn osti_in(
+        &self,
+        dir: &std::path::Path,
+        args: &[&str],
+        stdin: &str,
+        env: &[(&str, &str)],
+    ) -> Result<Output, Box<dyn Error>> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_osti"))
             .args(args)
+            .current_dir(dir)
             .env_clear()
             .env("PATH", self.root.join("bin"))
             .env("HOME", self.root.join("home"))
@@ -862,9 +874,12 @@ fn an_attempt_is_priced_or_its_cost_left_out() -> TestResult {
         (&["--session", "no-such-session", "--no-price"], None),
     ];
     let left_out_because = [
-        Some(
+        // --cwd /nowhere has no session marker above it, so it is also
+        // said that no outbox is drained.
+        Some(concat!(
+            "osti: no session marker is at or above --cwd /nowhere, so no outbox is drained\n",
             r#"osti: the attempt_ended line is written without cost_usd: the session "no-such-session" could not be priced: "#,
-        ),
+        )),
         Some(
             "osti: the attempt_ended line is written without cost_usd: no sessions were named to price\n",
         ),
@@ -882,7 +897,7 @@ fn an_attempt_is_priced_or_its_cost_left_out() -> TestResult {
                 assert_eq!(text(&out.stdout), "");
                 let stderr = text(&out.stderr);
                 assert!(stderr.starts_with(why), "{stderr:?}");
-                assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+                assert_eq!(stderr.lines().count(), why.lines().count(), "{stderr:?}");
             }
             None => assert_quiet_success(&out),
         }
@@ -1038,5 +1053,254 @@ fn the_sandbox_has_only_the_fake_gh() -> TestResult {
         .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_, _>>()?;
     assert_eq!(names, ["gh"]);
+    Ok(())
+}
+
+/// A worktree in the sandbox marked as a guarded session's.
+fn session_worktree(sandbox: &Sandbox) -> Result<PathBuf, Box<dyn Error>> {
+    let worktree = sandbox.root.join("worktree");
+    std::fs::create_dir_all(worktree.join(".claude"))?;
+    std::fs::write(worktree.join(".claude/ostinato-session"), "")?;
+    Ok(worktree)
+}
+
+/// The loop's `picked` line for attempt 2, which bounds the handed lines
+/// a drain takes.
+fn picked_attempt_2(sandbox: &Sandbox) -> Result<(), Box<dyn Error>> {
+    let out = sandbox.write(&[
+        "--no-note",
+        "picked",
+        "--item",
+        "intrada#2806",
+        "--attempt",
+        "2",
+    ])?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(text(&out.stderr).into())
+    }
+}
+
+const PROJECT: [&str; 6] = [
+    "write",
+    "--project",
+    "jonyardley/intrada",
+    "--run",
+    "r-session",
+    "--no-note",
+];
+
+#[test]
+fn a_session_hands_its_lines_to_the_outbox_and_the_loop_drains_them() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let worktree = session_worktree(&sandbox)?;
+    let inside = worktree.join("crates/deep");
+    std::fs::create_dir_all(&inside)?;
+    let mut stage = PROJECT.to_vec();
+    stage.extend([
+        "--at",
+        AT,
+        "stage",
+        "built",
+        "--item",
+        "intrada#2806",
+        "--attempt",
+        "7",
+    ]);
+    assert_quiet_success(&sandbox.osti_in(&inside, &stage, "", &[])?);
+    let mut draft = PROJECT.to_vec();
+    draft.extend([
+        "--at",
+        AT,
+        "draft",
+        "--item",
+        "intrada#2806",
+        "--pr",
+        "intrada#2900",
+    ]);
+    assert_quiet_success(&sandbox.osti_in(&worktree, &draft, "", &[])?);
+    // Nothing reaches the record from inside the session.
+    assert!(!sandbox.record().exists());
+    let outbox = worktree.join(".ostinato/outbox.jsonl");
+    assert_eq!(std::fs::read_to_string(&outbox)?.lines().count(), 2);
+
+    // The loop, outside the worktree, ends the attempt and drains it.
+    picked_attempt_2(&sandbox)?;
+    let cwd = worktree.to_string_lossy().into_owned();
+    let out = sandbox.write(&[
+        "--no-note",
+        "attempt-ended",
+        "--item",
+        "intrada#2806",
+        "--outcome",
+        "draft",
+        "--attempt",
+        "2",
+        "--cost-usd",
+        "1.25",
+        "--cwd",
+        &cwd,
+    ])?;
+    assert_quiet_success(&out);
+    assert!(!outbox.exists());
+    let lines = read(&sandbox.record())?.lines;
+    let names: Vec<_> = lines.iter().map(|line| line.event.name()).collect();
+    assert_eq!(names, ["picked", "stage", "draft", "attempt_ended"]);
+    for line in &lines {
+        assert_eq!(line.run, "r-1422");
+    }
+    assert!(matches!(
+        lines[1].event,
+        Event::Stage {
+            attempt: Some(2),
+            ..
+        }
+    ));
+    let check = sandbox.osti(&["check", "--project", "jonyardley/intrada"], "", &[])?;
+    assert_eq!(check.status.code(), Some(0), "{}", text(&check.stderr));
+    Ok(())
+}
+
+#[test]
+fn the_loops_own_events_and_an_end_without_cwd_never_touch_the_outbox() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let worktree = session_worktree(&sandbox)?;
+    let mut picked = PROJECT.to_vec();
+    picked.extend(["picked", "--item", "intrada#2806", "--attempt", "1"]);
+    assert_quiet_success(&sandbox.osti_in(&worktree, &picked, "", &[])?);
+    let outbox = worktree.join(".ostinato/outbox.jsonl");
+    assert!(!outbox.exists());
+    let mut stage = PROJECT.to_vec();
+    stage.extend(["stage", "built", "--item", "intrada#2806"]);
+    assert_quiet_success(&sandbox.osti_in(&worktree, &stage, "", &[])?);
+    // With no --cwd there is no worktree to drain, so the outbox stays.
+    let out = sandbox.write(&[
+        "--no-note",
+        "attempt-ended",
+        "--item",
+        "intrada#2806",
+        "--outcome",
+        "failed",
+        "--no-price",
+    ])?;
+    assert_quiet_success(&out);
+    assert!(outbox.exists());
+    let names: Vec<_> = read(&sandbox.record())?
+        .lines
+        .iter()
+        .map(|line| line.event.name())
+        .collect();
+    assert_eq!(names, ["picked", "attempt_ended"]);
+    Ok(())
+}
+
+#[test]
+fn a_drain_problem_warns_but_the_attempt_still_ends() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let worktree = session_worktree(&sandbox)?;
+    std::fs::create_dir_all(worktree.join(".ostinato"))?;
+    std::fs::write(
+        worktree.join(".ostinato/outbox.jsonl"),
+        "{\"v\":1,\"event\":\"attempt_ended\"}\n",
+    )?;
+    picked_attempt_2(&sandbox)?;
+    let cwd = worktree.to_string_lossy().into_owned();
+    let out = sandbox.write(&[
+        "--no-note",
+        "attempt-ended",
+        "--item",
+        "intrada#2806",
+        "--outcome",
+        "draft",
+        "--no-price",
+        "--cwd",
+        &cwd,
+    ])?;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("only stage, draft and parked"));
+    assert_eq!(read(&sandbox.record())?.lines.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_session_named_by_claude_project_dir_hands_its_lines_over_as_the_guard_finds_it() -> TestResult
+{
+    let sandbox = Sandbox::new()?;
+    let worktree = session_worktree(&sandbox)?;
+    let outside = sandbox.root.join("elsewhere");
+    std::fs::create_dir_all(&outside)?;
+    let mut stage = PROJECT.to_vec();
+    stage.extend(["stage", "built", "--item", "intrada#2806"]);
+    let project_dir = worktree.to_string_lossy().into_owned();
+    let out = sandbox.osti_in(
+        &outside,
+        &stage,
+        "",
+        &[("CLAUDE_PROJECT_DIR", project_dir.as_str())],
+    )?;
+    assert_quiet_success(&out);
+    assert!(!sandbox.record().exists());
+    assert!(worktree.join(".ostinato/outbox.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn the_loop_drains_the_outbox_from_a_subfolder_of_the_worktree() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let worktree = session_worktree(&sandbox)?;
+    let inside = worktree.join("crates/deep");
+    std::fs::create_dir_all(&inside)?;
+    let mut stage = PROJECT.to_vec();
+    stage.extend(["--at", AT, "stage", "built", "--item", "intrada#2806"]);
+    assert_quiet_success(&sandbox.osti_in(&inside, &stage, "", &[])?);
+    let outbox = worktree.join(".ostinato/outbox.jsonl");
+    assert!(outbox.exists());
+    picked_attempt_2(&sandbox)?;
+    // The loop names the subfolder; the outbox is in the marked folder
+    // above it, where the session wrote it.
+    let cwd = inside.to_string_lossy().into_owned();
+    let out = sandbox.write(&[
+        "--no-note",
+        "attempt-ended",
+        "--item",
+        "intrada#2806",
+        "--outcome",
+        "draft",
+        "--attempt",
+        "2",
+        "--no-price",
+        "--cwd",
+        &cwd,
+    ])?;
+    assert_quiet_success(&out);
+    assert!(!outbox.exists());
+    let names: Vec<_> = read(&sandbox.record())?
+        .lines
+        .iter()
+        .map(|line| line.event.name())
+        .collect();
+    assert_eq!(names, ["picked", "stage", "attempt_ended"]);
+    Ok(())
+}
+
+#[test]
+fn a_marker_search_that_cannot_finish_writes_to_the_record_unless_in_a_loop() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    // A repository whose .claude folder cannot be looked into, so the
+    // search for the marker inside it fails.
+    let repo = sandbox.root.join("repo");
+    std::fs::create_dir_all(repo.join(".git"))?;
+    std::fs::create_dir_all(repo.join(".claude"))?;
+    std::fs::set_permissions(repo.join(".claude"), std::fs::Permissions::from_mode(0o000))?;
+    let mut stage = PROJECT.to_vec();
+    stage.extend(["stage", "built", "--item", "intrada#2806"]);
+    let outside_a_loop = sandbox.osti_in(&repo, &stage, "", &[]);
+    let in_a_loop = sandbox.osti_in(&repo, &stage, "", &[("OSTINATO_RUN", "r-session")]);
+    std::fs::set_permissions(repo.join(".claude"), std::fs::Permissions::from_mode(0o755))?;
+    assert_quiet_success(&outside_a_loop?);
+    assert_eq!(read(&sandbox.record())?.lines.len(), 1);
+    assert_refused(&in_a_loop?, "could not look for the Ostinato marker");
+    assert_eq!(read(&sandbox.record())?.lines.len(), 1);
     Ok(())
 }

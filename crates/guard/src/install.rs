@@ -69,6 +69,18 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
     set_identity_hook(&mut settings, start.as_deref()).map_err(|why| settings_err(&file, why))?;
     add_sandbox(&mut settings, &checkout).map_err(|why| settings_err(&file, why))?;
 
+    // The exclude goes first, so a session never starts in a worktree
+    // whose settings are in place but whose outbox would show to git.
+    let git_dir = match &checkout {
+        Checkout::NoRepository => None,
+        Checkout::Plain(_) => Some(worktree.join(".git")),
+        Checkout::Linked { common, .. } => Some(common.clone()),
+    };
+    if let Some(git_dir) = git_dir {
+        exclude_outbox(&git_dir.join("info/exclude"))
+            .map_err(|(path, why)| settings_err(&path, why))?;
+    }
+
     let folder = target.parent().unwrap_or(&dir);
     fs::create_dir_all(folder).map_err(|err| settings_err(folder, err.to_string()))?;
     let mut text = serde_json::to_string_pretty(&settings)
@@ -84,6 +96,46 @@ pub fn install(worktree: &Path, osti: &Path, agent: &Agent) -> Result<PathBuf, G
     }
     fs::rename(&partial, &target).map_err(|err| settings_err(&target, err.to_string()))?;
     Ok(file)
+}
+
+/// The line the install adds to the repository's git exclude, so a
+/// session's outbox (`ostinato_record::OUTBOX`, docs/record-format.md)
+/// never shows as a file to commit. crates/cli/tests/guard.rs checks the
+/// outbox sits in this folder, so the two cannot drift apart.
+pub const OUTBOX_EXCLUDE: &str = ".ostinato/";
+
+/// Adds [`OUTBOX_EXCLUDE`] to the exclude file at `exclude` unless a line
+/// already says it, keeping what the file held. A file that is a symbolic
+/// link or not a plain file is left alone and fails the install.
+fn exclude_outbox(exclude: &Path) -> Result<(), (PathBuf, String)> {
+    let fail = |why: String| (exclude.to_path_buf(), why);
+    let mut text = match fs::symlink_metadata(exclude) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(fail(
+                "is a symbolic link or not a plain file; left as it is".to_owned(),
+            ));
+        }
+        Ok(_) => fs::read_to_string(exclude).map_err(|err| fail(err.to_string()))?,
+        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(fail(err.to_string())),
+    };
+    if text.lines().any(|line| line.trim() == OUTBOX_EXCLUDE) {
+        return Ok(());
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(OUTBOX_EXCLUDE);
+    text.push('\n');
+    let Some(info) = exclude.parent() else {
+        return Err(fail("has no folder".to_owned()));
+    };
+    fs::create_dir_all(info).map_err(|err| (info.to_path_buf(), err.to_string()))?;
+    // Written beside the file, then renamed over it, as the settings are,
+    // so git never reads half a file.
+    let partial = info.join(".exclude.osti-partial");
+    fs::write(&partial, text).map_err(|err| (partial.clone(), err.to_string()))?;
+    fs::rename(&partial, exclude).map_err(|err| fail(err.to_string()))
 }
 
 /// The tools the guard's hook matches: the two that run a shell command.

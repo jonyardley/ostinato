@@ -1730,6 +1730,19 @@ session.
   `Edit` rules keep the session off its own settings, but code outside
   the session can still change them.
 
+### Why sessions get no records allowance
+
+`osti write` in a session cannot reach `~/.local/state/ostinato/records`,
+and the sandbox gives it no allowance there, not even for its own
+project's file. The sandbox has no append only allowance, so a session
+could rewrite earlier lines; and even a pure append could add an
+`attempt_ended` naming its own session at $0, which the spend cap takes as
+that session's latest cost. Instead the session hands its `stage`,
+`draft` and `parked` lines to an outbox in its worktree, which the
+sandbox already lets it write, and the loop drains them at
+`attempt_ended`, trusting nothing in them but those three events
+(docs/record-format.md, "The outbox").
+
 ### An option for Jon: blocking reads outside the worktree
 
 `permissions.blockReadsOutsideWorkingDirectories: true` would make the
