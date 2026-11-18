@@ -2659,3 +2659,100 @@ fn a_start_with_no_env_file_or_no_settings_exits_2() -> TestResult {
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+#[test]
+fn install_keeps_the_outbox_out_of_git_once() -> TestResult {
+    let dir = scratch("outbox-exclude")?;
+    git(&dir, &["init", "-q"])?;
+    let exclude = dir.join(".git/info/exclude");
+    std::fs::create_dir_all(dir.join(".git/info"))?;
+    std::fs::write(&exclude, "# mine\n*.log")?;
+    install_plain(&dir)?;
+    install_plain(&dir)?;
+    assert_eq!(
+        std::fs::read_to_string(&exclude)?,
+        "# mine\n*.log\n.ostinato/\n"
+    );
+    std::fs::create_dir_all(dir.join(".ostinato"))?;
+    std::fs::write(dir.join(".ostinato/outbox.jsonl"), "{}\n")?;
+    let mut command = Command::new("git");
+    command
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .current_dir(&dir);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    let status = command.output()?;
+    assert!(
+        !String::from_utf8_lossy(&status.stdout).contains(".ostinato"),
+        "{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_in_a_linked_worktree_excludes_the_outbox_in_the_common_git_dir() -> TestResult {
+    let dir = scratch("outbox-exclude-linked")?;
+    let main = dir.join("main");
+    std::fs::create_dir_all(&main)?;
+    git(&main, &["init", "-q"])?;
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "start",
+        ],
+    )?;
+    let wt = dir.join("wt");
+    git(
+        &main,
+        &["worktree", "add", "-q", &wt.to_string_lossy(), "-b", "wt"],
+    )?;
+    install_plain(&wt)?;
+    let exclude = std::fs::read_to_string(main.join(".git/info/exclude"))?;
+    assert!(
+        exclude.lines().any(|line| line == ".ostinato/"),
+        "{exclude}"
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_refuses_an_exclude_that_is_a_symbolic_link() -> TestResult {
+    let dir = scratch("outbox-exclude-link")?;
+    git(&dir, &["init", "-q"])?;
+    std::fs::create_dir_all(dir.join(".git/info"))?;
+    let elsewhere = dir.join("elsewhere");
+    std::fs::write(&elsewhere, "# not git's\n")?;
+    let exclude = dir.join(".git/info/exclude");
+    let _ = std::fs::remove_file(&exclude);
+    std::os::unix::fs::symlink(&elsewhere, &exclude)?;
+    let worktree = dir.to_string_lossy().into_owned();
+    let out = osti(
+        &["guard", "install", "--worktree", &worktree],
+        "",
+        &dir,
+        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+    )?;
+    assert_ne!(out.status.code(), Some(0));
+    assert_eq!(std::fs::read_to_string(&elsewhere)?, "# not git's\n");
+    assert!(
+        std::fs::symlink_metadata(&exclude)?
+            .file_type()
+            .is_symlink()
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}

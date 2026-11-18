@@ -1,6 +1,7 @@
 //! `osti write`: owned by lane A (record and write).
 //!
-//! Builds the line for the event, appends it to the project's record, then
+//! Builds the line for the event, appends it to the project's record (or,
+//! in a guarded session's worktree, to its outbox), then
 //! posts the issue note for the events that have one (picked, stage, draft,
 //! parked and attempt ended), unless `--no-note`. At `attempt_ended` it
 //! prices the sessions through `ostinato_price::price_session`, writing
@@ -62,12 +63,30 @@ pub fn run(args: &WriteArgs) -> CmdResult {
     // Checked here as well as in append, so a bad line is reported as such
     // before the note's text or issue is looked at.
     line.to_json()?;
-    let path = ostinato_record::record_path(&ostinato_record::records_dir()?, project)?;
+    let handed = matches!(
+        args.event,
+        WriteEvent::Stage { .. } | WriteEvent::Draft { .. } | WriteEvent::Parked { .. }
+    );
+    // Worked out even when the line goes to the outbox, so a bad project
+    // is refused there too.
+    let record = ostinato_record::record_path(&ostinato_record::records_dir()?, project)?;
+    let path = match session_worktree().filter(|_| handed) {
+        Some(worktree) => worktree.join(ostinato_record::OUTBOX),
+        None => record,
+    };
     let note = match note {
         Some(note) if !args.no_note => Some(note.prepare(project)?),
         _ => None,
     };
-    ostinato_record::append(&path, &line)?;
+    match &args.event {
+        WriteEvent::AttemptEnded { cwd: Some(cwd), .. } => {
+            let outbox = cwd.join(ostinato_record::OUTBOX);
+            for warning in ostinato_record::append_draining(&path, &outbox, &line)? {
+                say(&warning);
+            }
+        }
+        _ => ostinato_record::append(&path, &line)?,
+    }
     if let Some(why) = cost_left_out {
         say(&format!(
             "the attempt_ended line is written without cost_usd: {why}"
@@ -86,6 +105,19 @@ pub fn run(args: &WriteArgs) -> CmdResult {
         return Ok(ExitCode::from(NOTE_NOT_POSTED));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The worktree of the guarded session osti runs in, if any: the nearest
+/// folder from the current one up, short of the home folder, holding the
+/// session marker. A session's sandbox may not write the record, so its
+/// `stage`, `draft` and `parked` lines go to the outbox there, which the
+/// loop drains at `attempt_ended` (docs/record-format.md, "The outbox").
+fn session_worktree() -> Option<PathBuf> {
+    let here = std::env::current_dir().ok()?;
+    let home = ostinato_guard::home_folder();
+    ostinato_guard::marker_folders(&here, home.as_deref())
+        .find(|folder| std::fs::symlink_metadata(folder.join(ostinato_guard::MARKER)).is_ok())
+        .map(Path::to_path_buf)
 }
 
 /// One line on standard error, as main prints its errors. A standard error

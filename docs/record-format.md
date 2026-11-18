@@ -356,6 +356,41 @@ every line either way:
   write again, or the record gets the line twice. Exit 1 means nothing was
   written: the write was refused, or the record could not be written.
 
+## The outbox
+
+A guarded session's sandbox may not write the records folder, by design:
+the spend cap reads each session's latest cost from `attempt_ended` lines,
+so a session that could write the record could write itself a $0 attempt.
+So `osti write stage`, `draft` or `parked`, run in a worktree that holds
+the session marker (`.claude/ostinato-session`, found from the current
+folder upwards, short of the home folder), appends the line to
+`.ostinato/outbox.jsonl` in that worktree instead, then posts the issue
+note as usual. Every other event goes to the record as before.
+`osti guard install` adds `.ostinato/` to the repository's git exclude, so
+the outbox never shows as a file to commit.
+
+When the loop, outside the sandbox, runs `osti write attempt-ended ...
+--cwd WORKTREE`, osti drains `WORKTREE/.ostinato/outbox.jsonl` first: the
+handed lines, in their order, and then `attempt_ended`, go into the record
+in one write under its lock, and the outbox is removed. The session wrote
+every byte of the outbox, so the drain trusts none of it:
+
+- only `stage`, `draft` and `parked` lines are taken; any other event, an
+  `attempt_ended` above all, is dropped with a warning;
+- every priced field is dropped: `cost_usd`, `session_costs` and any extra
+  field whose name speaks of a cost, a price, dollars or spend;
+- `project` is dropped, and `run` and `attempt` are replaced with the
+  loop's, so a line can never land in another run or attempt;
+- an outbox that is a symbolic link, sits in a `.ostinato` that is one, is
+  not a plain file, has another hard link, or holds more than 64 KB is
+  left as it is and nothing is drained;
+- a torn or malformed line is dropped with a warning.
+
+Each warning is one line on standard error. A drain problem never stops
+`attempt_ended` being written. With no `--cwd`, as when an attempt fails
+before its session starts, nothing is drained and the outbox stays. The
+handed lines reach the record when the attempt ends, not as they happen.
+
 ## The issue note
 
 `picked`, `stage`, `draft`, `parked` and `attempt-ended` also post a note
