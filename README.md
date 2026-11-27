@@ -28,10 +28,11 @@ Today you merge every pull request yourself.
 | The run record: `osti write` adds a line and posts the issue note, `osti check` checks the file | Works |
 | `osti price`: one session at API prices, subagents included | Works |
 | The guard and the sandbox, set up by `osti guard install` | Works |
-| Sandboxed sessions reaching GitHub as the agent: `osti guard sandbox-settings`, `osti guard probe` | Planned, [#60](https://github.com/jonyardley/ostinato/issues/60) |
+| Sandboxed sessions reaching GitHub as the agent: `osti guard sandbox-settings`, `osti guard probe` | Works, see [docs/guards.md](docs/guards.md) |
 | `osti project check`: reads and checks a project's `ostinato/` folder | Planned, [#63](https://github.com/jonyardley/ostinato/issues/63) |
 | `osti loop`: the worktree, the sessions, the limits, parking | Planned, [#64](https://github.com/jonyardley/ostinato/issues/64) |
 | The ready rules and the builder, reviewer and QA prompts | Planned, [#65](https://github.com/jonyardley/ostinato/issues/65) |
+| A test for each "Done looks like" line, or QA fails the pull request | Planned, [#70](https://github.com/jonyardley/ostinato/issues/70) |
 | Two fix rounds, then a fresh session, then a park | Planned, [#71](https://github.com/jonyardley/ostinato/issues/71) |
 | The retro after every issue | Planned, [#72](https://github.com/jonyardley/ostinato/issues/72) |
 | The design step: a chosen mockup for a screen issue | Planned, [#73](https://github.com/jonyardley/ostinato/issues/73) |
@@ -130,7 +131,8 @@ flowchart LR
     qa("QA<br/><small>runs the real thing</small>")
     retro("Retro<br/><small>sorts the lessons</small>")
     pr("Draft pull request")
-    pm --> design --> lead --> builder
+    pm --> lead --> builder
+    pm -.->|screen issues| design --> lead
     builder --> rev & qa
     rev & qa -.->|findings| builder
     rev & qa --> retro --> pr
@@ -138,7 +140,7 @@ flowchart LR
     retro -.->|loop lessons| rules[("Ostinato's rules")]
     classDef you fill:#fff7e6,stroke:#f5c46b,color:#5b3a00
     classDef ost fill:#eef2ff,stroke:#c7d2fe,color:#1e1b4b
-    classDef prog fill:#e7eefc,stroke:#7d95d8,color:#14213d
+    classDef prog fill:#bccbf2,stroke:#4f6bc4,color:#14213d
     classDef out fill:#e8f7ee,stroke:#86d1a3,color:#0f3d24
     class pm,design you
     class lead prog
@@ -199,7 +201,8 @@ corrections from you, a lower cost per merge.
 ## When it stops
 
 A session parks when it needs something only you have (a key, a sign-in,
-a device), when the plan does not say, or when it is stuck twice. The
+a device), when the plan does not say, when it is stuck twice, or when
+it meets a permission prompt. The
 issue gets the needs-owner label and one plain question, and the loop
 takes the next ready issue. Answer, add the ready label again, and the
 loop picks it back up.
@@ -244,9 +247,9 @@ The loop itself never merges. [docs/loop.md](docs/loop.md), Risk, has the
 design for letting GitHub merge a pull request that passes a risk check.
 
 The run record is one file per project on your Mac, never in a repo
-([docs/record-format.md](docs/record-format.md)). Only the loop writes
-it: a session's lines wait in an outbox in its worktree until the attempt
-ends. Each step of an attempt also posts a short note on the issue.
+([docs/record-format.md](docs/record-format.md)). A sandboxed session
+cannot write it, so its stage, draft and parked lines wait in an outbox in
+its worktree until the loop adds them as the attempt ends. Each step of an attempt also posts a short note on the issue.
 
 ## What it costs
 
@@ -283,7 +286,7 @@ A project supplies one folder, `ostinato/`, at its root.
 | `osti price` | Prices one Claude Code session at API prices, subagents included | Works |
 | `osti write` | Adds a line to the run record and posts the issue note; for loop authors | Works |
 | `osti guard` | The hook each session runs before a command; `osti guard install` sets it up ([docs/guards.md](docs/guards.md)) | Works |
-| `osti guard sandbox-settings`, `osti guard probe` | The settings a loop starts a session with, and a check that a session reaches GitHub as the agent | Planned, [#60](https://github.com/jonyardley/ostinato/issues/60) |
+| `osti guard sandbox-settings`, `osti guard probe` | Prints the settings a loop starts each session with, and checks before a run that a session started with them reaches GitHub as the agent ([docs/guards.md](docs/guards.md)) | Works |
 | `osti project check` | Checks a project's `ostinato/` folder, in its own CI | Planned, [#63](https://github.com/jonyardley/ostinato/issues/63) |
 | `osti report` | The weekly trends across the run records | Planned, [#4](https://github.com/jonyardley/ostinato/issues/4) |
 

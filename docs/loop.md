@@ -250,10 +250,12 @@ session cannot change its own rules. The guard does not read it: a value it
 needs, such as the ready label's name, reaches it through the session
 marker written at install, as docs/project-file.md, Read from main, says.
 
-Lane 1 (#60) makes sandboxed sessions reach GitHub again on Claude Code
+Lane 1 (#60) made sandboxed sessions reach GitHub again on Claude Code
 2.1.328: `osti guard sandbox-settings` prints the `--settings` value the
-loop starts each session with, and `osti guard probe` checks at the start
-of a run that a session answers to the agent.
+loop will start each session with, and `osti guard probe` checks that a
+session started with that value answers to the agent. The loop will run
+the probe at the start of each run and stop if it fails. docs/guards.md,
+Starting a session, has both.
 
 ## Known limits
 
