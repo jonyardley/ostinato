@@ -15,29 +15,44 @@ below is not built yet and links to the issue that will build it.
 ## One issue's path
 
 ```mermaid
+%%{init: {"theme":"base","flowchart":{"curve":"basis","nodeSpacing":28,"rankSpacing":38,"padding":14},"themeVariables":{"fontFamily":"-apple-system, Segoe UI, Helvetica, Arial, sans-serif","fontSize":"14px","lineColor":"#8a94a6","primaryColor":"#eef2ff","primaryBorderColor":"#c7d2fe","primaryTextColor":"#1f2937","clusterBkg":"#f8fafc","clusterBorder":"#e2e8f0","edgeLabelBackground":"#ffffff"}}}%%
 flowchart TD
-    plan["Owner approves a plan<br/>(Done looks like, Files, Tests)"]
-    design{"Changes a screen?"}
-    mock["Design step: owner picks<br/>one of two or three mockups"]
-    ready["Owner adds the ready label"]
-    pick["osti picks the issue"]
-    build["Builder session in its own<br/>worktree, guard installed"]
-    check["Reviewer and QA,<br/>side by side"]
-    fix{"Findings?"}
-    rounds{"Two fix rounds and a<br/>fresh session used?"}
-    retro["Retro sorts the lessons"]
-    draft["Draft pull request,<br/>CI green"]
-    park["Park: needs-owner label<br/>and one question"]
-    next["Next ready issue"]
+    subgraph you["You"]
+        direction TB
+        plan("Approve the plan")
+        design("Pick a mockup<br/><small>screen changes only</small>")
+        ready("Add the ready label")
+        plan --> design --> ready
+    end
+    subgraph loop["The loop, one issue at a time"]
+        direction TB
+        build("Build in its own worktree")
+        check("Reviewer and QA, side by side")
+        fix{{"Findings?"}}
+        rounds("Fix round<br/><small>two, then a fresh session</small>")
+        retro("Retro")
+        build --> check --> fix
+        fix -->|yes| rounds --> check
+        fix -->|no| retro
+    end
+    draft("Draft pull request,<br/>CI green")
+    park("Parked with<br/>one question")
+    next("Next ready issue")
+    ready --> build
+    retro --> draft --> next
+    rounds -. still failing .-> park --> next
+    park -. you answer and<br/>add ready again .-> ready
 
-    plan --> design
-    design -->|yes| mock --> ready
-    design -->|no| ready
-    ready --> pick --> build --> check --> fix
-    fix -->|none| retro --> draft --> next
-    fix -->|some| rounds
-    rounds -->|no| build
-    rounds -->|yes| park --> next
+    classDef owner fill:#fff7e6,stroke:#f5c46b,color:#5b3a00
+    classDef step fill:#eef2ff,stroke:#c7d2fe,color:#1e1b4b
+    classDef good fill:#e8f7ee,stroke:#86d1a3,color:#0f3d24
+    classDef wait fill:#fdecee,stroke:#f2a7b0,color:#5c1420
+    class plan,design,ready owner
+    class build,check,fix,rounds,retro,next step
+    class draft good
+    class park wait
+    style you fill:#fffcf5,stroke:#f3dfb5
+    style loop fill:#f8f9ff,stroke:#dfe3fb
 ```
 
 A session also parks when it needs something only you have: a key, a
@@ -47,32 +62,44 @@ with every step and rule, is [docs/loop.md](docs/loop.md).
 ## What runs where
 
 ```mermaid
-flowchart LR
-    subgraph mac["Your Mac"]
-        loop["osti loop<br/>(planned)"]
-        subgraph sandbox["Claude Code sandbox, one per worktree"]
-            sessions["Builder, reviewer<br/>and QA sessions"]
-            guard["osti guard<br/>before every command"]
-            outbox[("Outbox in<br/>the worktree")]
-        end
-        record[("Run record<br/>~/.local/state/ostinato/records")]
-        readers["The Cockpit card, and planned:<br/>osti watch, osti report"]
-    end
+%%{init: {"theme":"base","flowchart":{"curve":"basis","nodeSpacing":34,"rankSpacing":48,"padding":14},"themeVariables":{"fontFamily":"Helvetica, Arial, sans-serif","fontSize":"14px","lineColor":"#8a94a6","primaryColor":"#eef2ff","primaryBorderColor":"#c7d2fe","primaryTextColor":"#1f2937","clusterBkg":"#f8fafc","clusterBorder":"#e2e8f0","edgeLabelBackground":"#ffffff"}}}%%
+flowchart TB
     subgraph gh["GitHub"]
-        issues["Issues and labels"]
-        prs["Draft pull requests"]
-        main["main, protected<br/>by a ruleset"]
+        direction LR
+        issues("Issues with<br/>the ready label")
+        prs("Draft pull requests")
+        main("main<br/><small>only you merge</small>")
+        prs -.-> main
     end
-
-    loop -->|starts| sessions
-    guard -. refuses merge, ready, push to main .- sessions
-    loop -->|reads ready issues| issues
+    subgraph mac["Your Mac"]
+        direction LR
+        loop("osti loop<br/><small>planned</small>")
+        subgraph sandbox["Sandbox, one per worktree"]
+            direction TB
+            sessions("Builder, reviewer, QA<br/><small>osti guard checks every command</small>")
+            outbox[("Outbox")]
+            sessions -->|osti write| outbox
+        end
+        record[("Run record")]
+        readers("Cockpit card<br/><small>osti watch, report: planned</small>")
+        loop -->|starts| sessions
+        outbox -.->|drained at the end| loop
+        loop -->|osti write| record --> readers
+    end
+    issues --> loop
     sessions -->|as ostinato-agent| prs
-    sessions -->|osti write| outbox
-    outbox -->|drained at attempt end| loop
-    loop -->|osti write| record
-    record --> readers
-    prs -. only you merge .-> main
+
+    classDef step fill:#eef2ff,stroke:#c7d2fe,color:#1e1b4b
+    classDef store fill:#f1f5f9,stroke:#cbd5e1,color:#0f172a
+    classDef hub fill:#fff7e6,stroke:#f5c46b,color:#5b3a00
+    classDef good fill:#e8f7ee,stroke:#86d1a3,color:#0f3d24
+    class loop,sessions,readers step
+    class outbox,record store
+    class issues,prs hub
+    class main good
+    style gh fill:#fffcf5,stroke:#f3dfb5
+    style mac fill:#f8fafc,stroke:#e2e8f0
+    style sandbox fill:#ffffff,stroke:#c7d2fe,stroke-dasharray:4 3
 ```
 
 The run record is one file per project on the machine, never in a repo
