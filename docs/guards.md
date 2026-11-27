@@ -510,6 +510,18 @@ Keeping the guard in place:
   `.claude` rule at the top of this list. Whether Claude Code reads a
   changed settings file in a session already running has not been
   checked; the guard refuses the change either way.
+- `osti guard probe` and `osti guard sandbox-settings` (see "Starting a
+  session" below), on every route `osti guard install` is refused on
+  above: osti by any path or name, `cargo run -- guard probe`, through a
+  wrapper, with a computed word before `probe` or `sandbox-settings`, and
+  `xargs` or `parallel` on a line naming guard and either word. They
+  start a session or shape the settings a loop starts one with, which is
+  for the loop and the owner, not a session. The guard keys on the word
+  after `guard`, so `echo probe`, `cargo test guard probe` and `git grep
+  probe` still run. This closes the easy route only: the guard does not
+  refuse running `claude` directly. A sandboxed command could not reach
+  Anthropic's API anyway, since its hosts are not on the sandbox's host
+  list.
 
 Keeping the agent's GitHub identity (see "The agent's identity"):
 
@@ -832,6 +844,62 @@ marker even where a project does not ignore them.
 The install must also be told who the sessions act as on GitHub, or told
 on purpose that there is no agent account; with neither, it writes nothing
 and fails. See the next section.
+
+### Starting a session
+
+    osti guard sandbox-settings --worktree PATH
+
+prints the whole `--settings` value a loop starts each session in an
+installed worktree with, as one line of compact JSON and a line break:
+`{"disableAllHooks":false,"sandbox":{...}}`. The `sandbox` block is the
+one in `PATH/.claude/settings.local.json`, with osti's own switches,
+`strictAllowlist: true` and every osti list entry forced over it, from
+the same constants and git file search the install uses, so a project's
+own extra entries are kept and nothing the install writes can be
+missing. The whole block has to be in the flag: with the strict host
+list, Claude Code counts host lists only from user, managed or flag
+settings, and a flag holding any sandbox list drops every sandbox list
+from the local settings (#53). A live probe with the whole block in the
+flag reached GitHub as the agent account (#60). The value is built in
+memory and written in one go. It fails, printing nothing, when the
+local settings are missing, unreadable, not a JSON object, hold no guard
+hook or no `sandbox` object, or have a block of the wrong shape; the
+message says to run `osti guard install` first.
+
+    osti guard probe --worktree PATH
+
+checks that start up works before a run. It needs the agent account
+settings the install reads (see the next section), and fails with
+`OSTINATO_AGENT=none`. It writes the `sandbox-settings` value to a
+temporary file outside the worktree, removed afterwards, and runs
+
+    claude -p <prompt> --setting-sources project,local --settings <file> \
+      --permission-mode auto --model haiku --output-format stream-json --verbose
+
+in the worktree, asking the session to run `gh api user --jq .login`
+once with the Bash tool. It reads the answer from that Bash call's tool
+result in the session's output, never from what the model says, and
+passes only when the first line is the agent account; then it prints one
+line naming the account. It fails, with the reason, when claude cannot
+be found, does not finish within 180 seconds (it is stopped, with
+whatever it started), exits non-zero, never runs the command, gets no
+result for it or an error, or answers as anyone else.
+`OSTINATO_PROBE_CLAUDE` names another program to run in place of
+`claude`, and `OSTINATO_PROBE_TIMEOUT_SECS` changes the wait; both are
+for the tests.
+
+A loop treats any non-zero exit from `sandbox-settings`, and empty
+output or output that is not one JSON object, as "do not start the
+session". Neither command runs inside the hook's panic catch, so a panic
+exits 101, which the same rule covers. A loop runs `osti guard probe` at
+the start of each run, and stops if it fails.
+
+The probe starts its session with `claude -p`, while the loop starts
+its sessions with `--bg`. That the two get the same settings is an
+assumption the live check compares, not something the probe shows.
+Relative sandbox entries such as `./.claude/settings.local.json` anchor
+at the session's working folder; that they still do when the block comes
+from a flag file outside the worktree is for the same live check.
 
 ## The agent's identity
 
@@ -1605,11 +1673,15 @@ session.
   that file (it sits outside the worktree), but anyone outside the
   session can.
 - So the loop's launch change is required, not optional: it must start
-  each session with
-  `--settings '{"disableAllHooks":false,"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"network":{"strictAllowlist":true}}}'`,
-  which outranks every project and local file. Without it, neither the
-  sandbox being on nor the strict host list is assured. That is the
-  loop's change, not this install's. `blockWritesOutsideWorkingDirectories`
+  each session with `--settings` holding the output of `osti guard
+  sandbox-settings --worktree PATH` (see "Starting a session"), which
+  outranks every project and local file. Without it, neither the sandbox
+  being on nor the strict host list is assured. A value holding only the
+  switches is not enough: once the flag holds any sandbox list, Claude
+  Code drops every sandbox list from the local settings, and with the
+  strict host list it counts no host list from local settings at all, so
+  the flag must carry the whole block (#53, #60). That is the loop's
+  change, not this install's. `blockWritesOutsideWorkingDirectories`
   needs no such help, since a `true` in any file applies.
 - WebFetch and WebSearch run outside the sandbox and ignore
   `allowedDomains`; they follow permission rules only. A session can
@@ -1832,9 +1904,10 @@ guard, and GitHub's rulesets, stop it.
   Writing a file outside the worktree normally needs a permission the
   session must ask for, and `blockWritesOutsideWorkingDirectories` now
   makes the file tools refuse it in every mode. The loop must close this
-  by starting each session with the `--settings` value in "The sandbox",
-  "What it does not block", which outranked the main checkout's file in
-  the check; it is required, not optional.
+  by starting each session with the output of `osti guard
+  sandbox-settings --worktree PATH` as its `--settings` value (see
+  "Starting a session", #53 and #60); a flag value outranked the main
+  checkout's file in the check, and it is required, not optional.
 - The hook runs osti by its full path, and nothing stops a session
   replacing the program at that path (`just install`, `cargo install`
   over an osti the hook names, or a copy into place), which would run in
