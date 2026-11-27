@@ -1,0 +1,22 @@
+# Decisions
+
+One row per decision about the loop, newest first, with the open ones after
+the 27 Nov rows that raised them. An open decision names its lean. docs/loop.md is the design these
+shape.
+
+| Date | Decision | Chosen | Turned down | Link |
+| --- | --- | --- | --- | --- |
+| 27 Nov 2026 | Where the loop runs | Revive Ostinato's loop, taken out of Intrada on 19 Nov, on handwritten-daily-notes | Claude's GitHub Action, Machinist | [hdn#12, decision 1](https://github.com/jonyardley/handwritten-daily-notes/issues/12#issuecomment-7217889981) |
+| 27 Nov 2026 | How the owner marks an issue ready | The ready label, added by the owner after the plan's last edit, on a plan with its sections | A board column, an approval reply | [hdn#12, decision 2](https://github.com/jonyardley/handwritten-daily-notes/issues/12#issuecomment-7217998051) |
+| 27 Nov 2026 | Which changes wait for the owner | A written risk policy about what a change does, checked by a reviewer that did not build it, enforced by a required check; unsure means wait; two weeks of marking first | A list of risky folders, the owner reviewing everything, Claude Approvals | [hdn#12, decision 3](https://github.com/jonyardley/handwritten-daily-notes/issues/12#issuecomment-7218089823) |
+| 27 Nov 2026 | How the loop improves itself | A retro per slice: product lessons in the project's docs in the same pull request, loop lessons as their own pull request; seen twice becomes a lint or test; a weekly tidy and report | The owner curating every lesson weekly, a loop that edits its own rules | [hdn#12, decision 4](https://github.com/jonyardley/handwritten-daily-notes/issues/12#issuecomment-7218120136) |
+| 27 Nov 2026 | What the loop does when it needs the owner | Park the issue with needs-owner and one question, carry on; a limit stops the whole run | Stopping everything until the owner answers, carrying on with a flagged best guess | [hdn#12, decision 5](https://github.com/jonyardley/handwritten-daily-notes/issues/12#issuecomment-7218272426) |
+| 27 Nov 2026 | What a project supplies | One `ostinato/` folder at its root (docs/project-file.md) | None recorded | [#61](https://github.com/jonyardley/ostinato/issues/61) |
+| 27 Nov 2026 | Where the loop reads the project's settings | From origin/main, never the worktree, so a session cannot change its own rules | None recorded | [#61](https://github.com/jonyardley/ostinato/issues/61) |
+| 27 Nov 2026 | Where the generic prompts and the interim shell loop live | Compiled into osti, so a project's files stay the same across the port to Rust | None recorded | [#61](https://github.com/jonyardley/ostinato/issues/61) |
+| Open | Shell first, then Rust | Open. Lean: revive the shell loop inside osti first, accepting about 1,600 lines phase 2 deletes | Rust first | [#61](https://github.com/jonyardley/ostinato/issues/61) |
+| Open | A separate Mac user for loop sessions | Open. The sandbox was chosen on 14 Nov 2026 and #18 is closed; raised again for handwriting data. Lean: keep the sandbox | A separate macOS user | [#18](https://github.com/jonyardley/ostinato/issues/18) |
+| Open | Who gives the risk verdict | Open. Lean: a GitHub Action with its own key, reading the policy from main | The loop posting a status under a second identity | [#61](https://github.com/jonyardley/ostinato/issues/61) |
+| Open | The merge exception to the global "never merge" rule | Open. Raised, not made; Jon's call. Nothing merges until then | None yet | [#61](https://github.com/jonyardley/ostinato/issues/61) |
+| 14 Nov 2026 | How loop sessions are kept from the owner's logins | Claude Code's sandbox | A separate macOS user | [docs/guards.md, The sandbox](guards.md#the-sandbox) |
+| 12 Nov 2026 | The loop's caps | 3 hours a session, 45 minutes of silence, 3 issues a run, $150 in 24 hours | None recorded | Intrada's crew loop spec, `git show 77c595a^:specs/crew-loop.md` in Intrada |
