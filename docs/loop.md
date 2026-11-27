@@ -1,8 +1,8 @@
 # The loop
 
 How Ostinato's loop builds a project's ready issues unattended. This is the
-design; lanes 3a and 3b build it, in Rust (epic #61). Until they do, `osti loop`
-says it is not built yet.
+design; lanes 3a, 3b and 3c build it, in Rust (epic #61). Until they do,
+`osti loop` says it is not built yet.
 
 The behaviour comes from Intrada's crew loop, which left Intrada on 19 Nov
 2026 (jonyardley/intrada#2909). Its spec is `specs/crew-loop.md` in Intrada
@@ -33,11 +33,11 @@ The loop is Rust from the start; no shell loop is revived.
 | Role | Who | Does |
 | --- | --- | --- |
 | PM and designer | The owner (Jon) | Writes or approves the plan, picks a mockup for a screen issue, adds the ready label |
-| Lead | osti itself, a program with fixed rules, not an agent | Picks the issue, makes the worktree, installs the guard, fills each role's brief, starts and watches the sessions, enforces the caps, parks, writes the record |
-| Builder | An agent, in its own session | Builds the plan in the worktree, a test per "Done looks like" line, opens the draft |
+| Lead | osti itself, a program with fixed rules, not an agent | Picks the issue, makes the worktree, installs the guard, fills each role's brief, starts and watches the sessions, enforces the caps, parks, opens the draft pull request as the agent, writes the record |
+| Builder | An agent, in its own session | Builds the plan in the worktree, a test per "Done looks like" line, ends with a hand-over note |
 | Reviewer | An agent, in its own session | Reads the diff for correctness; did not write it |
-| QA | An agent, in its own session | Runs the real thing and checks each "Done looks like" line, and a screen against its chosen mockup |
-| Retro | An agent, in its own session | Sorts the slice's lessons by kind (see Learning) |
+| QA | An agent, in its own session | Runs the real thing and checks each "Done looks like" line. Checking a screen against its chosen mockup is deferred to #73, until the first screen issue |
+| Retro | An agent, in its own session after the reviewer and QA | Sorts the slice's lessons by kind (see Learning) |
 | Docs tidy | A weekly session | Prunes stale lessons |
 | Reporter | `osti report` | The weekly trends from the run records (#4) |
 
@@ -54,47 +54,61 @@ One build at a time. For each issue:
 2. **Design.** An issue that changes a screen goes through the design step
    first (below).
 3. **Ready.** The owner adds the ready label (below).
-4. **Pick.** The loop picks the first qualifying issue, as the old loop did:
-   a worktree left by an earlier run whose issue is still open and not
-   parked comes first, then the ready queue.
+4. **Pick.** The loop picks the first qualifying issue from the ready
+   queue. Picking back up a worktree left by a stopped attempt is planned
+   (#94); until then the owner adds the ready label again.
 5. **Worktree and guard.** The loop makes the worktree, runs `osti guard
    install` with the agent's identity, and starts the builder's session
    in it with the builder's brief. No session handles two issues.
 6. **Build.** The builder writes a test for each "Done looks like" line,
    then the code, and runs the project's checks command.
-7. **Review and QA, side by side.** The reviewer and QA run at the same
-   time on the same commit.
-8. **Fix rounds.** Findings go back to the builder. Two fix rounds, then
-   one fresh session with the findings, then park.
-9. **Retro.** Lessons sorted by kind, in the same pull request or their own.
-10. **Draft.** The builder opens a draft pull request and waits for CI to be
+7. **Review, then QA.** The reviewer, then QA, one after the other on the
+   same commit, each a fresh session osti starts. Neither starts before the
+   builder's hand-over note exists.
+8. **Fix rounds.** After the builder's first attempt, up to two fix
+   rounds, each a fresh builder session given the plan, all the findings
+   and the current diff, never the old chat and never a resume. If the
+   reviewer, QA or CI still finds something after the second fix round,
+   the issue parks with `failed_rounds`.
+9. **Retro.** Its own fresh session, after the reviewer and QA and before
+   the draft, sorts the lessons by kind, in the same pull request or their
+   own.
+10. **Draft.** osti opens a draft pull request as the agent, with the
+    builder's hand-over note, and osti, never a session, waits for CI to be
     green on its last commit.
 11. **Merge.** Today nothing merges: the owner merges every pull request
-    until lane 14's risk check exists. See Risk.
+    until the risk check (#75) exists. See Risk.
 12. **Next.** The loop takes the next ready issue, inside the caps.
 
-Each step posts its note on the issue through `osti write`. A restart reads
-the last note and the worktree before doing anything, as the old loop did.
+Each step posts its note on the issue through `osti write`.
+
+A fix round never resumes a session. The live proof on 27 Nov 2026 showed
+that `claude --bg --resume` on a session still listed starts a copy whose
+transcript repeats the original, so pricing both counts that work twice.
 
 ## What each role is given
 
 Each role is a fresh session, given only what its job needs, as files. osti
 fills a fixed brief template for each role from the list below; no agent
-writes another's brief. Lane 3b builds the templates (#65), and lane 10 the
-fresh session (#71).
+writes another's brief. Lane 3a (#64) builds a minimal builder brief and
+the hand-over note ending with a lessons line, enough for the first real
+run (#92). Lane 3c (#93) then builds the reviewer and QA briefs and the
+note's full fields, and lane 10 the fix round's fresh session (#71).
 
 | Role | Given | Not given |
 | --- | --- | --- |
 | Builder | The plan, the project's `ostinato/brief.md` and its lessons docs, the files the plan names, the checks command | |
 | Reviewer | The diff, the plan, the builder's hand-over note | The builder's reasoning |
-| QA | The "Done looks like" lines, `ostinato/qa.md`, the running build, the chosen mockup | The diff |
-| Fresh session, after two fix rounds | The plan, all the findings, the current diff | The old chat |
+| QA | The "Done looks like" lines, `ostinato/qa.md`, the running build; the chosen mockup only once #73 is built, after the first screen issue | The diff |
+| Fix round, a fresh builder session each round | The plan, all the findings, the current diff | The old chat |
 | Retro | The plan, every round's findings, how the attempt ended | |
 
 The builder ends with a hand-over note: what it built, what it skipped and
-why. The reviewer reads that note in place of the builder's chat, so it
-judges the code as written. QA never sees the diff, so it tests what the
-thing does.
+why, where the logic lives, the riskiest spot, how to run it, and a lessons
+line. A builder that ends with no hand-over note parks with `no_draft`.
+The reviewer reads that note in place of the builder's chat, so it judges
+the code as written.
+QA never sees the diff, so it tests what the thing does.
 
 ## Ready
 
@@ -130,13 +144,18 @@ For an issue that changes a screen, during planning:
 4. QA checks the built screen against it.
 
 The old loop had a Mockup line with an approval date; the Design section
-replaces it. Lane 12 builds the check.
+replaces it. Lane 12 (#73) builds the check, deferred until the first
+screen issue (Jon, 27 Nov 2026). The Design section ready rule is lane
+3b's (#65).
 
 ## Risk
 
 Nothing merges today. Jon's global rules now allow GitHub to auto-merge a
 loop pull request whose required risk check passed; no session merges by
-hand. Lane 14 builds it, to this design (hdn#12, decision 3).
+hand. The check waits for real pull requests from the loop (Jon, 27 Nov
+2026); until then the owner merges every draft by hand. Lane 14 (#75) then
+builds it as a GitHub workflow and a prompt in the project, with no Rust
+in osti, to this design (hdn#12, decision 3).
 
 - **The policy.** A written risk policy, `ostinato/risk.md`, says which
   changes wait for the owner, by what a change does rather than which
@@ -157,9 +176,9 @@ hand. Lane 14 builds it, to this design (hdn#12, decision 3).
   calls.
 
 The old loop parked on a fixed list of sensitive paths, read by its park
-step. Lane 3b builds that park step in phase 1, and what it reads until the
-risk check exists is still to settle in that lane. Once lane 14 builds the
-check, the policy decides what waits.
+step. This loop has no such park: nothing merges alone, so the owner sees
+every change until the risk check exists (Jon, 27 Nov 2026). Once lane 14
+builds the check, the policy decides what waits.
 
 ## Learning
 
@@ -176,7 +195,9 @@ From hdn#12, decision 4:
   corrections from the owner, a lower cost per merge.
 
 The old loop posted lessons as a comment and folded them in monthly. Lane
-11 builds the split.
+11 (#72) builds the split, from the start (Jon, 27 Nov 2026); the
+builder-only run before it (#92) ends its hand-over note with a lessons
+line.
 
 ## Stopping
 
@@ -224,17 +245,17 @@ The old loop's codes:
 | Waiting on nothing named, or on something the loop does not know | `waiting` |
 | A session that failed with an error | `session_failed` |
 | Working with no process behind it | `no_process` |
-| A turn that ended with no draft and no park note | `no_draft` |
+| A turn that ended with no draft and no park note, or a builder that ended with no hand-over note | `no_draft` |
 | The worktree could not be made | `no_worktree` |
 | A question, or a plan choice the owner has not made | `needs_decision` |
-| A second failed review, QA or CI round | `failed_rounds` |
+| Findings from the reviewer, QA or CI after the second fix round | `failed_rounds` |
 
 `waiting` and `session_failed` are not yet in docs/record-format.md's list;
-the lane that first writes them adds them there. The old loop also parked
-with `silence`, `time_cap` and `sensitive_diff`, which stay in that list.
-How this loop uses them follows from the two open points above: the limits
-that now stop the run, and the park step before the risk check. A run
-stopped by a limit says why on `run_ended` (`--field stopped=spend_cap`,
+lane 3a (#64) adds them there. The old loop also parked with `silence`,
+`time_cap` and `sensitive_diff`, which stay in that list. This loop writes
+no `sensitive_diff` park, since nothing merges alone; how it uses the other
+two follows from the open point above, the limits that now stop the run. A
+run stopped by a limit says why on `run_ended` (`--field stopped=spend_cap`,
 for example).
 
 ## Identity and the sandbox
@@ -262,7 +283,8 @@ Starting a session, has both.
 - **The merge exception.** Jon's global rules allow GitHub to auto-merge a
   loop pull request whose required risk check passed: from the first run on
   handwritten-daily-notes, after two weeks of marking on any other project.
-  No session merges by hand. Lane 14 builds it.
+  No session merges by hand. Lane 14 (#75) builds it once real pull
+  requests exist.
 - **One build at a time.** No parallel issues.
 - **The Mac must be awake.** The loop keeps it awake while it runs; it does
   not start itself.
