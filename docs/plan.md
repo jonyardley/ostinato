@@ -49,25 +49,26 @@ added lines with tests.
 | 0. Loop foundation (#62) | The three docs, ownership rows, stubs for `osti loop`, `osti project check`, `osti guard sandbox-settings` and `osti guard probe` | 600 | Nothing |
 | 1. GitHub from the sandbox (#60, with #53) | `osti guard sandbox-settings` and `osti guard probe` | 250 | Nothing |
 | 2. Project file | crates/project: read and check `ostinato/` from main, `osti project check`, the version range | 500 | 0 |
-| 3a. Shell loop, core | The old loop's shell in `loop/`, Intrada's parts taken out, settings read through osti, embedded in osti, its self-tests in `just check` | 800 | 1, 2 |
-| 3b. Shell loop, pick and park | Picking, parking, the ready rules, the generic brief, reviewer and QA prompts | 800 | 3a |
+| 3a. Run in Rust | `osti loop` for one named issue: the worktree, the guard install and the sandbox value, start and watch the session, the caps, park, stop, the record lines. Replaces the old lane 8 | 800 | 1, 2 |
+| 3b. Pick in Rust | The ready rules and trusted reads from main, the generic brief, reviewer and QA prompts compiled into osti. Replaces the old lane 7 | 800 | 3a |
 | 4. The project's setup | An issue in handwritten-daily-notes, built there: its `ostinato/` folder, labels, agent access, Keychain item, ruleset | The project's | 2 |
 | 5. First real run | A real attempt that drafts or parks, with a record `osti check` passes and a cost | Live check | 3b, 4 |
 | 6. Spend | `osti spend --hours 24` from the record (#33) | 250 | 5 |
-| 7. Pick in Rust | The ready rules and trusted reads (#33) | 700 | 6 |
-| 8. Run in Rust | Start, watch, caps, park, stop; replaces and deletes the shell loop (#33) | 800 | 7 |
-| 9. A test per done line | QA fails a pull request without one | 200 | 8 |
-| 10. Fix rounds, fresh session | Two rounds, a fresh session, then park | 400 | 8 |
-| 11. Retro split | Product lessons in the same pull request, loop lessons as their own | 300 | 8 |
-| 12. Design step | A Design section for screen issues; QA checks against the mockup | 250 | 8 |
-| 13. Keep going | The next ready issue after each draft, inside the caps | 200 | 8 |
-| 14. Risk check | The independent risk reviewer, the required check, two weeks of marking | 600 | 11, Jon's open decisions |
+| 7. Pick in Rust | Folded into 3b | None | None |
+| 8. Run in Rust | Folded into 3a | None | None |
+| 9. A test per done line | QA fails a pull request without one | 200 | 5 |
+| 10. Fix rounds, fresh session | Two rounds, a fresh session, then park | 400 | 5 |
+| 11. Retro split | Product lessons in the same pull request, loop lessons as their own | 300 | 5 |
+| 12. Design step | A Design section for screen issues; QA checks against the mockup | 250 | 5 |
+| 13. Keep going | The next ready issue after each draft, inside the caps | 200 | 5 |
+| 14. Risk check | The independent risk reviewer, the required check, two weeks of marking (none on handwritten-daily-notes, two weeks on any other project) | 600 | 11 |
 | 15. Ready label guard (#56) | The label's name from the session marker | 150 | 2 |
 | 16. Weekly report (#4) and docs tidy | `osti report` and a weekly tidy session | 800, split | About 20 real attempts |
 
-Phase 1 is lanes 0 to 5, phase 2 (#33) lanes 6 to 8 with no change to a
-project's files, and phase 3 (#26, Ostinato's own issues through the loop)
-the rest. Lanes 1, 3a, 3b, 14 and 15 get the second reviewer.
+Phase 1 is lanes 0 to 5, built in Rust from the start (Jon chose Rust
+first on 27 Nov 2026, so no shell loop is revived), phase 2 (#33) lane 6,
+and phase 3 (#26, Ostinato's own issues through the loop) the rest. Lanes
+1, 3a, 3b, 14 and 15 get the second reviewer.
 
 ## Identity work
 
@@ -79,7 +80,7 @@ backstop (#11). The real lock sits on GitHub's side and on the machine.
 | --- | --- | --- |
 | #11 | Loop sessions act through a GitHub identity (the machine account ostinato-agent) that can push branches, open draft pull requests and comment, but cannot merge | Closed |
 | #16 | `osti guard install` hands a session that identity and nothing else does | Closed |
-| #18 | Loops run as a separate Mac user with no access to Jon's logins | Closed; Jon chose the sandbox on 14 Nov 2026. Raised again by epic #61 as an open decision (docs/decisions.md) |
+| #18 | Loops run as a separate Mac user with no access to Jon's logins | Closed; Jon chose the sandbox on 14 Nov 2026. Raised again by epic #61; Jon kept the sandbox on 27 Nov 2026 (docs/decisions.md) |
 | #19 | Closed the gaps the review of #17 found | Done |
 
 ## Who owns which files
@@ -96,10 +97,10 @@ folded in. CLAUDE.md carries the same map.
 | crates/guard, crates/cli/src/cmd/guard.rs, crates/cli/tests/guard.rs, docs/guards.md | C. Guards; loop lanes 1 (#60) and 15 (#56) also edit them | The hook a session runs before each command |
 | crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | F. Weekly report | Stub until phase 3 |
 | docs/loop.md, docs/project-file.md, docs/decisions.md | 0. Foundation | The loop's design, the project's interface and the decisions |
-| loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b, then 7 and 8 | The loop: the shell loop first, then Rust |
+| crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b | The loop, in Rust |
 | crates/project, crates/cli/src/cmd/project.rs, crates/cli/tests/project.rs | Loop lane 2 | Reading and checking a project's `ostinato/` folder |
 | crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Loop lane 6 | `osti spend`, read from the record through crates/record |
-| crates/project after lane 2 merges, or a new crate lane 7 names in its pull request | Loop lane 7 | The ready rules and trusted reads that `osti loop` picks with |
+| crates/project after lane 2 merges, or crates/loop | Loop lane 3b | The ready rules and trusted reads that `osti loop` picks with |
 | crates/repo-tools | 0. Foundation | The repo's own safety checks: the PR description check, the `gh pr ready` hook and the lint escape check |
 | Cargo.lock | Shared, written only by cargo | Every dependency's exact version |
 

@@ -1,6 +1,5 @@
-//! `osti loop` and `osti loop stop`: owned by lanes 3a and 3b (the shell
-//! loop), then lane 8 (run in Rust). A stub until then; docs/loop.md is the
-//! design.
+//! `osti loop` and `osti loop stop`: owned by lanes 3a and 3b, in Rust. A
+//! stub until then; docs/loop.md is the design.
 
 use super::CmdResult;
 use crate::{LoopAction, LoopArgs};

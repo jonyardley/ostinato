@@ -108,11 +108,10 @@ rules. A value the guard needs during a session, such as the ready label's
 name (#56), is written into the session marker at install, which the
 session may not edit.
 
-## Stable across the port
+## Stable across versions
 
-The generic brief, the reviewer and QA prompts and the interim shell loop
-are compiled into osti. So the project's command and its files stay the
-same when the shell loop becomes Rust (phase 2 of #61).
+The generic brief and the reviewer and QA prompts are compiled into osti.
+So the project's command and its files stay the same as osti changes.
 
 ## osti project check
 

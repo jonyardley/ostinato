@@ -1,7 +1,7 @@
 # The loop
 
 How Ostinato's loop builds a project's ready issues unattended. This is the
-design; lanes 3a, 3b and 8 build it (epic #61). Until they do, `osti loop`
+design; lanes 3a and 3b build it, in Rust (epic #61). Until they do, `osti loop`
 says it is not built yet.
 
 The behaviour comes from Intrada's crew loop, which left Intrada on 19 Nov
@@ -26,7 +26,7 @@ note on the issue.
 
 How the loop works lives here. A project supplies only its settings: one
 folder, `ostinato/`, at its root. docs/project-file.md is that interface.
-The project's files stay the same when the loop moves from shell to Rust.
+The loop is Rust from the start; no shell loop is revived.
 
 ## The roles
 
@@ -65,8 +65,8 @@ One build at a time. For each issue:
 9. **Retro.** Lessons sorted by kind, in the same pull request or their own.
 10. **Draft.** The builder opens a draft pull request and waits for CI to be
     green on its last commit.
-11. **Merge.** Today nothing merges: the owner merges every pull request.
-    See Risk for what would change that.
+11. **Merge.** Today nothing merges: the owner merges every pull request
+    until lane 14's risk check exists. See Risk.
 12. **Next.** The loop takes the next ready issue, inside the caps.
 
 Each step posts its note on the issue through `osti write`. A restart reads
@@ -110,26 +110,30 @@ replaces it. Lane 12 builds the check.
 
 ## Risk
 
-Nothing merges today. Jon's global rules say an agent never merges, and
-that stays until Jon writes an exception (open, below). What follows is
-the design for when he does (hdn#12, decision 3).
+Nothing merges today. Jon's global rules now allow GitHub to auto-merge a
+loop pull request whose required risk check passed; no session merges by
+hand. Lane 14 builds it, to this design (hdn#12, decision 3).
 
 - **The policy.** A written risk policy, `ostinato/risk.md`, says which
   changes wait for the owner, by what a change does rather than which
   folder it sits in. docs/project-file.md has the format.
 - **An independent reviewer.** A reviewer that did not build the change
   reads the pull request against the policy, reading the policy from main.
+  It runs as a GitHub Action on Jon's subscription, through a
+  `claude setup-token` token stored as a repository secret, with no API key.
 - **A required check.** GitHub enforces its verdict as a required status
   check, so a change that waits cannot merge.
 - **Unsure means wait.** A reviewer that cannot tell gives "wait".
 - **Owner-only policy changes.** Any change to `ostinato/` waits for the
   owner, whatever the policy says.
-- **Two weeks of marking.** For the first two weeks nothing merges alone:
+- **Two weeks of marking.** None on handwritten-daily-notes, a test
+  project: it auto-merges from the first run and Jon tunes the policy as it
+  goes. On any other project, for the first two weeks nothing merges alone:
   the reviewer marks what it would have merged, and the owner checks its
   calls.
 
 The old loop parked on a fixed list of sensitive paths, read by its park
-step. Lane 3b ports that park step in phase 1, and what it reads until the
+step. Lane 3b builds that park step in phase 1, and what it reads until the
 risk check exists is still to settle in that lane. Once lane 14 builds the
 check, the policy decides what waits.
 
@@ -178,7 +182,7 @@ read, or an attempt osti could not price, counts as past the spend limit.
 This differs from the old loop, which parked an issue that hit the session
 or silence limit and went on to the next. Here those stop the run too, as
 decision 5 says. Whether the issue is also parked, and with which code, is
-open for lanes 3a and 8.
+open for lane 3a.
 
 ### Park reason codes
 
@@ -227,19 +231,12 @@ Lane 1 (#60) makes sandboxed sessions reach GitHub again on Claude Code
 loop starts each session with, and `osti guard probe` checks at the start
 of a run that a session answers to the agent.
 
-## Known limits and open decisions
+## Known limits
 
-- **Shell first, then Rust.** Phase 1 copies the old loop's shell into
-  `loop/` inside osti and phase 2 ports it to Rust, about 1,600 lines
-  written to be deleted. Lean: yes, as the handover asks. Jon's call.
-- **A separate Mac user.** Jon chose the sandbox over a separate macOS user
-  on 14 Nov 2026 and #18 is closed. The handwritten-daily-notes exploration
-  raised it again for handwriting data. Lean: keep the sandbox. Jon's call.
-- **Who gives the risk verdict.** A GitHub Action with its own key, or the
-  loop posting a status under a second identity the builder cannot use.
-  Lean: the Action, reading the policy from main. Jon's call.
-- **The merge exception.** Auto-merge needs a written exception to Jon's
-  global "never merge" rule. Raised here, not made; Jon's call.
+- **The merge exception.** Jon's global rules allow GitHub to auto-merge a
+  loop pull request whose required risk check passed: from the first run on
+  handwritten-daily-notes, after two weeks of marking on any other project.
+  No session merges by hand. Lane 14 builds it.
 - **One build at a time.** No parallel issues.
 - **The Mac must be awake.** The loop keeps it awake while it runs; it does
   not start itself.

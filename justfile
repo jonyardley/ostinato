@@ -10,7 +10,7 @@ default:
 # Everything a pull request must pass: format, lints, tests, licences and
 # advisories, secrets in the whole history, no lint escapes, and no .jsonl
 # outside fixtures/.
-check: fmt clippy test loop-test lints deny secrets jsonl
+check: fmt clippy test lints deny secrets jsonl
 
 # The one command a builder runs before review starts. `just check` already
 # is it, so this is an alias.
@@ -18,7 +18,7 @@ alias pre-review := check
 
 # What the pre-commit hook runs: the same, except the secret scan looks only
 # at what is staged and cargo deny skips advisories when offline.
-pre-commit: fmt clippy test loop-test lints deny-local secrets-staged jsonl
+pre-commit: fmt clippy test lints deny-local secrets-staged jsonl
 
 # Formatting, checked not applied. `cargo fmt` applies it.
 fmt:
@@ -33,17 +33,6 @@ clippy:
 # wrapper script), and the lint escape check, all in crates/repo-tools.
 test:
     cargo test --workspace --locked
-
-# The shell loop's self-tests, every loop/tests/*.sh; passes when there are
-# none yet.
-loop-test:
-    #!/bin/sh
-    set -eu
-    for test in loop/tests/*.sh; do
-      [ -e "$test" ] || continue
-      echo "loop-test: $test" >&2
-      sh "$test"
-    done
 
 # No allow or expect lint attributes, and every crate takes the workspace
 # lints.
