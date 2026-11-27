@@ -231,6 +231,11 @@ Lane 1 (#60) makes sandboxed sessions reach GitHub again on Claude Code
 loop starts each session with, and `osti guard probe` checks at the start
 of a run that a session answers to the agent.
 
+The loop runs `osti guard probe` once at the start of each run and stops
+the run if it fails. Before each session it runs `osti guard
+sandbox-settings`, and does not start the session on a non-zero exit, on
+empty output, or on output that is not one JSON object (#82).
+
 ## Known limits
 
 - **The merge exception.** Jon's global rules allow GitHub to auto-merge a
