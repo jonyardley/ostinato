@@ -93,11 +93,13 @@ folded in. CLAUDE.md carries the same map.
 | crates/cli/src/main.rs, crates/cli/src/cmd/mod.rs, crates/cli/Cargo.toml, crates/cli/tests/entry.rs | 0. Foundation | Argument parsing and the list of commands, all wired to stubs, and their tests; lanes never edit them |
 | crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | A. Record and write | Types, reading and writing lines, checking a record, posting the issue note |
 | crates/price, crates/cli/src/cmd/price.rs, crates/cli/tests/price.rs, fixtures/transcripts | B. Pricing | Pricing one session from its chat log, subagents included |
-| crates/guard, crates/cli/src/cmd/guard.rs, crates/cli/tests/guard.rs, docs/guards.md | C. Guards | The hook a session runs before each command |
+| crates/guard, crates/cli/src/cmd/guard.rs, crates/cli/tests/guard.rs, docs/guards.md | C. Guards; loop lanes 1 (#60) and 15 (#56) also edit them | The hook a session runs before each command |
 | crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | F. Weekly report | Stub until phase 3 |
 | docs/loop.md, docs/project-file.md, docs/decisions.md | 0. Foundation | The loop's design, the project's interface and the decisions |
-| loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b, then 8 | The loop: the shell loop first, then Rust |
+| loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b, then 7 and 8 | The loop: the shell loop first, then Rust |
 | crates/project, crates/cli/src/cmd/project.rs, crates/cli/tests/project.rs | Loop lane 2 | Reading and checking a project's `ostinato/` folder |
+| crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Loop lane 6 | `osti spend`, read from the record through crates/record |
+| crates/project after lane 2 merges, or a new crate lane 7 names in its pull request | Loop lane 7 | The ready rules and trusted reads that `osti loop` picks with |
 | crates/repo-tools | 0. Foundation | The repo's own safety checks: the PR description check, the `gh pr ready` hook and the lint escape check |
 | Cargo.lock | Shared, written only by cargo | Every dependency's exact version |
 

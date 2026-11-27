@@ -23,7 +23,7 @@ keeps `.ostinato/` out of git for the outbox.
 The first version:
 
 ```toml
-osti = "0.2"
+osti = "0.1"
 project = "jonyardley/handwritten-daily-notes"
 owner = "jonyardley"
 agent = "ostinato-agent"
@@ -85,12 +85,14 @@ the list says. docs/loop.md, Risk, says how the policy is used.
 
 ## Pinning
 
-Ostinato tags releases from `v0.2.0` on. A project names the versions it
-works with in `osti = "..."`, and `osti loop` refuses to start when the
-installed osti is outside that range. Install a tagged osti with:
+Ostinato has no release tags yet. The first, `v0.1.0`, is cut when lane 5's
+first real run passes. A project names the versions it works with in
+`osti = "..."`, and `osti loop` refuses to start when the installed osti is
+outside that range. Install a tagged osti with the package name,
+`ostinato-cli`, which builds the `osti` command:
 
 ```sh
-cargo install --locked --git https://github.com/jonyardley/ostinato --tag v0.2.0 osti
+cargo install --locked --git https://github.com/jonyardley/ostinato --tag vX.Y.Z ostinato-cli
 ```
 
 ## Starting
@@ -100,7 +102,7 @@ wrap it. `osti loop stop` stops it once the current attempt ends.
 
 ## Read from main
 
-The loop and the guard read `ostinato/` from the default branch on GitHub
+The loop reads `ostinato/` from the default branch on GitHub
 (origin/main), never from the worktree, so a session cannot change its own
 rules. A value the guard needs during a session, such as the ready label's
 name (#56), is written into the session marker at install, which the

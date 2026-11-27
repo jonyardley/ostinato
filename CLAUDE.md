@@ -23,16 +23,21 @@ this file supersedes it. The Build order board
 | crates/cli/src/main.rs, crates/cli/src/cmd/mod.rs, crates/cli/Cargo.toml, crates/cli/tests/entry.rs | Foundation | Argument parsing and the commands, wired to stubs, and their tests; lanes never edit them |
 | crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | Lane A, record and write | The record format, reading and writing lines, the issue note |
 | crates/price, crates/cli/src/cmd/price.rs, crates/cli/tests/price.rs, fixtures/transcripts | Lane B, pricing | Pricing a session from its chat log, subagents included |
-| crates/guard, crates/cli/src/cmd/guard.rs, crates/cli/tests/guard.rs, docs/guards.md | Lane C, guards | The hook a session runs before each command |
+| crates/guard, crates/cli/src/cmd/guard.rs, crates/cli/tests/guard.rs, docs/guards.md | Lane C, guards; loop lanes 1 (#60) and 15 (#56) also edit them | The hook a session runs before each command |
 | crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | Lane F, weekly report | Stub until phase 3 |
 | docs/loop.md, docs/project-file.md, docs/decisions.md | Foundation | The loop's design, the project's interface and the decisions |
-| loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b, then 8 | The loop: the shell loop first, then Rust |
+| loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b, then 7 and 8 | The loop: the shell loop first, then Rust |
 | crates/project, crates/cli/src/cmd/project.rs, crates/cli/tests/project.rs | Loop lane 2, project file | Reading and checking a project's `ostinato/` folder |
+| crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Loop lane 6, spend | `osti spend`, read from the record through crates/record |
+| crates/project after lane 2 merges, or a new crate lane 7 names in its pull request | Loop lane 7, pick in Rust | The ready rules and trusted reads that `osti loop` picks with |
 | Cargo.lock | Shared, written only by cargo | Every dependency's exact version |
 
 A lane edits only its own files. If it needs a change in someone else's file,
 it says so in its pull request and stops; it does not make the change. The
 price crate's `price_session` signature is frozen: lane A calls it.
+A lane that builds a stubbed command replaces that command's not-built-yet
+test, in its own tests file, with its real tests, and asks the foundation,
+in its pull request, for any new flag in main.rs.
 
 Only cargo writes Cargo.lock. A lane may add a dependency to its own crate's
 Cargo.toml and commit the resulting Cargo.lock in the same pull request. The

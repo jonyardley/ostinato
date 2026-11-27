@@ -217,8 +217,10 @@ project's ruleset on main refuses it. Each session runs under Claude Code's
 sandbox, which `osti guard install` writes, with the guard hook on every
 command. docs/guards.md has both, and what they do not cover.
 
-The loop and the guard read `ostinato/` from origin/main, never the
-worktree, so a session cannot change its own rules.
+The loop reads `ostinato/` from origin/main, never the worktree, so a
+session cannot change its own rules. The guard does not read it: a value it
+needs, such as the ready label's name, reaches it through the session
+marker written at install, as docs/project-file.md, Read from main, says.
 
 Lane 1 (#60) makes sandboxed sessions reach GitHub again on Claude Code
 2.1.328: `osti guard sandbox-settings` prints the `--settings` value the
