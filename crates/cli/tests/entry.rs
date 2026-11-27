@@ -80,41 +80,37 @@ fn check_file_wins_over_the_loops_project() -> TestResult {
     Ok(())
 }
 
-/// Checks a stub command exits with `code` and says it is not built yet.
-fn not_built(args: &[&str], code: i32) -> TestResult {
+/// Checks clap refuses `args` as a usage error (exit 2) saying `says`.
+fn refused_at_parse(args: &[&str], says: &str) -> TestResult {
     let out = osti(args, "", &[])?;
     let stderr = String::from_utf8(out.stderr)?;
-    assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
-    assert!(stderr.contains("not built yet"), "{args:?}: {stderr}");
+    assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+    assert!(stderr.contains(says), "{args:?}: {stderr}");
     Ok(())
 }
 
 #[test]
-fn loop_issue_is_not_built_yet() -> TestResult {
-    not_built(&["loop", "--issue", "64"], 1)
-}
-
-#[test]
-fn spend_is_not_built_yet() -> TestResult {
-    not_built(
-        &["spend", "--project", "jonyardley/intrada", "--hours", "24"],
-        1,
-    )
-}
-
-#[test]
-fn guard_install_ready_label_is_not_built_yet() -> TestResult {
-    not_built(
+fn an_empty_ready_label_is_refused_at_parse() -> TestResult {
+    refused_at_parse(
         &[
             "guard",
             "install",
             "--worktree",
             "/nonexistent/osti-worktree",
             "--ready-label",
-            "ready",
+            "",
         ],
-        1,
-    )?;
-    // The bare hook still refuses with exit 2 when given the flag.
-    not_built(&["guard", "--ready-label", "ready"], 2)
+        "the ready label is empty",
+    )
+}
+
+#[test]
+fn a_project_not_owner_slash_repo_is_refused_at_parse() -> TestResult {
+    for project in ["intrada", "/intrada", "jonyardley/", "a/b/c", ""] {
+        refused_at_parse(
+            &["spend", "--project", project, "--hours", "24"],
+            "expected OWNER/REPO",
+        )?;
+    }
+    Ok(())
 }

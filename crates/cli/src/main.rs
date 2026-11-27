@@ -244,10 +244,6 @@ pub struct PriceArgs {
 pub struct GuardArgs {
     #[command(subcommand)]
     pub action: Option<GuardAction>,
-    /// With install: the project's ready label, written into the session
-    /// marker so the guard refuses a session adding it.
-    #[arg(long, global = true, value_name = "NAME")]
-    pub ready_label: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -270,6 +266,10 @@ pub enum GuardAction {
         /// names the osti instead.
         #[arg(long)]
         force: bool,
+        /// The project's ready label, written into the session marker so
+        /// the guard refuses a session adding it.
+        #[arg(long, value_name = "NAME", value_parser = parse_ready_label)]
+        ready_label: Option<String>,
     },
     /// Print the full `--settings` value a loop starts a session in this
     /// worktree with: hooks kept on, and the sandbox block.
@@ -328,7 +328,7 @@ pub enum ProjectAction {
 #[derive(Debug, Args)]
 pub struct SpendArgs {
     /// The project whose record to read, as owner/repo.
-    #[arg(long, value_name = "OWNER/REPO")]
+    #[arg(long, value_name = "OWNER/REPO", value_parser = parse_owner_repo)]
     pub project: String,
     /// How many hours back to sum, from now.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
@@ -410,6 +410,24 @@ fn parse_field(text: &str) -> Result<(String, String), String> {
     Ok((key.to_owned(), value.to_owned()))
 }
 
+/// Reads `--ready-label`: any text but none.
+fn parse_ready_label(text: &str) -> Result<String, String> {
+    if text.is_empty() {
+        return Err("the ready label is empty".to_owned());
+    }
+    Ok(text.to_owned())
+}
+
+/// Reads an `OWNER/REPO` project: one slash, text either side.
+fn parse_owner_repo(text: &str) -> Result<String, String> {
+    match text.split_once('/') {
+        Some((owner, repo)) if !owner.is_empty() && !repo.is_empty() && !repo.contains('/') => {
+            Ok(text.to_owned())
+        }
+        _ => Err(format!("expected OWNER/REPO, got {text:?}")),
+    }
+}
+
 /// The exit code that makes Claude Code refuse a tool call. It refuses on
 /// no other code, so the guard hook leaves with this on every failure.
 const HOOK_REFUSE: u8 = 2;
@@ -433,27 +451,18 @@ fn hook_exit(result: cmd::CmdResult) -> ExitCode {
     })
 }
 
-/// `--ready-label` parses for lane 15 (#56) to build; until then every
-/// guard command given it fails.
-fn ready_label_not_built(args: &GuardArgs) -> cmd::CmdResult {
-    if args.ready_label.is_some() {
-        return Err("osti guard install --ready-label is not built yet".into());
-    }
-    cmd::guard::run(args)
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Command::Guard(args) = &cli.command
         && args.action.is_none()
     {
         refuse_on_panic();
-        return hook_exit(ready_label_not_built(args));
+        return hook_exit(cmd::guard::run(args));
     }
     let result = match cli.command {
         Command::Write(args) => cmd::write::run(&args),
         Command::Price(args) => cmd::price::run(&args),
-        Command::Guard(args) => ready_label_not_built(&args),
+        Command::Guard(args) => cmd::guard::run(&args),
         Command::Report(args) => cmd::report::run(&args),
         Command::Check(args) => cmd::check::run(&args),
         Command::Loop(args) => cmd::loop_::run(&args),
@@ -743,15 +752,14 @@ mod tests {
         let bare = Cli::try_parse_from(["osti", "guard"]).unwrap();
         assert!(matches!(
             bare.command,
-            Command::Guard(GuardArgs { action: None, .. })
+            Command::Guard(GuardArgs { action: None })
         ));
         let install =
             Cli::try_parse_from(["osti", "guard", "install", "--worktree", "/tmp/w"]).unwrap();
         assert!(matches!(
             install.command,
             Command::Guard(GuardArgs {
-                action: Some(GuardAction::Install { .. }),
-                ..
+                action: Some(GuardAction::Install { .. })
             })
         ));
     }
@@ -765,7 +773,6 @@ mod tests {
                     force,
                     ..
                 }),
-            ..
         }) = Cli::try_parse_from(["osti", "guard", "install", "--worktree", "/tmp/w"])
             .unwrap()
             .command
@@ -781,7 +788,6 @@ mod tests {
                     force,
                     ..
                 }),
-            ..
         }) = Cli::try_parse_from([
             "osti",
             "guard",
@@ -870,8 +876,7 @@ mod tests {
     #[test]
     fn guard_install_takes_a_ready_label() {
         let Command::Guard(GuardArgs {
-            action: Some(GuardAction::Install { .. }),
-            ready_label,
+            action: Some(GuardAction::Install { ready_label, .. }),
         }) = Cli::try_parse_from([
             "osti",
             "guard",
@@ -887,6 +892,10 @@ mod tests {
             panic!("expected guard install");
         };
         assert_eq!(ready_label.as_deref(), Some("ready"));
+        assert!(
+            Cli::try_parse_from(["osti", "guard", "--ready-label", "ready"]).is_err(),
+            "the ready label belongs to install only"
+        );
     }
 
     #[test]
@@ -914,8 +923,7 @@ mod tests {
         assert!(matches!(
             settings.command,
             Command::Guard(GuardArgs {
-                action: Some(GuardAction::SandboxSettings { .. }),
-                ..
+                action: Some(GuardAction::SandboxSettings { .. })
             })
         ));
         let probe =
@@ -923,8 +931,7 @@ mod tests {
         assert!(matches!(
             probe.command,
             Command::Guard(GuardArgs {
-                action: Some(GuardAction::Probe { .. }),
-                ..
+                action: Some(GuardAction::Probe { .. })
             })
         ));
     }

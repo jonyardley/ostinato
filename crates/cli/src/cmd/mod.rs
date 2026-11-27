@@ -13,26 +13,12 @@ pub mod loop_;
 pub mod price;
 pub mod project;
 pub mod report;
+pub mod spend;
 pub mod write;
 
 /// The loop crate, linked ahead of lane 3a (#64), which calls it from
 /// `loop_.rs`.
 use ostinato_loop as _;
-
-/// `osti spend`: lane 6 (#67) moves this into spend.rs. A stub until then.
-pub mod spend {
-    use super::CmdResult;
-    use crate::SpendArgs;
-
-    /// Runs `osti spend`.
-    pub fn run(args: &SpendArgs) -> CmdResult {
-        Err(format!(
-            "osti spend --project {} --hours {} is not built yet",
-            args.project, args.hours
-        )
-        .into())
-    }
-}
 
 /// What every subcommand returns.
 pub type CmdResult = Result<std::process::ExitCode, Box<dyn std::error::Error>>;

@@ -31,7 +31,11 @@ pub fn run(args: &GuardArgs) -> CmdResult {
             worktree,
             default_branches,
             force,
+            ready_label,
         }) => {
+            if ready_label.is_some() {
+                return Err("osti guard install --ready-label is not built yet".into());
+            }
             for name in default_branches {
                 ostinato_guard::check_branch_name(name)
                     .map_err(|err| format!("--default-branch {err}"))?;

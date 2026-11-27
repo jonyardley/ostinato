@@ -35,3 +35,8 @@ fn loop_is_not_built_yet() -> TestResult {
 fn loop_stop_is_not_built_yet() -> TestResult {
     not_built(&["loop", "stop"])
 }
+
+#[test]
+fn loop_issue_is_not_built_yet() -> TestResult {
+    not_built(&["loop", "--issue", "64"])
+}
