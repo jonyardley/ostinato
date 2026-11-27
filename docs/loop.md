@@ -65,8 +65,8 @@ One build at a time. For each issue:
 9. **Retro.** Lessons sorted by kind, in the same pull request or their own.
 10. **Draft.** The builder opens a draft pull request and waits for CI to be
     green on its last commit.
-11. **Merge.** Today nothing merges: the owner merges every pull request.
-    See Risk for what would change that.
+11. **Merge.** Today nothing merges: the owner merges every pull request
+    until lane 14's risk check exists. See Risk.
 12. **Next.** The loop takes the next ready issue, inside the caps.
 
 Each step posts its note on the issue through `osti write`. A restart reads
@@ -110,21 +110,25 @@ replaces it. Lane 12 builds the check.
 
 ## Risk
 
-Nothing merges today. Jon's global rules say an agent never merges, and
-that stays until Jon writes an exception (open, below). What follows is
-the design for when he does (hdn#12, decision 3).
+Nothing merges today. Jon's global rules now allow GitHub to auto-merge a
+loop pull request whose required risk check passed; no session merges by
+hand. Lane 14 builds it, to this design (hdn#12, decision 3).
 
 - **The policy.** A written risk policy, `ostinato/risk.md`, says which
   changes wait for the owner, by what a change does rather than which
   folder it sits in. docs/project-file.md has the format.
 - **An independent reviewer.** A reviewer that did not build the change
   reads the pull request against the policy, reading the policy from main.
+  It runs as a GitHub Action on Jon's subscription, through a
+  `claude setup-token` token stored as a repository secret, with no API key.
 - **A required check.** GitHub enforces its verdict as a required status
   check, so a change that waits cannot merge.
 - **Unsure means wait.** A reviewer that cannot tell gives "wait".
 - **Owner-only policy changes.** Any change to `ostinato/` waits for the
   owner, whatever the policy says.
-- **Two weeks of marking.** For the first two weeks nothing merges alone:
+- **Two weeks of marking.** None on handwritten-daily-notes, a test
+  project: it auto-merges from the first run and Jon tunes the policy as it
+  goes. On any other project, for the first two weeks nothing merges alone:
   the reviewer marks what it would have merged, and the owner checks its
   calls.
 
@@ -227,11 +231,12 @@ Lane 1 (#60) makes sandboxed sessions reach GitHub again on Claude Code
 loop starts each session with, and `osti guard probe` checks at the start
 of a run that a session answers to the agent.
 
-## Known limits and open decisions
+## Known limits
 
 - **The merge exception.** Jon's global rules allow GitHub to auto-merge a
-  loop pull request whose required risk check passed, once the check has
-  marked for two weeks. No session merges by hand. Lane 14 builds it.
+  loop pull request whose required risk check passed: from the first run on
+  handwritten-daily-notes, after two weeks of marking on any other project.
+  No session merges by hand. Lane 14 builds it.
 - **One build at a time.** No parallel issues.
 - **The Mac must be awake.** The loop keeps it awake while it runs; it does
   not start itself.

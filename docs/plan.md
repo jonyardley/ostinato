@@ -61,7 +61,7 @@ added lines with tests.
 | 11. Retro split | Product lessons in the same pull request, loop lessons as their own | 300 | 5 |
 | 12. Design step | A Design section for screen issues; QA checks against the mockup | 250 | 5 |
 | 13. Keep going | The next ready issue after each draft, inside the caps | 200 | 5 |
-| 14. Risk check | The independent risk reviewer, the required check, two weeks of marking | 600 | 11 |
+| 14. Risk check | The independent risk reviewer, the required check, two weeks of marking (none on handwritten-daily-notes, two weeks on any other project) | 600 | 11 |
 | 15. Ready label guard (#56) | The label's name from the session marker | 150 | 2 |
 | 16. Weekly report (#4) and docs tidy | `osti report` and a weekly tidy session | 800, split | About 20 real attempts |
 
