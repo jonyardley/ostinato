@@ -1,7 +1,7 @@
 # The loop
 
 How Ostinato's loop builds a project's ready issues unattended. This is the
-design; lanes 3a, 3b and 8 build it (epic #61). Until they do, `osti loop`
+design; lanes 3a and 3b build it, in Rust (epic #61). Until they do, `osti loop`
 says it is not built yet.
 
 The behaviour comes from Intrada's crew loop, which left Intrada on 19 Nov
@@ -26,7 +26,7 @@ note on the issue.
 
 How the loop works lives here. A project supplies only its settings: one
 folder, `ostinato/`, at its root. docs/project-file.md is that interface.
-The project's files stay the same when the loop moves from shell to Rust.
+The loop is Rust from the start; no shell loop is revived.
 
 ## The roles
 
@@ -129,7 +129,7 @@ the design for when he does (hdn#12, decision 3).
   calls.
 
 The old loop parked on a fixed list of sensitive paths, read by its park
-step. Lane 3b ports that park step in phase 1, and what it reads until the
+step. Lane 3b builds that park step in phase 1, and what it reads until the
 risk check exists is still to settle in that lane. Once lane 14 builds the
 check, the policy decides what waits.
 
@@ -178,7 +178,7 @@ read, or an attempt osti could not price, counts as past the spend limit.
 This differs from the old loop, which parked an issue that hit the session
 or silence limit and went on to the next. Here those stop the run too, as
 decision 5 says. Whether the issue is also parked, and with which code, is
-open for lanes 3a and 8.
+open for lane 3a.
 
 ### Park reason codes
 
@@ -229,9 +229,6 @@ of a run that a session answers to the agent.
 
 ## Known limits and open decisions
 
-- **Shell first, then Rust.** Phase 1 copies the old loop's shell into
-  `loop/` inside osti and phase 2 ports it to Rust, about 1,600 lines
-  written to be deleted. Lean: yes, as the handover asks. Jon's call.
 - **A separate Mac user.** Jon chose the sandbox over a separate macOS user
   on 14 Nov 2026 and #18 is closed. The handwritten-daily-notes exploration
   raised it again for handwriting data. Lean: keep the sandbox. Jon's call.
