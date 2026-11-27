@@ -278,7 +278,9 @@ session started with that value answers to the agent. The loop will run
 the probe at the start of each run and stop if it fails. Before each
 session it will run `osti guard sandbox-settings`, and will not start the
 session on a non-zero exit, on empty output, or on output that is not one
-JSON object (#82). docs/guards.md, Starting a session, has both.
+JSON object (#82). Whether it then parks the issue or stops the run, and
+with which code, is open for lane 3a, as under Stopping. docs/guards.md,
+Starting a session, has both commands and this rule.
 
 ## Known limits
 
