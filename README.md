@@ -15,44 +15,22 @@ below is not built yet and links to the issue that will build it.
 ## One issue's path
 
 ```mermaid
-%%{init: {"theme":"base","flowchart":{"curve":"basis","nodeSpacing":28,"rankSpacing":38,"padding":14},"themeVariables":{"fontFamily":"-apple-system, Segoe UI, Helvetica, Arial, sans-serif","fontSize":"14px","lineColor":"#8a94a6","primaryColor":"#eef2ff","primaryBorderColor":"#c7d2fe","primaryTextColor":"#1f2937","clusterBkg":"#f8fafc","clusterBorder":"#e2e8f0","edgeLabelBackground":"#ffffff"}}}%%
-flowchart TD
-    subgraph you["You"]
-        direction TB
-        plan("Approve the plan")
-        design("Pick a mockup<br/><small>screen changes only</small>")
-        ready("Add the ready label")
-        plan --> design --> ready
-    end
-    subgraph loop["The loop, one issue at a time"]
-        direction TB
-        build("Build in its own worktree")
-        check("Reviewer and QA, side by side")
-        fix{{"Findings?"}}
-        rounds("Fix round<br/><small>two, then a fresh session</small>")
-        retro("Retro")
-        build --> check --> fix
-        fix -->|yes| rounds --> check
-        fix -->|no| retro
-    end
-    draft("Draft pull request,<br/>CI green")
+flowchart LR
+    you("You approve the plan<br/>and add the ready label")
+    build("osti builds it<br/>in its own worktree")
+    check("Reviewer and QA<br/>check it")
+    draft("Draft pull request<br/>for you to merge")
     park("Parked with<br/>one question")
-    next("Next ready issue")
-    ready --> build
-    retro --> draft --> next
-    rounds -. still failing .-> park --> next
-    park -. you answer and<br/>add ready again .-> ready
-
+    you --> build --> check --> draft
+    check -. stuck .-> park -. you answer .-> you
     classDef owner fill:#fff7e6,stroke:#f5c46b,color:#5b3a00
     classDef step fill:#eef2ff,stroke:#c7d2fe,color:#1e1b4b
     classDef good fill:#e8f7ee,stroke:#86d1a3,color:#0f3d24
     classDef wait fill:#fdecee,stroke:#f2a7b0,color:#5c1420
-    class plan,design,ready owner
-    class build,check,fix,rounds,retro,next step
+    class you owner
+    class build,check step
     class draft good
     class park wait
-    style you fill:#fffcf5,stroke:#f3dfb5
-    style loop fill:#f8f9ff,stroke:#dfe3fb
 ```
 
 A session also parks when it needs something only you have: a key, a
@@ -62,44 +40,22 @@ with every step and rule, is [docs/loop.md](docs/loop.md).
 ## What runs where
 
 ```mermaid
-%%{init: {"theme":"base","flowchart":{"curve":"basis","nodeSpacing":34,"rankSpacing":48,"padding":14},"themeVariables":{"fontFamily":"Helvetica, Arial, sans-serif","fontSize":"14px","lineColor":"#8a94a6","primaryColor":"#eef2ff","primaryBorderColor":"#c7d2fe","primaryTextColor":"#1f2937","clusterBkg":"#f8fafc","clusterBorder":"#e2e8f0","edgeLabelBackground":"#ffffff"}}}%%
-flowchart TB
-    subgraph gh["GitHub"]
-        direction LR
-        issues("Issues with<br/>the ready label")
-        prs("Draft pull requests")
-        main("main<br/><small>only you merge</small>")
-        prs -.-> main
-    end
-    subgraph mac["Your Mac"]
-        direction LR
-        loop("osti loop<br/><small>planned</small>")
-        subgraph sandbox["Sandbox, one per worktree"]
-            direction TB
-            sessions("Builder, reviewer, QA<br/><small>osti guard checks every command</small>")
-            outbox[("Outbox")]
-            sessions -->|osti write| outbox
-        end
-        record[("Run record")]
-        readers("Cockpit card<br/><small>osti watch, report: planned</small>")
-        loop -->|starts| sessions
-        outbox -.->|drained at the end| loop
-        loop -->|osti write| record --> readers
-    end
-    issues --> loop
-    sessions -->|as ostinato-agent| prs
-
+flowchart LR
+    issues("GitHub issues")
+    loop("osti loop<br/><small>planned</small>")
+    sessions("Claude Code sessions<br/><small>sandboxed and guarded</small>")
+    prs("Draft pull requests")
+    record[("Run record<br/><small>on your Mac</small>")]
+    issues --> loop --> sessions --> prs
+    loop --> record
+    classDef hub fill:#fff7e6,stroke:#f5c46b,color:#5b3a00
     classDef step fill:#eef2ff,stroke:#c7d2fe,color:#1e1b4b
     classDef store fill:#f1f5f9,stroke:#cbd5e1,color:#0f172a
-    classDef hub fill:#fff7e6,stroke:#f5c46b,color:#5b3a00
     classDef good fill:#e8f7ee,stroke:#86d1a3,color:#0f3d24
-    class loop,sessions,readers step
-    class outbox,record store
-    class issues,prs hub
-    class main good
-    style gh fill:#fffcf5,stroke:#f3dfb5
-    style mac fill:#f8fafc,stroke:#e2e8f0
-    style sandbox fill:#ffffff,stroke:#c7d2fe,stroke-dasharray:4 3
+    class issues hub
+    class loop,sessions step
+    class record store
+    class prs good
 ```
 
 The run record is one file per project on the machine, never in a repo
