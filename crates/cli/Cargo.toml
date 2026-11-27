@@ -17,6 +17,7 @@ ostinato-price.workspace = true
 ostinato-guard.workspace = true
 ostinato-github.workspace = true
 ostinato-report.workspace = true
+ostinato-project.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 

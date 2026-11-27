@@ -2947,3 +2947,20 @@ fn the_excluded_folder_is_the_outbox_folder() {
     assert_eq!(outbox.parent(), Some(std::path::Path::new(folder)));
     assert!(ostinato_guard::OUTBOX_EXCLUDE.ends_with('/'));
 }
+
+/// Until loop lane 1 (#60) builds them, `osti guard sandbox-settings` and
+/// `osti guard probe` say they are not built yet; lane 1 replaces this test
+/// with its real ones.
+#[test]
+fn sandbox_settings_and_probe_are_not_built_yet() -> TestResult {
+    let dir = scratch("not-built")?;
+    let worktree = dir.to_string_lossy().into_owned();
+    for action in ["sandbox-settings", "probe"] {
+        let out = osti(&["guard", action, "--worktree", &worktree], "", &dir, &[])?;
+        let stderr = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(1), "{action}: {stderr}");
+        assert!(stderr.contains("not built yet"), "{action}: {stderr}");
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
