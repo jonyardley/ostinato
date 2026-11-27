@@ -13,7 +13,7 @@ this plan's live view. Every piece of work in any of the three repos that
 the plan depends on is a card there, with its order and what it waits on.
 This file holds the lanes, the ownership map and the reasons; the board
 holds the current state. Where the two differ, the board wins on current
-state; the waits in this file are as of 14 November 2026.
+state; the waits in this file are as of 27 November 2026.
 
 Each repo owns its own code and issues. Ostinato never edits Intrada or the
 Cockpit: work for them is filed as an issue in that repo and built by its
@@ -42,33 +42,49 @@ docs/loop.md is the design, docs/project-file.md the project's interface
 and docs/decisions.md the decisions. These lanes are numbered to keep them
 apart from the lettered ones above; lane 0 here is the loop's foundation
 (#62). Every build is Opus at medium, reviewed by Opus at medium. Sizes are
-added lines with tests.
+planned added lines with tests; for the lanes built so far, the actual
+added lines sit beside them.
 
-| Lane | What | Lines | Waits on |
-| --- | --- | --- | --- |
-| 0. Loop foundation (#62) | The three docs, ownership rows, stubs for `osti loop`, `osti project check`, `osti guard sandbox-settings` and `osti guard probe` | 600 | Nothing |
-| 1. GitHub from the sandbox (#60, with #53) | `osti guard sandbox-settings` and `osti guard probe` | 250 | Nothing |
-| 2. Project file | crates/project: read and check `ostinato/` from main, `osti project check`, the version range | 500 | 0 |
-| 3a. Run in Rust | `osti loop` for one named issue: the worktree, the guard install and the sandbox value, start and watch the session, the caps, park, stop, the record lines. Replaces the old lane 8 | 800 | 1, 2 |
-| 3b. Pick in Rust | The ready rules and trusted reads from main, the generic brief, reviewer and QA prompts compiled into osti. Replaces the old lane 7 | 800 | 3a |
-| 4. The project's setup | An issue in handwritten-daily-notes, built there: its `ostinato/` folder, labels, agent access, Keychain item, ruleset | The project's | 2 |
-| 5. First real run | A real attempt that drafts or parks, with a record `osti check` passes and a cost | Live check | 3b, 4 |
-| 6. Spend | `osti spend --hours 24` from the record (#33) | 250 | 5 |
-| 7. Pick in Rust | Folded into 3b | None | None |
-| 8. Run in Rust | Folded into 3a | None | None |
-| 9. A test per done line | QA fails a pull request without one | 200 | 5 |
-| 10. Fix rounds, fresh session | Two rounds, a fresh session, then park | 400 | 5 |
-| 11. Retro split | Product lessons in the same pull request, loop lessons as their own | 300 | 5 |
-| 12. Design step | A Design section for screen issues; QA checks against the mockup | 250 | 5 |
-| 13. Keep going | The next ready issue after each draft, inside the caps | 200 | 5 |
-| 14. Risk check | The independent risk reviewer, the required check, two weeks of marking (none on handwritten-daily-notes, two weeks on any other project) | 600 | 11 |
-| 15. Ready label guard (#56) | The label's name from the session marker | 150 | 2 |
-| 16. Weekly report (#4) and docs tidy | `osti report` and a weekly tidy session | 800, split | About 20 real attempts |
+The rows follow the build order from the loop design review
+(https://claude.ai/artifact/MTBoHsb2BoDBviwkS6y5aP), as Jon approved it on
+27 Nov 2026. Rows in the same step are built side by side.
 
-Phase 1 is lanes 0 to 5, built in Rust from the start (Jon chose Rust
-first on 27 Nov 2026, so no shell loop is revived), phase 2 (#33) lane 6,
-and phase 3 (#26, Ostinato's own issues through the loop) the rest. Lanes
-1, 3a, 3b, 14 and 15 get the second reviewer.
+| Step | Lane | What | Lines | Waits on |
+| --- | --- | --- | --- | --- |
+| Done | 0. Loop foundation (#62) | The three docs, ownership rows, stubs for `osti loop`, `osti project check`, `osti guard sandbox-settings` and `osti guard probe` | 600 planned, 754 actual | Nothing |
+| Done | 1. GitHub from the sandbox (#60, with #53) | `osti guard sandbox-settings` and `osti guard probe` | 250 planned, 1,759 actual | Nothing |
+| Done | 2. Project file (#63) | crates/project: read and check `ostinato/` from main, `osti project check`, the version range | 500 planned, 1,274 actual | 0 |
+| 1 | Flags and stubs (#91), foundation | `osti loop --issue N`, `osti spend --project OWNER/REPO --hours N` and the ready label's name on `osti guard install`, each with a not-built-yet test for its lane to replace | 80 | Nothing |
+| 1 | Docs | This file, docs/loop.md, docs/decisions.md, README.md and CLAUDE.md matched to the review | Small | Nothing |
+| 1 | 6. Spend (#67) | The 24 hour sum in crates/record and `osti spend --project OWNER/REPO --hours 24`. Lane 3a calls the sum. Folds in #33 | 150 | Flags |
+| 1 | 4. The project's setup (jonyardley/handwritten-daily-notes#15) | Built there: its `ostinato/` folder, labels, agent access, the Keychain item, ruleset | The project's | 2 |
+| 2 | 3a. Run in Rust (#64) | `osti loop --issue N` for one named issue: the worktree, the guard install and the sandbox value, the probe at the start, start and watch the builder through `claude --bg`, the limits, park, stop, the record lines; a minimal builder brief compiled into osti, and the builder's hand-over note, which ends with a lessons line; osti opens the draft with that note and waits for CI. Folds in #69 and the old lane 8 | 500 | Flags, 6 |
+| 2 | 15. Ready label guard (#56) | The label's name from the session marker | 150 | Flags |
+| 3 | First real run (#92) | One issue Jon names on handwritten-daily-notes, builder alone, no ready rules, ending in a draft or a park | Live check | 3a, 15, 4 |
+| 4 | 3b. Pick in Rust (#65) | The ready rules, trusted reads from main, one comment listing every failed rule, the Design section rule, and keep going. Folds in #74 (the old lane 13), #68 and the old lane 7 | 450 | First real run |
+| 4 | 3c. Reviewer and QA (#93) | The full builder brief, and the reviewer and QA briefs, compiled into osti, the hand-over note's full fields, reviewer then QA as fresh sessions, a test per "Done looks like" line. Folds in #70 (the old lane 9) | 500 | First real run |
+| 5 | 10. Fix rounds (#71) | Each round a fresh builder session, never a resume; two rounds, then park | 150 | 3c |
+| 5 | 11. Retro (#72) | Its own session before the draft: product lessons in the same pull request, loop lessons as their own | 300 | 3c |
+| 6 | 5. The milestone run (#66) | A reviewed and QA'd draft with its retro, or a park, from one command; then tag v0.1.0 | Live check | 3b, 3c, 10, 11, 4 |
+| Deferred | 12. QA against the mockup (#73) | QA checks a built screen against the chosen mockup | Not sized | The first screen issue |
+| Deferred | 14. Risk check (#75) | A GitHub workflow and a prompt in the project, with no Rust in osti; the required check, two weeks of marking (none on handwritten-daily-notes) | In the project | Real pull requests from the loop |
+| After | Restart pick (#94) | The loop picks back up an issue whose attempt was stopped part way | Not sized | 5 |
+| After | `osti watch` (#78, #79) | A live terminal view of the loop, and a detail panel for the chosen issue | Not sized | 5 |
+| After | Agent PM (#84) | An agent drafts plans for the owner to approve | Not sized | 5 |
+| After | 16. Weekly report (#4) and docs tidy (#76) | `osti report` and a weekly tidy session | 800, split | About 20 real attempts |
+| Folded | 7, 8, 9 and 13 | 7 into 3b, 8 into 3a, 9 into 3c, 13 into 3b | None | None |
+
+Phase 1 is the milestone "Loop works on handwritten-daily-notes", steps 1
+to 6, built in Rust from the start (Jon chose Rust first on 27 Nov 2026,
+so no shell loop is revived). Spend (lane 6), once phase 2 (#33), now
+sits in phase 1, before 3a, and the ready label guard (lane 15) moved in
+before the first real run. Lane 12 (#73) waits for the first screen
+issue. Lane 14 (#75) waits for real pull requests from the loop. Phase 3
+(#26, Ostinato's own issues through the loop) is the rest, after the
+milestone.
+About 2,280 planned lines are left in phase 1; the three lanes built so
+far came in at about 2.8 times their plan. Lanes 1, 3a, 3b, 3c and 15 get
+the second reviewer.
 
 ## Identity work
 
@@ -92,12 +108,12 @@ folded in. CLAUDE.md carries the same map.
 | --- | --- | --- |
 | Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github, .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, docs/plan.md, docs/repo-hooks.md | 0. Foundation | Workspace, rules, checks, hooks |
 | crates/cli/src/main.rs, crates/cli/src/cmd/mod.rs, crates/cli/Cargo.toml, crates/cli/tests/entry.rs | 0. Foundation | Argument parsing and the list of commands, all wired to stubs, and their tests; lanes never edit them |
-| crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | A. Record and write | Types, reading and writing lines, checking a record, posting the issue note |
+| crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | A. Record and write; loop lanes 6 (#67), 3a (#64) and 3c (#93) may also change them, and say so in their pull requests | Types, reading and writing lines, checking a record, posting the issue note |
 | crates/price, crates/cli/src/cmd/price.rs, crates/cli/tests/price.rs, fixtures/transcripts | B. Pricing | Pricing one session from its chat log, subagents included |
 | crates/guard, crates/cli/src/cmd/guard.rs, crates/cli/tests/guard.rs, docs/guards.md | C. Guards; loop lanes 1 (#60) and 15 (#56) also edit them | The hook a session runs before each command |
 | crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | F. Weekly report | Stub until phase 3 |
 | docs/loop.md, docs/project-file.md, docs/decisions.md | 0. Foundation | The loop's design, the project's interface and the decisions |
-| crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b | The loop, in Rust |
+| crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a, 3b, 3c, 10 (#71) and 11 (#72) | The loop, in Rust |
 | crates/project, crates/cli/src/cmd/project.rs, crates/cli/tests/project.rs | Loop lane 2 | Reading and checking a project's `ostinato/` folder |
 | crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Loop lane 6 | `osti spend`, read from the record through crates/record |
 | crates/project after lane 2 merges, or crates/loop | Loop lane 3b | The ready rules and trusted reads that `osti loop` picks with |

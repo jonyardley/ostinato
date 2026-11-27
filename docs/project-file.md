@@ -85,8 +85,8 @@ the list says. docs/loop.md, Risk, says how the policy is used.
 
 ## Pinning
 
-Ostinato has no release tags yet. The first, `v0.1.0`, is cut when lane 5's
-first real run passes. A project names the versions it works with in
+Ostinato has no release tags yet. The first, `v0.1.0`, is cut at lane 5's
+milestone run (#66). A project names the versions it works with in
 `osti = "..."`, and `osti loop` refuses to start when the installed osti is
 outside that range. Install a tagged osti with the package name,
 `ostinato-cli`, which builds the `osti` command:
