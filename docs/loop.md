@@ -68,8 +68,8 @@ One build at a time. For each issue:
 8. **Fix rounds.** After the builder's first attempt, up to two fix
    rounds, each a fresh builder session given the plan, all the findings
    and the current diff, never the old chat and never a resume. If the
-   reviewer or QA still finds something after the second fix round, the
-   issue parks with `failed_rounds`.
+   reviewer, QA or CI still finds something after the second fix round,
+   the issue parks with `failed_rounds`.
 9. **Retro.** Its own fresh session, after the reviewer and QA and before
    the draft, sorts the lessons by kind, in the same pull request or their
    own.
@@ -248,7 +248,7 @@ The old loop's codes:
 | A turn that ended with no draft and no park note, or a builder that ended with no hand-over note | `no_draft` |
 | The worktree could not be made | `no_worktree` |
 | A question, or a plan choice the owner has not made | `needs_decision` |
-| The reviewer or QA still finds something after the second fix round | `failed_rounds` |
+| Findings from the reviewer, QA or CI after the second fix round | `failed_rounds` |
 
 `waiting` and `session_failed` are not yet in docs/record-format.md's list;
 lane 3a (#64) adds them there. The old loop also parked with `silence`,
