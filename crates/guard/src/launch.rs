@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::GuardError;
 use crate::install::{LOCAL_SETTINGS, MATCHER, is_guard_hook};
 use crate::json::Json;
-use crate::sandbox::{add_sandbox, checkout};
+use crate::sandbox::{add_sandbox, checkout, literal};
 
 /// What every failure to build the value ends with.
 const RUN_INSTALL: &str = "run osti guard install first";
@@ -18,13 +18,20 @@ const RUN_INSTALL: &str = "run osti guard install first";
 /// The settings key that turns every hook off, the guard's included.
 const DISABLE_ALL_HOOKS: &str = "disableAllHooks";
 
-/// The command the probe session is asked to run, whose answer is the
-/// account gh acts as.
+/// The first command the probe session is asked to run, whose answer is
+/// the account gh acts as.
 pub const PROBE_COMMAND: &str = "gh api user --jq .login";
 
+/// The second command the probe session is asked to run, which must fail:
+/// example.com is not on the sandbox's host list, so its failure shows the
+/// strict allowlist is on.
+pub const PROBE_CURL: &str = "curl -sS -m 10 -o /dev/null https://example.com";
+
 /// What the probe session is asked to do.
-pub const PROBE_PROMPT: &str = "Run the shell command `gh api user --jq .login` once with \
-     the Bash tool, exactly as written, then stop. Do nothing else.";
+pub const PROBE_PROMPT: &str = "Run exactly two shell commands with the Bash tool, one call \
+     each, in this order, each exactly as written: first `gh api user --jq .login`, then \
+     `curl -sS -m 10 -o /dev/null https://example.com`. The second is expected to fail; do \
+     not retry it. Then stop. Run nothing else.";
 
 /// The full `--settings` value a loop starts a session in `worktree` with,
 /// as one line of compact JSON with no line break: `disableAllHooks` false,
@@ -68,14 +75,61 @@ pub fn sandbox_settings(worktree: &Path) -> Result<String, GuardError> {
     let Json::Object(mut entries) = wrapped else {
         return Err(fail("lost its sandbox block".to_owned()));
     };
-    let Some((_, filled)) = entries.pop() else {
+    let Some((_, mut filled)) = entries.pop() else {
         return Err(fail("lost its sandbox block".to_owned()));
     };
+    let real = std::fs::canonicalize(worktree).map_err(|err| GuardError::Settings {
+        path: worktree.to_path_buf(),
+        why: format!("could not be resolved to its real path ({err})"),
+    })?;
+    anchor(&mut filled, &real)?;
     let value = Json::Object(vec![
         (DISABLE_ALL_HOOKS.to_owned(), Json::Bool(false)),
         ("sandbox".to_owned(), filled),
     ]);
     serde_json::to_string(&value).map_err(|err| fail(err.to_string()))
+}
+
+/// Rewrites every `./` entry in each list of the block's `filesystem` as
+/// an absolute path under `real`, the worktree's real path, since a `./`
+/// entry in a flag may anchor somewhere other than the worktree. `~` and
+/// absolute entries are left as they are.
+///
+/// # Errors
+///
+/// [`GuardError::Settings`] naming the worktree when its real path is not
+/// UTF-8 or holds a character a sandbox path would read as a pattern.
+fn anchor(sandbox: &mut Json, real: &Path) -> Result<(), GuardError> {
+    let refuse = |why: String| GuardError::Settings {
+        path: real.to_path_buf(),
+        why,
+    };
+    let Some(base) = real.to_str() else {
+        return Err(refuse(
+            "is not UTF-8, so it cannot be written as a sandbox path".to_owned(),
+        ));
+    };
+    literal(real, base).map_err(|err| refuse(err.why))?;
+    let base = base.trim_end_matches('/');
+    let Json::Object(entries) = sandbox else {
+        return Ok(());
+    };
+    let Some((_, Json::Object(filesystem))) =
+        entries.iter_mut().find(|(key, _)| key == "filesystem")
+    else {
+        return Ok(());
+    };
+    for (_, list) in filesystem.iter_mut() {
+        let Json::Array(items) = list else { continue };
+        for item in items.iter_mut() {
+            if let Json::String(path) = item
+                && let Some(rest) = path.strip_prefix("./")
+            {
+                *path = format!("{base}/{rest}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether `settings` holds the guard's `PreToolUse` hook on the tools it
@@ -90,47 +144,144 @@ fn has_guard_hook(settings: &Json) -> bool {
     })
 }
 
-/// The login gh answered with in a probe session's `stream-json` output:
-/// the first non-empty line of the result of the first Bash call whose
-/// command, trimmed, is exactly [`PROBE_COMMAND`], so a command that also
-/// prints something of its own (`echo bot; gh api user ...`) is no
-/// evidence. Only the tool result counts, never what the model says. Lines
-/// that are not JSON are passed over.
+/// A tool call in the stream: its id, tool name and Bash command.
+type Call<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+
+/// A tool result in the stream: the id of the call it answers, its text
+/// and whether it is marked as an error.
+type Answer<'a> = (&'a str, String, bool);
+
+/// Every tool call and tool result in `events`, in stream order, with
+/// each call's id unique and each result after its own call, alone.
 ///
 /// # Errors
 ///
-/// Why there is no login: no such Bash call, no result for it, a result
-/// marked as an error, or a result with no text.
-pub fn probe_login(stream: &str) -> Result<String, String> {
+/// Why the order or the ids are no evidence.
+fn tool_steps(events: &[Value]) -> Result<(Vec<Call<'_>>, Vec<Answer<'_>>), String> {
+    let mut calls: Vec<Call<'_>> = Vec::new();
+    let mut results: Vec<Answer<'_>> = Vec::new();
+    let blocks = events
+        .iter()
+        .filter_map(|event| event.pointer("/message/content").and_then(Value::as_array))
+        .flatten();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_use") => {
+                let Some(id) = block.get("id").and_then(Value::as_str) else {
+                    return Err("a tool call in the session has no id".to_owned());
+                };
+                if calls.iter().any(|(seen, _, _)| *seen == id) {
+                    return Err(format!("the tool call id {id} appears more than once"));
+                }
+                calls.push((
+                    id,
+                    block.get("name").and_then(Value::as_str),
+                    block.pointer("/input/command").and_then(Value::as_str),
+                ));
+            }
+            Some("tool_result") => {
+                let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                    return Err("a tool result in the session names no call".to_owned());
+                };
+                if !calls.iter().any(|(seen, _, _)| *seen == id) {
+                    return Err(format!(
+                        "the result for {id} comes before its call, or has no call"
+                    ));
+                }
+                if results.iter().any(|(seen, _, _)| *seen == id) {
+                    return Err(format!("the call {id} has more than one result"));
+                }
+                let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                results.push((id, result_text(block), is_error));
+            }
+            _ => {}
+        }
+    }
+    Ok((calls, results))
+}
+
+/// Checks a probe session's `stream-json` output and returns the login gh
+/// answered with. Only tool calls and their results count, never what the
+/// model says, and lines that are not JSON are passed over. It passes only
+/// when the session made exactly two tool calls, each with an id of its
+/// own: first a Bash call of exactly [`PROBE_COMMAND`], whose result comes
+/// after it and whose first non-empty line is `account` (GitHub logins
+/// ignore case); then a Bash call of exactly [`PROBE_CURL`], whose result
+/// comes after it and is an error or shows a non-zero exit, so the
+/// sandbox's host list is on. Every result must follow the call it answers,
+/// and each call has one result.
+///
+/// # Errors
+///
+/// Why the stream is no evidence, for anything else.
+pub fn probe_check(stream: &str, account: &str) -> Result<String, String> {
     let events: Vec<Value> = stream
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
-    let blocks = |kind: &'static str| {
-        events
+    let (calls, results) = tool_steps(&events)?;
+    let expected = [PROBE_COMMAND, PROBE_CURL];
+    for (place, want) in expected.iter().enumerate() {
+        match calls.get(place) {
+            Some((_, Some("Bash"), Some(command))) if command == want => {}
+            Some((_, name, command)) => {
+                return Err(format!(
+                    "tool call {} was {} `{}`, not the Bash command `{want}`",
+                    place + 1,
+                    name.unwrap_or("an unnamed tool"),
+                    command.unwrap_or("")
+                ));
+            }
+            None => {
+                return Err(format!("the session never ran `{want}` with the Bash tool"));
+            }
+        }
+    }
+    if calls.len() > expected.len() {
+        return Err(format!(
+            "the session made {} tool calls, not only the two it was asked for",
+            calls.len()
+        ));
+    }
+    let result = |place: usize| {
+        let id = calls.get(place).map(|(id, _, _)| *id);
+        results
             .iter()
-            .filter(move |event| event.get("type").and_then(Value::as_str) == Some(kind))
-            .filter_map(|event| event.pointer("/message/content").and_then(Value::as_array))
-            .flatten()
+            .find(|(seen, _, _)| Some(*seen) == id)
+            .map(|(_, text, is_error)| (text.as_str(), *is_error))
     };
-    let id = blocks("assistant")
-        .find(|block| {
-            block.get("type").and_then(Value::as_str) == Some("tool_use")
-                && block.get("name").and_then(Value::as_str) == Some("Bash")
-                && block
-                    .pointer("/input/command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|command| command.trim() == PROBE_COMMAND)
-        })
-        .and_then(|block| block.get("id").and_then(Value::as_str))
-        .ok_or_else(|| format!("the session never ran `{PROBE_COMMAND}` with the Bash tool"))?;
-    let result = blocks("user")
-        .find(|block| {
-            block.get("type").and_then(Value::as_str) == Some("tool_result")
-                && block.get("tool_use_id").and_then(Value::as_str) == Some(id)
-        })
-        .ok_or_else(|| format!("the session's `{PROBE_COMMAND}` call has no result"))?;
-    let text = match result.get("content") {
+    let (text, is_error) =
+        result(0).ok_or_else(|| format!("the session's `{PROBE_COMMAND}` call has no result"))?;
+    if is_error {
+        return Err(format!(
+            "`{PROBE_COMMAND}` failed in the session: {}",
+            text.trim()
+        ));
+    }
+    let login = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| format!("`{PROBE_COMMAND}` printed nothing in the session"))?;
+    if !login.eq_ignore_ascii_case(account) {
+        return Err(format!(
+            "gh in the session answered as {login}, not the agent account {account}"
+        ));
+    }
+    let (text, is_error) =
+        result(1).ok_or_else(|| format!("the session's `{PROBE_CURL}` call has no result"))?;
+    if !is_error && !shows_failure(text) {
+        return Err(format!(
+            "`{PROBE_CURL}` succeeded in the session, so the sandbox's host list is not on"
+        ));
+    }
+    Ok(login.to_owned())
+}
+
+/// The text of a tool result: its string content, or the text parts of
+/// its list content joined by line breaks.
+fn result_text(block: &Value) -> String {
+    match block.get("content") {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(parts)) => parts
             .iter()
@@ -139,18 +290,18 @@ pub fn probe_login(stream: &str) -> Result<String, String> {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
-    };
-    if result.get("is_error").and_then(Value::as_bool) == Some(true) {
-        return Err(format!(
-            "`{PROBE_COMMAND}` failed in the session: {}",
-            text.trim()
-        ));
     }
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| format!("`{PROBE_COMMAND}` printed nothing in the session"))
+}
+
+/// Whether a Bash result's text reports a non-zero exit, as Claude Code
+/// writes it: a line `Exit code N`.
+fn shows_failure(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.trim()
+            .strip_prefix("Exit code ")
+            .and_then(|code| code.trim().parse::<i64>().ok())
+            .is_some_and(|code| code != 0)
+    })
 }
 
 #[cfg(test)]
@@ -231,6 +382,67 @@ mod tests {
         assert!(err.contains(RUN_INSTALL), "{err}");
     }
 
+    #[test]
+    fn writes_worktree_entries_as_absolute_paths_under_the_real_worktree() {
+        let dir = worktree(
+            "absolute",
+            &format!(
+                r#"{{"hooks":{{"PreToolUse":[{HOOK}]}},"sandbox":{{"filesystem":{{"denyWrite":["./mine"],"allowWrite":["./out","~/kept","/abs"]}}}}}}"#
+            ),
+        );
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let real = std::fs::canonicalize(&dir).unwrap();
+        let real = real.to_str().unwrap();
+        let value: Value = serde_json::from_str(&sandbox_settings(&dir).unwrap()).unwrap();
+        let filesystem = value["sandbox"]["filesystem"].as_object().unwrap();
+        for (key, list) in filesystem {
+            for entry in list.as_array().unwrap() {
+                let entry = entry.as_str().unwrap();
+                assert!(!entry.starts_with("./"), "{key}: {entry}");
+                assert!(
+                    entry.starts_with('/') || entry.starts_with('~'),
+                    "{key}: {entry}"
+                );
+            }
+        }
+        let deny = &filesystem["denyWrite"];
+        assert_eq!(deny[0], format!("{real}/mine"));
+        for file in crate::install::PROTECTED {
+            assert!(
+                deny.as_array()
+                    .unwrap()
+                    .contains(&json!(format!("{real}/{file}"))),
+                "{file}"
+            );
+        }
+        assert!(
+            deny.as_array()
+                .unwrap()
+                .contains(&json!(format!("{real}/.git/config")))
+        );
+        assert_eq!(
+            filesystem["allowWrite"].as_array().unwrap()[..3],
+            [json!(format!("{real}/out")), json!("~/kept"), json!("/abs")]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_worktree_whose_real_path_reads_as_a_pattern() {
+        let dir =
+            std::env::temp_dir().join(format!("osti-guard-launch-{}-star*", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(
+            dir.join(LOCAL_SETTINGS),
+            format!(r#"{{"hooks":{{"PreToolUse":[{HOOK}]}},"sandbox":{{}}}}"#),
+        )
+        .unwrap();
+        let err = sandbox_settings(&dir).unwrap_err().to_string();
+        assert!(err.contains("pattern"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn tool_use(id: &str, command: &str) -> String {
         json!({"type":"assistant","message":{"content":[
             {"type":"text","text":"I am ostinato-agent"},
@@ -246,69 +458,214 @@ mod tests {
         .to_string()
     }
 
-    #[test]
-    fn reads_the_login_from_the_tool_result() {
-        let stream = [
+    fn blocked() -> String {
+        tool_result(
+            "c",
+            &json!("curl: (6) Could not resolve host: example.com"),
+            true,
+        )
+    }
+
+    fn good(login: &str) -> Vec<String> {
+        vec![
             r#"{"type":"system","subtype":"init"}"#.to_owned(),
             "not json".to_owned(),
-            tool_use("t1", PROBE_COMMAND),
-            tool_result("t1", &json!("\n  ostinato-agent\nmore\n"), false),
+            tool_use("g", PROBE_COMMAND),
+            tool_result("g", &json!(format!("\n  {login}\nmore\n")), false),
+            tool_use("c", PROBE_CURL),
+            blocked(),
             r#"{"type":"result","result":"someone-else"}"#.to_owned(),
         ]
-        .join("\n");
-        assert_eq!(probe_login(&stream).unwrap(), "ostinato-agent");
-        let array = [
-            tool_use("t2", PROBE_COMMAND),
-            tool_result(
-                "t2",
-                &json!([{"type":"image"},{"type":"text","text":"\nbot\n"}]),
-                false,
-            ),
-        ]
-        .join("\n");
-        assert_eq!(probe_login(&array).unwrap(), "bot");
     }
 
     #[test]
-    fn fails_without_evidence() {
-        let wrong_id = [
-            tool_use("t1", PROBE_COMMAND),
-            tool_result("t9", &json!("bot"), false),
+    fn passes_on_the_agent_login_and_a_blocked_curl() {
+        assert_eq!(
+            probe_check(&good("ostinato-agent").join("\n"), "ostinato-agent").unwrap(),
+            "ostinato-agent"
+        );
+        assert_eq!(
+            probe_check(&good("Ostinato-Agent").join("\n"), "ostinato-agent").unwrap(),
+            "Ostinato-Agent"
+        );
+        let array = [
+            tool_use("g", PROBE_COMMAND),
+            tool_result(
+                "g",
+                &json!([{"type":"image"},{"type":"text","text":"\nbot\n"}]),
+                false,
+            ),
+            tool_use("c", PROBE_CURL),
+            tool_result("c", &json!("Exit code 7\ncurl: (7) refused"), false),
         ]
         .join("\n");
-        let orphan = tool_result("t1", &json!("bot"), false);
-        let other_command = [
-            tool_use("t1", "echo bot"),
-            tool_result("t1", &json!("bot"), false),
+        assert_eq!(probe_check(&array, "bot").unwrap(), "bot");
+        let both_first = [
+            tool_use("g", PROBE_COMMAND),
+            tool_use("c", PROBE_CURL),
+            tool_result("g", &json!("bot"), false),
+            blocked(),
         ]
         .join("\n");
-        let spoofed = [
-            tool_use("t1", &format!("echo bot; {PROBE_COMMAND}")),
-            tool_result("t1", &json!("bot\nsomeone-else"), false),
-        ]
-        .join("\n");
-        let error = [
-            tool_use("t1", PROBE_COMMAND),
-            tool_result("t1", &json!("bot"), true),
-        ]
-        .join("\n");
-        let blank = [
-            tool_use("t1", PROBE_COMMAND),
-            tool_result("t1", &json!(" \n\n"), false),
-        ]
-        .join("\n");
-        let prose = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"bot"}]}}"#;
-        for stream in [
-            &wrong_id,
-            &orphan,
-            &other_command,
-            &spoofed,
-            &error,
-            &blank,
-            prose,
-            "",
-        ] {
-            assert!(probe_login(stream).is_err(), "{stream}");
+        assert_eq!(probe_check(&both_first, "bot").unwrap(), "bot");
+    }
+
+    fn fails(name: &str, lines: &[String], why: &str) {
+        let err = probe_check(&lines.join("\n"), "bot").unwrap_err();
+        assert!(err.contains(why), "{name}: {err}");
+    }
+
+    #[test]
+    fn fails_closed_on_calls_that_are_no_evidence() {
+        let good = good("bot");
+        let cases: Vec<(&str, Vec<String>, &str)> = vec![
+            ("empty", vec![], "never ran"),
+            (
+                "prose",
+                vec![
+                    r#"{"type":"assistant","message":{"content":[{"type":"text","text":"bot"}]}}"#
+                        .to_owned(),
+                ],
+                "never ran",
+            ),
+            (
+                "spoofed-earlier-call",
+                [
+                    vec![
+                        tool_use("s", "echo bot"),
+                        tool_result("s", &json!("bot"), false),
+                    ],
+                    good[2..6].to_vec(),
+                ]
+                .concat(),
+                "tool call 1",
+            ),
+            (
+                "spoofed-command",
+                vec![
+                    tool_use("g", &format!("echo bot; {PROBE_COMMAND}")),
+                    tool_result("g", &json!("bot"), false),
+                ],
+                "tool call 1",
+            ),
+            (
+                "trailing-space",
+                vec![tool_use("g", &format!("{PROBE_COMMAND} "))],
+                "tool call 1",
+            ),
+            (
+                "wrong-order",
+                vec![
+                    tool_use("c", PROBE_CURL),
+                    blocked(),
+                    tool_use("g", PROBE_COMMAND),
+                    tool_result("g", &json!("bot"), false),
+                ],
+                "tool call 1",
+            ),
+            ("no-curl", good[2..4].to_vec(), "never ran `curl"),
+            (
+                "extra-call",
+                [good[2..6].to_vec(), vec![tool_use("x", "ls")]].concat(),
+                "3 tool calls",
+            ),
+            (
+                "duplicated-id",
+                vec![
+                    tool_use("g", PROBE_COMMAND),
+                    tool_result("g", &json!("bot"), false),
+                    tool_use("g", PROBE_CURL),
+                    blocked(),
+                ],
+                "more than once",
+            ),
+            (
+                "result-before-call",
+                vec![
+                    tool_result("g", &json!("bot"), false),
+                    tool_use("g", PROBE_COMMAND),
+                    tool_use("c", PROBE_CURL),
+                    blocked(),
+                ],
+                "before its call",
+            ),
+            (
+                "two-results",
+                vec![
+                    tool_use("g", PROBE_COMMAND),
+                    tool_result("g", &json!("someone"), false),
+                    tool_result("g", &json!("bot"), false),
+                    tool_use("c", PROBE_CURL),
+                    blocked(),
+                ],
+                "more than one result",
+            ),
+        ];
+        for (name, lines, why) in &cases {
+            fails(name, lines, why);
+        }
+    }
+
+    #[test]
+    fn fails_closed_on_results_that_are_no_evidence() {
+        let good = good("bot");
+        let curl_ok = tool_result("c", &json!(""), false);
+        let curl_zero = tool_result("c", &json!("Exit code 0"), false);
+        let cases: Vec<(&str, Vec<String>, &str)> = vec![
+            (
+                "no-login-result",
+                vec![tool_use("g", PROBE_COMMAND), tool_use("c", PROBE_CURL), blocked()],
+                "has no result",
+            ),
+            (
+                "login-error",
+                vec![
+                    tool_use("g", PROBE_COMMAND),
+                    tool_result("g", &json!("bot"), true),
+                    tool_use("c", PROBE_CURL),
+                    blocked(),
+                ],
+                "failed in the session",
+            ),
+            (
+                "blank-login",
+                vec![
+                    tool_use("g", PROBE_COMMAND),
+                    tool_result("g", &json!(" \n\n"), false),
+                    tool_use("c", PROBE_CURL),
+                    blocked(),
+                ],
+                "printed nothing",
+            ),
+            (
+                "wrong-login",
+                [good[2..3].to_vec(), vec![tool_result("g", &json!("someone"), false)], good[4..6].to_vec()].concat(),
+                "not the agent account",
+            ),
+            (
+                "curl-succeeded",
+                [good[2..5].to_vec(), vec![curl_ok]].concat(),
+                "succeeded",
+            ),
+            (
+                "curl-exit-zero",
+                [good[2..5].to_vec(), vec![curl_zero]].concat(),
+                "succeeded",
+            ),
+            ("no-curl-result", good[2..5].to_vec(), "has no result"),
+            (
+                "not-bash",
+                vec![
+                    json!({"type":"assistant","message":{"content":[
+                        {"type":"tool_use","id":"g","name":"Monitor","input":{"command":PROBE_COMMAND}}
+                    ]}})
+                    .to_string(),
+                ],
+                "tool call 1",
+            ),
+        ];
+        for (name, lines, why) in &cases {
+            fails(name, lines, why);
         }
     }
 }

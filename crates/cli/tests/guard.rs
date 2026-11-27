@@ -3022,24 +3022,61 @@ fn sandbox_settings_prints_the_whole_block_with_osti_values_forced() -> TestResu
         sandbox["filesystem"]["denyRead"], installed["denyRead"],
         "every entry the install wrote, in order"
     );
-    let mut deny_write = vec![serde_json::json!("./mine")];
-    deny_write.extend(
-        installed["denyWrite"]
-            .as_array()
-            .ok_or("no denyWrite")?
-            .iter()
-            .cloned(),
-    );
-    assert_eq!(
-        sandbox["filesystem"]["denyWrite"],
-        serde_json::Value::Array(deny_write)
-    );
     assert!(
         installed["denyWrite"]
             .as_array()
             .ok_or("no denyWrite")?
             .contains(&"./.claude/settings.local.json".into())
     );
+    // Worktree entries come out under the worktree's real path, since a
+    // `./` entry in a flag may anchor somewhere else.
+    let real = dir.to_str().ok_or("not UTF-8")?;
+    let absolute = |entry: &serde_json::Value| -> Result<serde_json::Value, Box<dyn Error>> {
+        let text = entry.as_str().ok_or("not a string")?;
+        Ok(text
+            .strip_prefix("./")
+            .map_or_else(|| text.to_owned(), |rest| format!("{real}/{rest}"))
+            .into())
+    };
+    let mut deny_write = vec![serde_json::json!(format!("{real}/mine"))];
+    for entry in installed["denyWrite"].as_array().ok_or("no denyWrite")? {
+        deny_write.push(absolute(entry)?);
+    }
+    assert_eq!(
+        sandbox["filesystem"]["denyWrite"],
+        serde_json::Value::Array(deny_write)
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn sandbox_settings_names_worktree_files_by_their_real_absolute_path() -> TestResult {
+    let dir = scratch("sandbox-settings-absolute")?;
+    install_plain(&dir)?;
+    let out = sandbox_settings(&dir)?;
+    assert_eq!(code(&out), Some(0));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let sandbox = &value["sandbox"];
+    let real = dir.to_str().ok_or("not UTF-8")?;
+    for (key, list) in sandbox["filesystem"].as_object().ok_or("no filesystem")? {
+        for entry in list.as_array().ok_or("not a list")? {
+            let entry = entry.as_str().ok_or("not a string")?;
+            assert!(!entry.starts_with("./"), "{key}: {entry}");
+        }
+    }
+    let deny = sandbox["filesystem"]["denyWrite"]
+        .as_array()
+        .ok_or("no denyWrite")?;
+    for file in [
+        ".claude/settings.local.json",
+        ".claude/ostinato-session",
+        ".claude/settings.json",
+        ".git/config",
+        ".git/hooks",
+    ] {
+        assert!(deny.contains(&format!("{real}/{file}").into()), "{file}");
+    }
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -3069,9 +3106,20 @@ fn sandbox_settings_fails_with_nothing_printed_when_not_installed() -> TestResul
 const PROBE_CLAUDE_VAR: &str = "OSTINATO_PROBE_CLAUDE";
 const PROBE_TIMEOUT_VAR: &str = "OSTINATO_PROBE_TIMEOUT_SECS";
 
-/// A Bash call to gh and its result, in the shape `claude -p
-/// --output-format stream-json --verbose` prints them.
+/// A Bash call to gh and its result, then the curl call the sandbox
+/// refused and its result, in the shape `claude -p --output-format
+/// stream-json --verbose` prints them.
 fn probe_stream(login: &str, is_error: bool) -> String {
+    probe_stream_with(
+        login,
+        is_error,
+        "Exit code 6\ncurl: (6) Could not resolve host",
+        true,
+    )
+}
+
+/// [`probe_stream`] with the curl call's result given.
+fn probe_stream_with(login: &str, is_error: bool, curl: &str, curl_failed: bool) -> String {
     [
         serde_json::json!({"type":"system","subtype":"init"}),
         serde_json::json!({"type":"assistant","message":{"content":[
@@ -3082,6 +3130,14 @@ fn probe_stream(login: &str, is_error: bool) -> String {
             {"type":"tool_result","tool_use_id":"toolu_1","content":format!("{login}\n"),
              "is_error":is_error}
         ]}}),
+        serde_json::json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"toolu_2","name":"Bash",
+             "input":{"command":"curl -sS -m 10 -o /dev/null https://example.com"}}
+        ]}}),
+        serde_json::json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"toolu_2","content":curl,
+             "is_error":curl_failed}
+        ]}}),
         serde_json::json!({"type":"result","result":"test-bot"}),
     ]
     .iter()
@@ -3091,8 +3147,8 @@ fn probe_stream(login: &str, is_error: bool) -> String {
 }
 
 /// Writes a stand-in for claude into `dir`: it records the folder it runs
-/// in, its arguments and a copy of the `--settings` file beside itself,
-/// prints `stream`, then runs `tail`.
+/// in, its arguments and its `--settings` value beside itself, prints
+/// `stream`, then runs `tail`.
 fn fake_claude(dir: &Path, stream: &str, tail: &str) -> Result<PathBuf, Box<dyn Error>> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir)?;
@@ -3104,8 +3160,7 @@ fn fake_claude(dir: &Path, stream: &str, tail: &str) -> Result<PathBuf, Box<dyn 
             "#!/bin/sh\n\
              pwd -P > '{d}/cwd'\n\
              printf '%s\\n' \"$@\" > '{d}/args'\n\
-             cp \"$6\" '{d}/settings.json'\n\
-             echo \"$6\" > '{d}/settings-path'\n\
+             printf '%s' \"$6\" > '{d}/settings.json'\n\
              cat '{d}/stream.jsonl'\n\
              {tail}\n",
             d = dir.display()
@@ -3166,11 +3221,9 @@ fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
     let printed = String::from_utf8(sandbox_settings(&worktree)?.stdout)?;
     assert_eq!(
         std::fs::read_to_string(fake.join("settings.json"))?,
-        printed.trim_end()
+        printed.trim_end(),
+        "the --settings argument is the value itself"
     );
-    let used = std::fs::read_to_string(fake.join("settings-path"))?;
-    assert!(!Path::new(used.trim()).exists(), "{used}");
-    assert!(!used.trim().starts_with(&*worktree.to_string_lossy()));
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -3201,6 +3254,11 @@ fn probe_fails_closed() -> TestResult {
         ("is-error", probe_stream("test-bot", true), "exit 0"),
         ("prose-only", prose_only, "exit 0"),
         ("spoofed", spoofed, "exit 0"),
+        (
+            "curl-succeeded",
+            probe_stream_with("test-bot", false, "", false),
+            "exit 0",
+        ),
     ];
     for (name, stream, tail) in cases {
         let claude = fake_claude(&dir.join(name), &stream, tail)?;
@@ -3210,9 +3268,16 @@ fn probe_fails_closed() -> TestResult {
         assert!(out.stdout.is_empty(), "{name}");
         assert!(stderr.contains("probe failed"), "{name}: {stderr}");
     }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
 
-    // A session that never ends is stopped at the deadline, with whatever
-    // it started.
+#[test]
+fn probe_stops_a_session_that_never_ends_with_what_it_started() -> TestResult {
+    let dir = scratch("probe-slow")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    install_plain(&worktree)?;
     let claude = fake_claude(
         &dir.join("slow"),
         &probe_stream("test-bot", false),
@@ -3248,7 +3313,16 @@ fn probe_fails_closed() -> TestResult {
         "the session's own child {} is still running",
         bg.trim()
     );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
 
+#[test]
+fn probe_starts_nothing_without_claude_an_account_or_an_install() -> TestResult {
+    let dir = scratch("probe-missing")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    install_plain(&worktree)?;
     let missing = dir.join("no-such-claude");
     let out = probe(&worktree, &missing.to_string_lossy(), &[])?;
     assert_eq!(code(&out), Some(1));
@@ -3281,6 +3355,35 @@ fn probe_fails_closed() -> TestResult {
     let out = probe(&bare, &claude.to_string_lossy(), &[])?;
     assert_eq!(code(&out), Some(1));
     assert!(!dir.join("bare-fake/args").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn probe_waits_only_a_short_grace_for_output_after_the_session_exits() -> TestResult {
+    let dir = scratch("probe-grace")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    install_plain(&worktree)?;
+    let claude = fake_claude(
+        &dir.join("fake"),
+        &probe_stream("test-bot", false),
+        &format!(
+            "sleep 60 & echo $! > '{}'; exit 0",
+            dir.join("fake/bg-pid").display()
+        ),
+    )?;
+    let start = std::time::Instant::now();
+    let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+    let took = start.elapsed();
+    let bg = std::fs::read_to_string(dir.join("fake/bg-pid"))?;
+    Command::new("/bin/kill")
+        .args(["-KILL", bg.trim()])
+        .stderr(Stdio::null())
+        .status()?;
+    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+    assert_eq!(code(&out), Some(1));
+    assert!(String::from_utf8(out.stderr)?.contains("still open"));
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

@@ -12,7 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::CmdResult;
 use crate::{GuardAction, GuardArgs};
@@ -357,7 +357,8 @@ fn decide() -> Result<ostinato_guard::Decision, String> {
     ostinato_guard::run_hook(&event, &cwd).map_err(|err| err.to_string())
 }
 
-/// Names the program `osti guard probe` runs in place of `claude`.
+/// Names the program `osti guard probe` runs in place of `claude`, read
+/// only by a debug build, for the tests.
 const PROBE_CLAUDE_VAR: &str = "OSTINATO_PROBE_CLAUDE";
 
 /// Overrides how many seconds `osti guard probe` waits for its session.
@@ -366,12 +367,17 @@ const PROBE_TIMEOUT_VAR: &str = "OSTINATO_PROBE_TIMEOUT_SECS";
 /// How long `osti guard probe` waits for its session by default.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// How long the probe waits for the session's output to close once the
+/// session has exited.
+const PROBE_GRACE: Duration = Duration::from_secs(5);
+
 /// How often the probe checks whether its session has ended.
 const PROBE_POLL: Duration = Duration::from_millis(50);
 
 /// Runs `osti guard probe`: starts a short session in `worktree` with the
 /// value `osti guard sandbox-settings` prints, and passes only when gh in
-/// that session's sandbox answers as the agent account. Any doubt fails.
+/// that session's sandbox answers as the agent account and a request to a
+/// host off the sandbox's list fails. Any doubt fails.
 fn probe(worktree: &Path) -> CmdResult {
     let account = match ostinato_guard::Agent::from_env(|var| std::env::var_os(var))? {
         ostinato_guard::Agent::Account(identity) => identity.account().to_owned(),
@@ -393,24 +399,22 @@ fn probe(worktree: &Path) -> CmdResult {
         Err(std::env::VarError::NotPresent) => PROBE_TIMEOUT,
         Err(err) => return Err(format!("{PROBE_TIMEOUT_VAR}: {err}").into()),
     };
-    let program = std::env::var_os(PROBE_CLAUDE_VAR)
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "claude".into());
+    let program = if cfg!(debug_assertions) {
+        std::env::var_os(PROBE_CLAUDE_VAR)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "claude".into())
+    } else {
+        "claude".into()
+    };
     let settings = ostinato_guard::sandbox_settings(worktree)?;
-    let file = TempFile::new(&settings)?;
-    let stream = run_session(&program, worktree, &file.path, timeout)?;
-    let login =
-        ostinato_guard::probe_login(&stream).map_err(|why| format!("probe failed: {why}"))?;
-    if login != account {
-        return Err(format!(
-            "probe failed: gh in the session answered as {login}, not the agent account {account}"
-        )
-        .into());
-    }
+    let stream = run_session(&program, worktree, &settings, timeout)?;
+    let login = ostinato_guard::probe_check(&stream, &account)
+        .map_err(|why| format!("probe failed: {why}"))?;
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "osti guard probe: a sandboxed session in {} reaches GitHub as {account}",
+        "osti guard probe: a sandboxed session in {} reaches GitHub as {login} and \
+         nothing off the host list",
         worktree.display()
     )
     .and_then(|()| out.flush())
@@ -418,57 +422,27 @@ fn probe(worktree: &Path) -> CmdResult {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The `--settings` file the probe session starts with, outside the
-/// worktree, removed however the probe ends.
-struct TempFile {
-    path: PathBuf,
-}
-
-impl TempFile {
-    fn new(text: &str) -> Result<Self, String> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path =
-            std::env::temp_dir().join(format!("osti-probe-{}-{nanos}.json", std::process::id()));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|err| format!("could not create {}: {err}", path.display()))?;
-        let made = Self { path };
-        file.write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|err| format!("could not write {}: {err}", made.path.display()))?;
-        Ok(made)
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-/// Runs the probe session and returns what it printed. It runs in a
-/// process group of its own, so stopping it stops whatever it started.
+/// Runs the probe session with `settings` as its `--settings` value, the
+/// way a loop passes it, and returns what it printed. It runs in a process
+/// group of its own, so stopping it stops whatever it started.
 fn run_session(
     program: &std::ffi::OsStr,
     worktree: &Path,
-    settings: &Path,
+    settings: &str,
     timeout: Duration,
 ) -> Result<String, String> {
     let name = Path::new(program).display().to_string();
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| format!("{PROBE_TIMEOUT_VAR} is too large to wait for"))?;
     let mut child = Command::new(program)
         .args([
             "-p",
             ostinato_guard::PROBE_PROMPT,
             "--setting-sources",
             "project,local",
-        ])
-        .arg("--settings")
-        .arg(settings)
-        .args([
+            "--settings",
+            settings,
             "--permission-mode",
             "auto",
             "--model",
@@ -489,7 +463,6 @@ fn run_session(
         })?;
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
-    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -507,19 +480,21 @@ fn run_session(
             }
         }
     };
-    // Anything the session started that still holds its output is stopped
-    // too, so the probe never waits past its deadline or leaves it running.
-    let left = deadline.saturating_duration_since(Instant::now()) + PROBE_POLL;
-    let out = stdout.recv_timeout(left);
-    stop(&mut child);
-    let err = stderr.recv_timeout(PROBE_POLL).unwrap_or_default();
+    // The leader is reaped, so its pid, and the group's, may already be
+    // another process's: nothing is signalled from here on.
     if !status.success() {
+        let err = stderr.recv_timeout(PROBE_POLL).unwrap_or_default();
         return Err(format!(
             "probe failed: {name} exited with {status}: {}",
             String::from_utf8_lossy(&err).trim()
         ));
     }
-    let out = out.map_err(|_| format!("probe failed: {name}'s output never closed"))?;
+    let out = stdout.recv_timeout(PROBE_GRACE).map_err(|_| {
+        format!(
+            "probe failed: {name} exited but its output was still open after {} seconds",
+            PROBE_GRACE.as_secs()
+        )
+    })?;
     String::from_utf8(out)
         .map_err(|_| format!("probe failed: {name} printed text that is not UTF-8"))
 }
@@ -538,10 +513,11 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
     receive
 }
 
-/// Kills the session's process group, then the session itself if it is
-/// still there, and reaps it.
+/// Kills the session's process group while its leader is still unreaped,
+/// so the group id cannot yet belong to anyone else, then the leader
+/// itself, and reaps it. Run only before the leader has been reaped.
 fn stop(child: &mut std::process::Child) {
-    let _ = Command::new("kill")
+    let _ = Command::new("/bin/kill")
         .args(["-KILL", "--", &format!("-{}", child.id())])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
