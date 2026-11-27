@@ -7,9 +7,9 @@
 //! running `just check` gets the same results.
 
 use std::error::Error;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -24,6 +24,23 @@ fn scratch(name: &str) -> Result<PathBuf, Box<dyn Error>> {
     }
     std::fs::create_dir_all(&dir)?;
     Ok(dir.canonicalize()?)
+}
+
+/// A broken pipe only means the child exited before reading its input (#86).
+fn feed(child: &mut Child, input: &[u8]) -> TestResult {
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or("the child has no standard input")?;
+    match stdin.write_all(input) {
+        Err(err) if err.kind() != ErrorKind::BrokenPipe => {
+            drop(stdin);
+            child.kill().ok();
+            child.wait().ok();
+            Err(err.into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Says on purpose that the project has no agent account.
@@ -76,11 +93,7 @@ fn osti(
         }
     }
     let mut child = command.spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or("osti has no standard input")?
-        .write_all(stdin.as_bytes())?;
+    feed(&mut child, stdin.as_bytes())?;
     Ok(child.wait_with_output()?)
 }
 
@@ -331,11 +344,7 @@ fn bad_utf8_on_standard_input_exits_2() -> TestResult {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or("osti has no standard input")?
-        .write_all(&[0xff, 0xfe, b'{'])?;
+    feed(&mut child, &[0xff, 0xfe, b'{'])?;
     assert_eq!(child.wait()?.code(), Some(2));
     std::fs::remove_dir_all(&dir)?;
     Ok(())
@@ -536,11 +545,7 @@ fn install_writes_the_hook_once_and_keeps_other_settings() -> TestResult {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        child
-            .stdin
-            .take()
-            .ok_or("sh has no standard input")?
-            .write_all(event.as_bytes())?;
+        feed(&mut child, event.as_bytes())?;
         assert_eq!(child.wait()?.code(), Some(code), "{event}");
     }
     std::fs::remove_dir_all(&dir)?;
@@ -2396,11 +2401,7 @@ fn run_start(
         "hook_event_name": "SessionStart",
         "source": "startup",
     });
-    child
-        .stdin
-        .take()
-        .ok_or("sh has no standard input")?
-        .write_all(event.to_string().as_bytes())?;
+    feed(&mut child, event.to_string().as_bytes())?;
     Ok(child.wait_with_output()?)
 }
 
