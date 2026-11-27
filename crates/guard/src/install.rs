@@ -269,7 +269,7 @@ fn keep_hooks_on(settings: &mut Json) -> Result<(), String> {
     Ok(())
 }
 
-fn is_guard_hook(hook: &Json) -> bool {
+pub(crate) fn is_guard_hook(hook: &Json) -> bool {
     hook.get("command")
         .and_then(Json::as_str)
         .is_some_and(|c| c.ends_with(SUFFIX))
