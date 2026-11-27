@@ -2963,7 +2963,10 @@ fn sandbox_settings(worktree: &Path) -> Result<Output, Box<dyn Error>> {
 fn sandbox_settings_prints_the_whole_block_with_osti_values_forced() -> TestResult {
     let dir = scratch("sandbox-settings")?;
     let mut settings = install_plain(&dir)?;
+    let installed = settings["sandbox"]["filesystem"].clone();
     let file = dir.join(".claude/settings.local.json");
+    settings["sandbox"]["filesystem"]["denyRead"] = serde_json::json!([]);
+    settings["sandbox"]["filesystem"]["denyWrite"] = serde_json::json!(["./mine"]);
     settings["sandbox"]["enabled"] = false.into();
     settings["sandbox"]["network"]["strictAllowlist"] = false.into();
     settings["sandbox"]["network"]["allowedDomains"] = serde_json::json!(["example.org"]);
@@ -3015,14 +3018,28 @@ fn sandbox_settings_prints_the_whole_block_with_osti_values_forced() -> TestResu
             "~/.cargo/git"
         ])
     );
-    let deny_write = sandbox["filesystem"]["denyWrite"]
-        .as_array()
-        .ok_or("no denyWrite")?;
-    assert!(deny_write.contains(&"./.claude/settings.local.json".into()));
-    let deny_read = sandbox["filesystem"]["denyRead"]
-        .as_array()
-        .ok_or("no denyRead")?;
-    assert!(deny_read.contains(&"~/.config/gh".into()));
+    assert_eq!(
+        sandbox["filesystem"]["denyRead"], installed["denyRead"],
+        "every entry the install wrote, in order"
+    );
+    let mut deny_write = vec![serde_json::json!("./mine")];
+    deny_write.extend(
+        installed["denyWrite"]
+            .as_array()
+            .ok_or("no denyWrite")?
+            .iter()
+            .cloned(),
+    );
+    assert_eq!(
+        sandbox["filesystem"]["denyWrite"],
+        serde_json::Value::Array(deny_write)
+    );
+    assert!(
+        installed["denyWrite"]
+            .as_array()
+            .ok_or("no denyWrite")?
+            .contains(&"./.claude/settings.local.json".into())
+    );
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -3173,12 +3190,17 @@ fn probe_fails_closed() -> TestResult {
         {"type":"text","text":"test-bot"}
     ]}})
     .to_string();
+    let spoofed = probe_stream("test-bot", false).replace(
+        "\"gh api user --jq .login\"",
+        "\"echo test-bot; gh api user --jq .login\"",
+    );
     let cases = [
         ("wrong-login", probe_stream("someone-else", false), "exit 0"),
         ("non-zero", probe_stream("test-bot", false), "exit 3"),
         ("no-result", no_result, "exit 0"),
         ("is-error", probe_stream("test-bot", true), "exit 0"),
         ("prose-only", prose_only, "exit 0"),
+        ("spoofed", spoofed, "exit 0"),
     ];
     for (name, stream, tail) in cases {
         let claude = fake_claude(&dir.join(name), &stream, tail)?;
@@ -3194,7 +3216,10 @@ fn probe_fails_closed() -> TestResult {
     let claude = fake_claude(
         &dir.join("slow"),
         &probe_stream("test-bot", false),
-        "sleep 30 & exec sleep 30",
+        &format!(
+            "sleep 30 & echo $! > '{}'; exec sleep 30",
+            dir.join("slow/bg-pid").display()
+        ),
     )?;
     let start = std::time::Instant::now();
     let out = probe(
@@ -3205,6 +3230,24 @@ fn probe_fails_closed() -> TestResult {
     assert!(start.elapsed() < std::time::Duration::from_secs(15));
     assert_eq!(code(&out), Some(1));
     assert!(String::from_utf8(out.stderr)?.contains("did not finish"));
+    let bg = std::fs::read_to_string(dir.join("slow/bg-pid"))?;
+    let mut gone = false;
+    for _ in 0..40 {
+        let alive = Command::new("kill")
+            .args(["-0", bg.trim()])
+            .stderr(Stdio::null())
+            .status()?;
+        if !alive.success() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        gone,
+        "the session's own child {} is still running",
+        bg.trim()
+    );
 
     let missing = dir.join("no-such-claude");
     let out = probe(&worktree, &missing.to_string_lossy(), &[])?;

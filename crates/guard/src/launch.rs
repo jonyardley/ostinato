@@ -92,8 +92,10 @@ fn has_guard_hook(settings: &Json) -> bool {
 
 /// The login gh answered with in a probe session's `stream-json` output:
 /// the first non-empty line of the result of the first Bash call whose
-/// command runs [`PROBE_COMMAND`]. Only the tool result counts, never what
-/// the model says. Lines that are not JSON are passed over.
+/// command, trimmed, is exactly [`PROBE_COMMAND`], so a command that also
+/// prints something of its own (`echo bot; gh api user ...`) is no
+/// evidence. Only the tool result counts, never what the model says. Lines
+/// that are not JSON are passed over.
 ///
 /// # Errors
 ///
@@ -118,7 +120,7 @@ pub fn probe_login(stream: &str) -> Result<String, String> {
                 && block
                     .pointer("/input/command")
                     .and_then(Value::as_str)
-                    .is_some_and(|command| command.contains("gh api user"))
+                    .is_some_and(|command| command.trim() == PROBE_COMMAND)
         })
         .and_then(|block| block.get("id").and_then(Value::as_str))
         .ok_or_else(|| format!("the session never ran `{PROBE_COMMAND}` with the Bash tool"))?;
@@ -280,6 +282,11 @@ mod tests {
             tool_result("t1", &json!("bot"), false),
         ]
         .join("\n");
+        let spoofed = [
+            tool_use("t1", &format!("echo bot; {PROBE_COMMAND}")),
+            tool_result("t1", &json!("bot\nsomeone-else"), false),
+        ]
+        .join("\n");
         let error = [
             tool_use("t1", PROBE_COMMAND),
             tool_result("t1", &json!("bot"), true),
@@ -295,6 +302,7 @@ mod tests {
             &wrong_id,
             &orphan,
             &other_command,
+            &spoofed,
             &error,
             &blank,
             prose,

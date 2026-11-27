@@ -1,4 +1,5 @@
-//! `osti guard` and `osti guard install`: owned by lane C (guards).
+//! `osti guard`, `osti guard install`, `osti guard sandbox-settings` and
+//! `osti guard probe`: owned by lane C (guards).
 //!
 //! Bare `osti guard` is a Claude Code `PreToolUse` hook: it reads the event on
 //! standard input and exits 2 to refuse the command, with the reason on

@@ -861,7 +861,18 @@ list, Claude Code counts host lists only from user, managed or flag
 settings, and a flag holding any sandbox list drops every sandbox list
 from the local settings (#53). A live probe with the whole block in the
 flag reached GitHub as the agent account (#60). The value is built in
-memory and written in one go. It fails, printing nothing, when the
+memory and written in one go.
+
+Starting from the installed block is on purpose, so a project's own
+allowances, such as Intrada's simulator entries, keep working under the
+flag. It also lifts them to flag precedence, above every project and
+local file. The local file sits outside git, and sessions cannot edit
+it: the install's `Edit` deny rules keep the file tools off it and the
+sandbox's `denyWrite` keeps shell commands off it. Anything a project
+adds there widens every loop session started in that worktree, and
+whoever adds an entry owns that choice, as "How it merges" says.
+
+It fails, printing nothing, when the
 local settings are missing, unreadable, not a JSON object, hold no guard
 hook or no `sandbox` object, or have a block of the wrong shape; the
 message says to run `osti guard install` first.
@@ -878,7 +889,10 @@ temporary file outside the worktree, removed afterwards, and runs
 
 in the worktree, asking the session to run `gh api user --jq .login`
 once with the Bash tool. It reads the answer from that Bash call's tool
-result in the session's output, never from what the model says, and
+result in the session's output, never from what the model says. Only a
+call whose command is exactly that one counts, so one that also prints
+something of its own (`echo <login>; gh api user ...`) is no evidence.
+It
 passes only when the first line is the agent account; then it prints one
 line naming the account. It fails, with the reason, when claude cannot
 be found, does not finish within 180 seconds (it is stopped, with
