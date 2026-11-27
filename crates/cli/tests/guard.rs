@@ -26,16 +26,19 @@ fn scratch(name: &str) -> Result<PathBuf, Box<dyn Error>> {
     Ok(dir.canonicalize()?)
 }
 
-/// Writes `input` to `child`'s standard input and closes it. A broken pipe
-/// means the child exited before reading it all, which some tests expect, so
-/// the caller goes on to read the exit code and output.
+/// A broken pipe only means the child exited before reading its input (#86).
 fn feed(child: &mut Child, input: &[u8]) -> TestResult {
     let mut stdin = child
         .stdin
         .take()
         .ok_or("the child has no standard input")?;
     match stdin.write_all(input) {
-        Err(err) if err.kind() != ErrorKind::BrokenPipe => Err(err.into()),
+        Err(err) if err.kind() != ErrorKind::BrokenPipe => {
+            drop(stdin);
+            child.kill().ok();
+            child.wait().ok();
+            Err(err.into())
+        }
         _ => Ok(()),
     }
 }
