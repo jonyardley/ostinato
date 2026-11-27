@@ -202,10 +202,9 @@ corrections from you, a lower cost per merge.
 
 A session parks when it needs something only you have (a key, a sign-in,
 a device), when the plan does not say, when it is stuck twice, or when
-it meets a permission prompt. The
-issue gets the needs-owner label and one plain question, and the loop
-takes the next ready issue. Answer, add the ready label again, and the
-loop picks it back up.
+it meets a permission prompt. The issue gets the needs-owner label and
+one plain question, and the loop takes the next ready issue. Answer, add
+the ready label again, and the loop picks it back up.
 
 A limit stops the whole run: 3 hours in one session, 45 minutes of
 silence, 3 issues, $150 of spend in 24 hours at API prices, or the
@@ -248,8 +247,9 @@ design for letting GitHub merge a pull request that passes a risk check.
 
 The run record is one file per project on your Mac, never in a repo
 ([docs/record-format.md](docs/record-format.md)). A sandboxed session
-cannot write it, so its stage, draft and parked lines wait in an outbox in
-its worktree until the loop adds them as the attempt ends. Each step of an attempt also posts a short note on the issue.
+cannot write it, so its stage, draft and parked lines wait in an outbox
+in its worktree until the loop adds them as the attempt ends. Each step
+of an attempt also posts a short note on the issue.
 
 ## What it costs
 
