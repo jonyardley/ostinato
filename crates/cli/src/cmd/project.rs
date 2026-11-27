@@ -11,17 +11,17 @@ pub fn run(args: &ProjectArgs) -> CmdResult {
         ProjectAction::Check { working_tree } => {
             let mut options = CheckOptions::default();
             options.working_tree = working_tree;
-            let problems = ostinato_project::check(&options)?;
-            if problems.is_empty() {
-                let from = if working_tree {
-                    "the working tree"
-                } else {
-                    "origin/main"
-                };
-                println!("ostinato/ is valid, read from {from}.");
+            let checked = ostinato_project::check(&options)?;
+            if checked.problems.is_empty() {
+                match &checked.commit {
+                    Some(commit) => println!(
+                        "ostinato/ is valid, read from origin/main at {commit} (local copy, not fetched)."
+                    ),
+                    None => println!("ostinato/ is valid, read from the working tree."),
+                }
                 return Ok(ExitCode::SUCCESS);
             }
-            for problem in &problems {
+            for problem in &checked.problems {
                 eprintln!("{problem}");
             }
             Ok(ExitCode::FAILURE)

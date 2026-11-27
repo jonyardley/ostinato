@@ -174,7 +174,8 @@ fn toml_with(from: &str, to: &str) -> Vec<(&'static str, String)> {
 
 #[test]
 fn a_valid_folder_passes() -> TestResult {
-    let out = osti(&repo("valid", &valid())?, &[])?;
+    let dir = repo("valid", &valid())?;
+    let out = osti(&dir, &[])?;
     let stdout = String::from_utf8(out.stdout)?;
     assert_eq!(
         out.status.code(),
@@ -182,8 +183,61 @@ fn a_valid_folder_passes() -> TestResult {
         "{}",
         String::from_utf8(out.stderr)?
     );
-    assert_eq!(stdout.lines().count(), 1);
-    assert!(stdout.contains("valid"), "{stdout}");
+    let commit = rev_parse(&dir, &["--short", "refs/remotes/origin/main"])?;
+    assert_eq!(
+        stdout,
+        format!(
+            "ostinato/ is valid, read from origin/main at {commit} (local copy, not fetched).\n"
+        )
+    );
+    Ok(())
+}
+
+fn rev_parse(dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+    let mut command = Command::new("git");
+    command
+        .arg("rev-parse")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null());
+    clear_git_vars(&mut command);
+    let out = command.output()?;
+    if !out.status.success() {
+        return Err(format!("git rev-parse {args:?} failed").into());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+#[test]
+fn a_local_tag_named_origin_main_does_not_shadow_the_remote() -> TestResult {
+    let dir = repo("shadow", &valid())?;
+    std::fs::write(dir.join("ostinato/project.toml"), "osti = ")?;
+    git(&dir, &["add", "--all"])?;
+    git(
+        &dir,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--quiet",
+            "-m",
+            "broken",
+        ],
+    )?;
+    git(&dir, &["tag", "origin/main"])?;
+    git(&dir, &["branch", "origin/main"])?;
+    let out = osti(&dir, &[])?;
+    let stdout = String::from_utf8(out.stdout)?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8(out.stderr)?
+    );
+    let commit = rev_parse(&dir, &["--short", "refs/remotes/origin/main"])?;
+    assert!(stdout.contains(&format!(" at {commit} ")), "{stdout}");
     Ok(())
 }
 
@@ -332,12 +386,33 @@ fn plan_sections_empty() -> TestResult {
 }
 
 #[test]
+fn plan_blank_entries() -> TestResult {
+    one_problem(
+        "blank-section",
+        &toml_with("\"Files\"", "\" \""),
+        "project.toml",
+        "plan.sections has a blank entry",
+    )?;
+    one_problem(
+        "blank-screen-path",
+        &toml_with("[\"widget/**\"]", "[\"widget/**\", \"\"]"),
+        "project.toml",
+        "plan.screen_paths has a blank entry",
+    )
+}
+
+#[test]
 fn limits_not_positive() -> TestResult {
     for (n, (from, to, key)) in [
         ("spend_24h_usd = 150", "spend_24h_usd = 0", "spend_24h_usd"),
         (
             "spend_24h_usd = 150",
             "spend_24h_usd = -1.5",
+            "spend_24h_usd",
+        ),
+        (
+            "spend_24h_usd = 150",
+            "spend_24h_usd = inf",
             "spend_24h_usd",
         ),
         ("session_hours = 3", "session_hours = 0", "session_hours"),
@@ -489,12 +564,19 @@ fn missing_origin_main_says_to_fetch() -> TestResult {
 #[test]
 fn runs_from_a_subfolder() -> TestResult {
     let dir = repo("subfolder", &valid())?;
-    let out = osti(&dir.join("ostinato"), &[])?;
+    for args in [&[][..], &["--working-tree"][..]] {
+        let out = osti(&dir.join("ostinato"), args)?;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8(out.stderr)?
+        );
+    }
+    let out = osti(&dir.join("ostinato"), &["--working-tree"])?;
     assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8(out.stderr)?
+        String::from_utf8(out.stdout)?,
+        "ostinato/ is valid, read from the working tree.\n"
     );
     Ok(())
 }

@@ -152,14 +152,27 @@ pub struct AgentToken {
     pub keychain_account: String,
 }
 
-/// Checks the folder and lists every problem in it, none when it is valid.
+/// What a check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Checked {
+    /// Every problem, none when the folder is valid.
+    pub problems: Vec<Problem>,
+    /// The origin/main commit read, abbreviated; `None` for the working tree.
+    pub commit: Option<String>,
+}
+
+/// Checks the folder and lists every problem in it.
 ///
 /// # Errors
 ///
 /// When the folder cannot be read: no origin/main, or git or the disk
 /// failing.
-pub fn check(options: &CheckOptions) -> Result<Vec<Problem>, ProjectError> {
-    read(*options).map(|(_, problems)| problems)
+pub fn check(options: &CheckOptions) -> Result<Checked, ProjectError> {
+    let source = Source::open(options.working_tree)?;
+    let (_, problems) = read(&source)?;
+    let commit = source.short_commit()?;
+    Ok(Checked { problems, commit })
 }
 
 /// Reads the folder for use, refusing it if it has any problem.
@@ -168,14 +181,17 @@ pub fn check(options: &CheckOptions) -> Result<Vec<Problem>, ProjectError> {
 ///
 /// As [`check`], or [`ProjectError::Invalid`] with every problem.
 pub fn load(options: &CheckOptions) -> Result<Project, ProjectError> {
-    match read(*options)? {
+    load_from(&Source::open(options.working_tree)?)
+}
+
+fn load_from(source: &Source) -> Result<Project, ProjectError> {
+    match read(source)? {
         (Some(project), problems) if problems.is_empty() => Ok(project),
         (_, problems) => Err(ProjectError::Invalid(problems)),
     }
 }
 
-fn read(options: CheckOptions) -> Result<(Option<Project>, Vec<Problem>), ProjectError> {
-    let source = Source::open(options.working_tree)?;
+fn read(source: &Source) -> Result<(Option<Project>, Vec<Problem>), ProjectError> {
     let mut problems = Vec::new();
     let mut text = |file: &'static str, required: bool| -> Result<Option<String>, ProjectError> {
         match source.read(file)? {
@@ -290,8 +306,19 @@ fn check_settings(settings: &Settings, problems: &mut Vec<Problem>) {
     if settings.plan.sections.is_empty() {
         say("plan.sections is empty".to_owned());
     }
+    for (key, entries) in [
+        ("plan.sections", &settings.plan.sections),
+        ("plan.screen_paths", &settings.plan.screen_paths),
+    ] {
+        if entries.iter().any(|entry| is_blank(entry)) {
+            say(format!("{key} has a blank entry"));
+        }
+    }
     let limits = &settings.limits;
-    if limits.spend_24h_usd.is_some_and(|v| v.is_nan() || v <= 0.0) {
+    if limits
+        .spend_24h_usd
+        .is_some_and(|v| !v.is_finite() || v <= 0.0)
+    {
         say("limits.spend_24h_usd is not positive".to_owned());
     }
     for (key, value) in [
@@ -339,8 +366,13 @@ mod tests {
 
     #[test]
     fn load_refuses_a_folder_with_problems() {
-        let options = CheckOptions { working_tree: true };
-        match load(&options) {
+        let root = std::env::temp_dir().join(format!("osti-project-load-{}", std::process::id()));
+        let folder = root.join("ostinato");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("brief.md"), " \n").unwrap();
+        let loaded = load_from(&Source::Disk(root.clone()));
+        std::fs::remove_dir_all(&root).unwrap();
+        match loaded {
             Err(ProjectError::Invalid(problems)) => assert_eq!(problems.len(), 3, "{problems:?}"),
             other => panic!("expected Invalid, got {other:?}"),
         }

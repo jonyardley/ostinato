@@ -7,14 +7,26 @@ pub(crate) const HEADINGS: [&str; 3] = ["Waits for the owner", "Large", "Unsure 
 /// follows it before the next heading. Fenced code is skipped.
 pub(crate) fn headings(text: &str) -> Vec<(String, bool)> {
     let mut found: Vec<(String, bool)> = Vec::new();
-    let mut fenced = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("```") || line.starts_with("~~~") {
-            fenced = !fenced;
-            continue;
+    let mut open: Option<(char, usize)> = None;
+    for raw in text.lines() {
+        let indented = indent(raw) >= 4;
+        let line = raw.trim();
+        let marker = if indented { None } else { fence(line) };
+        match (open, marker) {
+            (None, Some((mark, count, _))) => {
+                open = Some((mark, count));
+                continue;
+            }
+            (Some((mark, count)), Some((closing, length, bare)))
+                if closing == mark && length >= count && bare =>
+            {
+                open = None;
+                continue;
+            }
+            (Some(_), _) => continue,
+            (None, None) => {}
         }
-        if fenced {
+        if indented {
             continue;
         }
         if let Some(title) = heading(line) {
@@ -26,6 +38,27 @@ pub(crate) fn headings(text: &str) -> Vec<(String, bool)> {
         }
     }
     found
+}
+
+/// The line's leading columns, a tab reaching the next multiple of four.
+fn indent(line: &str) -> usize {
+    let mut columns = 0;
+    for c in line.chars() {
+        match c {
+            ' ' => columns += 1,
+            '\t' => columns += 4 - columns % 4,
+            _ => break,
+        }
+    }
+    columns
+}
+
+/// A fence's marker, its length, and whether nothing follows it.
+fn fence(line: &str) -> Option<(char, usize, bool)> {
+    let mark = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let rest = line.trim_start_matches(mark);
+    let count = line.len() - rest.len();
+    (count >= 3).then(|| (mark, count, rest.trim().is_empty()))
 }
 
 fn heading(line: &str) -> Option<&str> {
@@ -83,5 +116,24 @@ mod tests {
         let found =
             headings("#hashtag\n```\n# in code\n- in code\n```\n## Large\n-\n-x\n12 items\n");
         assert_eq!(found, vec![("Large".to_owned(), false)]);
+    }
+
+    #[test]
+    fn a_fence_closes_only_on_its_own_marker() {
+        let text = "```\n~~~\n# in code\n``\n````\n## Large\n- item\n~~~~\n## in tildes\n~~~~ not a close\n~~~\n# still in tildes\n";
+        assert_eq!(headings(text), vec![("Large".to_owned(), true)]);
+    }
+
+    #[test]
+    fn indented_lines_are_not_headings_or_items() {
+        let found =
+            headings("## Large\n    - code\n    # code\n\t# tabbed\n   ## Unsure means wait\n");
+        assert_eq!(
+            found,
+            vec![
+                ("Large".to_owned(), false),
+                ("Unsure means wait".to_owned(), false),
+            ]
+        );
     }
 }
