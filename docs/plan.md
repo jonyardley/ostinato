@@ -29,7 +29,7 @@ own sessions.
 | C. Guards | The hook a session runs before each command, `osti guard` | Opus, medium | Foundation merged | #3, done |
 | D. Intrada adopts it | Superseded by epic #61. Intrada took the loop out on 19 Nov 2026 (jonyardley/intrada#2909), and the loop now lives here | | | jonyardley/intrada#2854, closed |
 | E. The Ostinato card | Show a run on its workspace's card, as the Details tab in the agents panel | Opus, high, a Cockpit session | A done; tracks jonyardley/cmux-cockpit#397, #388, #398 and #399; #399 also waits on a real run from the loop (epic #61, lane 5) and ostinato#20 | The Cockpit's Details tab epic, jonyardley/cmux-cockpit#400 |
-| F. Weekly report | `osti report`, trends across the records | Sonnet, medium; reviewed as the global rules set it | About 20 real attempts in the records | #4, now lane 16 of epic #61 |
+| F. Weekly report | `osti report`, trends across the records | Opus, medium, as every lane of epic #61 | About 20 real attempts in the records | #4, now lane 16 of epic #61 |
 
 Each lane's pull request is reviewed before it goes ready, as the global
 rules in ~/.claude/CLAUDE.md, section "Subagents, review and lane size", set
@@ -77,9 +77,9 @@ backstop (#11). The real lock sits on GitHub's side and on the machine.
 
 | Work | What it does | Waits on |
 | --- | --- | --- |
-| #11 | Loop sessions act through a GitHub identity (the machine account ostinato-agent) that can push branches, open draft pull requests and comment, but cannot merge | The first real run of jonyardley/intrada#2854 |
-| #16 | `osti guard install` hands a session that identity and nothing else does | The first real run of jonyardley/intrada#2854 |
-| #18 | Loops run as a separate Mac user with no access to Jon's logins | Jon's decision on #18's plan |
+| #11 | Loop sessions act through a GitHub identity (the machine account ostinato-agent) that can push branches, open draft pull requests and comment, but cannot merge | Closed |
+| #16 | `osti guard install` hands a session that identity and nothing else does | Closed |
+| #18 | Loops run as a separate Mac user with no access to Jon's logins | Closed; Jon chose the sandbox on 14 Nov 2026. Raised again by epic #61 as an open decision (docs/decisions.md) |
 | #19 | Closed the gaps the review of #17 found | Done |
 
 ## Who owns which files

@@ -128,8 +128,10 @@ the design for when he does (hdn#12, decision 3).
   the reviewer marks what it would have merged, and the owner checks its
   calls.
 
-The old loop parked on a fixed list of sensitive paths. That list is not
-carried over; the policy replaces it. Lane 14 builds the check.
+The old loop parked on a fixed list of sensitive paths, read by its park
+step. Lane 3b ports that park step in phase 1, and what it reads until the
+risk check exists is still to settle in that lane. Once lane 14 builds the
+check, the policy decides what waits.
 
 ## Learning
 
@@ -175,7 +177,8 @@ read, or an attempt osti could not price, counts as past the spend limit.
 
 This differs from the old loop, which parked an issue that hit the session
 or silence limit and went on to the next. Here those stop the run too, as
-decision 5 says. The attempt still ends with its reason in the record.
+decision 5 says. Whether the issue is also parked, and with which code, is
+open for lanes 3a and 8.
 
 ### Park reason codes
 
@@ -199,11 +202,12 @@ The old loop's codes:
 | A second failed review, QA or CI round | `failed_rounds` |
 
 `waiting` and `session_failed` are not yet in docs/record-format.md's list;
-the lane that first writes them adds them there. The old loop's
-`silence`, `time_cap` and `sensitive_diff` codes stay in that list for old
-records, but this loop does not park with them: the first two stop the run
-and the third is replaced by the risk policy. A run stopped by a limit says
-why on `run_ended` (`--field stopped=spend_cap`, for example).
+the lane that first writes them adds them there. The old loop also parked
+with `silence`, `time_cap` and `sensitive_diff`, which stay in that list.
+How this loop uses them follows from the two open points above: the limits
+that now stop the run, and the park step before the risk check. A run
+stopped by a limit says why on `run_ended` (`--field stopped=spend_cap`,
+for example).
 
 ## Identity and the sandbox
 

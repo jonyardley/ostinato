@@ -115,6 +115,9 @@ same when the shell loop becomes Rust (phase 2 of #61).
 ## osti project check
 
 `osti project check` checks the folder: the format of each file, the
-version range, and the risk policy's headings. It reads origin/main;
-`--working-tree` checks the folder as it is on disk, which is what the
-project's own CI runs on a pull request.
+version range, and the risk policy's headings, and runs in the project's
+own CI.
+
+Lane 0 proposes, and lane 2 settles, that it reads origin/main by default
+and that `--working-tree` checks the folder as it is on disk, so the
+project's CI can check a pull request's own copy.

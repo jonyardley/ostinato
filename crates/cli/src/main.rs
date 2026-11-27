@@ -800,15 +800,24 @@ mod tests {
     fn guard_sandbox_settings_and_probe_take_a_worktree() {
         for action in ["sandbox-settings", "probe"] {
             assert!(Cli::try_parse_from(["osti", "guard", action]).is_err());
-            let cli =
-                Cli::try_parse_from(["osti", "guard", action, "--worktree", "/tmp/w"]).unwrap();
-            assert!(matches!(
-                cli.command,
-                Command::Guard(GuardArgs {
-                    action: Some(GuardAction::SandboxSettings { .. } | GuardAction::Probe { .. })
-                })
-            ));
         }
+        let settings =
+            Cli::try_parse_from(["osti", "guard", "sandbox-settings", "--worktree", "/tmp/w"])
+                .unwrap();
+        assert!(matches!(
+            settings.command,
+            Command::Guard(GuardArgs {
+                action: Some(GuardAction::SandboxSettings { .. })
+            })
+        ));
+        let probe =
+            Cli::try_parse_from(["osti", "guard", "probe", "--worktree", "/tmp/w"]).unwrap();
+        assert!(matches!(
+            probe.command,
+            Command::Guard(GuardArgs {
+                action: Some(GuardAction::Probe { .. })
+            })
+        ));
     }
 
     #[test]

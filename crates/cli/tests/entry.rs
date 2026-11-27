@@ -65,22 +65,39 @@ fn other_errors_exit_1() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn stubs_say_they_are_not_built() -> TestResult {
-    for args in [
-        &["loop"][..],
-        &["loop", "stop"],
-        &["project", "check"],
-        &["project", "check", "--working-tree"],
-        &["guard", "sandbox-settings", "--worktree", "."],
-        &["guard", "probe", "--worktree", "."],
-    ] {
-        let out = osti(args, "", &[])?;
-        let stderr = String::from_utf8(out.stderr)?;
-        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
-        assert!(stderr.contains("not built yet"), "{args:?}: {stderr}");
-    }
+/// Checks a stub command exits 1 and says it is not built yet.
+fn not_built(args: &[&str]) -> TestResult {
+    let out = osti(args, "", &[])?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+    assert!(stderr.contains("not built yet"), "{args:?}: {stderr}");
     Ok(())
+}
+
+#[test]
+fn loop_is_not_built_yet() -> TestResult {
+    not_built(&["loop"])
+}
+
+#[test]
+fn loop_stop_is_not_built_yet() -> TestResult {
+    not_built(&["loop", "stop"])
+}
+
+#[test]
+fn project_check_is_not_built_yet() -> TestResult {
+    not_built(&["project", "check"])?;
+    not_built(&["project", "check", "--working-tree"])
+}
+
+#[test]
+fn guard_sandbox_settings_is_not_built_yet() -> TestResult {
+    not_built(&["guard", "sandbox-settings", "--worktree", "."])
+}
+
+#[test]
+fn guard_probe_is_not_built_yet() -> TestResult {
+    not_built(&["guard", "probe", "--worktree", "."])
 }
 
 #[test]
