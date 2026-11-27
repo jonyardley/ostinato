@@ -29,20 +29,20 @@ Today you merge every pull request yourself.
 | `osti price`: one session at API prices, subagents included | Works |
 | The guard and the sandbox, set up by `osti guard install` | Works |
 | Sandboxed sessions reaching GitHub as the agent: `osti guard sandbox-settings`, `osti guard probe` | Works, see [docs/guards.md](docs/guards.md) |
-| `osti project check`: reads and checks a project's `ostinato/` folder | Planned, [#63](https://github.com/jonyardley/ostinato/issues/63) |
+| `osti project check`: reads and checks a project's `ostinato/` folder | Built and merged, [#63](https://github.com/jonyardley/ostinato/issues/63) |
 | `osti loop`: the worktree, the sessions, the limits, parking | Planned, [#64](https://github.com/jonyardley/ostinato/issues/64) |
 | The ready rules, and carrying on to the next ready issue | Planned, [#65](https://github.com/jonyardley/ostinato/issues/65) |
 | The builder, reviewer and QA briefs, with a test for each "Done looks like" line or QA fails the pull request | Planned, [#93](https://github.com/jonyardley/ostinato/issues/93) |
 | Up to two fix rounds, each a fresh session, then a park | Planned, [#71](https://github.com/jonyardley/ostinato/issues/71) |
 | The retro after every issue | Planned, [#72](https://github.com/jonyardley/ostinato/issues/72) |
-| The design step: a chosen mockup for a screen issue | Planned, [#73](https://github.com/jonyardley/ostinato/issues/73) |
-| The risk check, and auto-merge behind it | Planned, [#75](https://github.com/jonyardley/ostinato/issues/75) |
+| The design step: a chosen mockup for a screen issue | Deferred, [#73](https://github.com/jonyardley/ostinato/issues/73) |
+| The risk check, and auto-merge behind it | Deferred, [#75](https://github.com/jonyardley/ostinato/issues/75) |
 | An agent PM that drafts plans for you to approve | Planned, [#84](https://github.com/jonyardley/ostinato/issues/84) |
 | `osti watch`: a live terminal view of the loop | Planned, [#78](https://github.com/jonyardley/ostinato/issues/78) |
 | `osti report`: the weekly trends | Planned, [#4](https://github.com/jonyardley/ostinato/issues/4) |
 
-There are no release tags yet. The first, v0.1.0, is cut when the loop's
-first real run passes. The sections from here to "What it costs"
+There are no release tags yet. The first, v0.1.0, is cut at the
+milestone run (#66). The sections from here to "What it costs"
 describe the loop as designed.
 
 ## What Ostinato brings, what your project brings
@@ -182,7 +182,8 @@ osti fills a fixed brief for each role; no agent writes another's brief.
 | Retro | The plan, every round's findings, how the attempt ended | |
 
 The builder ends with a hand-over note: what it built, what it skipped
-and why.
+and why, where the logic lives, the riskiest spot, how to run it, and a
+lessons line.
 
 ## How it gets better
 
@@ -288,7 +289,7 @@ A project supplies one folder, `ostinato/`, at its root.
 | `osti write` | Adds a line to the run record and posts the issue note; for loop authors | Works |
 | `osti guard` | The hook each session runs before a command; `osti guard install` sets it up ([docs/guards.md](docs/guards.md)) | Works |
 | `osti guard sandbox-settings`, `osti guard probe` | Prints the settings a loop starts each session with, and checks before a run that a session started with them reaches GitHub as the agent ([docs/guards.md](docs/guards.md)) | Works |
-| `osti project check` | Checks a project's `ostinato/` folder, in its own CI | Planned, [#63](https://github.com/jonyardley/ostinato/issues/63) |
+| `osti project check` | Checks a project's `ostinato/` folder, in its own CI | Built and merged, [#63](https://github.com/jonyardley/ostinato/issues/63) |
 | `osti report` | The weekly trends across the run records | Planned, [#4](https://github.com/jonyardley/ostinato/issues/4) |
 
 `osti <command> --help` gives each command's options.

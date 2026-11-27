@@ -88,8 +88,10 @@ transcript repeats the original, so pricing both counts that work twice.
 
 Each role is a fresh session, given only what its job needs, as files. osti
 fills a fixed brief template for each role from the list below; no agent
-writes another's brief. Lane 3c builds the templates (#93), and lane 10 the
-fix round's fresh session (#71).
+writes another's brief. Lane 3a (#64) builds a minimal builder brief and
+the hand-over note ending with a lessons line, enough for the first real
+run (#92). Lane 3c (#93) then builds the reviewer and QA briefs and the
+note's full fields, and lane 10 the fix round's fresh session (#71).
 
 | Role | Given | Not given |
 | --- | --- | --- |
@@ -101,8 +103,9 @@ fix round's fresh session (#71).
 
 The builder ends with a hand-over note: what it built, what it skipped and
 why, where the logic lives, the riskiest spot, how to run it, and a lessons
-line. A builder that ends without one parks the issue. The reviewer reads
-that note in place of the builder's chat, so it judges the code as written.
+line. A builder that ends with no hand-over note and no draft parks the
+issue with `no_draft`. The reviewer reads that note in place of the
+builder's chat, so it judges the code as written.
 QA never sees the diff, so it tests what the thing does.
 
 ## Ready
@@ -240,7 +243,7 @@ The old loop's codes:
 | Waiting on nothing named, or on something the loop does not know | `waiting` |
 | A session that failed with an error | `session_failed` |
 | Working with no process behind it | `no_process` |
-| A turn that ended with no draft and no park note | `no_draft` |
+| A turn that ended with no draft and no park note, or a builder that ended with no hand-over note and no draft | `no_draft` |
 | The worktree could not be made | `no_worktree` |
 | A question, or a plan choice the owner has not made | `needs_decision` |
 | A second failed review, QA or CI round | `failed_rounds` |
