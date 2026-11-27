@@ -67,7 +67,8 @@ added lines with tests.
 
 Phase 1 is lanes 0 to 5, built in Rust from the start (Jon chose Rust
 first on 27 Nov 2026, so no shell loop is revived), phase 2 (#33) lane 6,
-and phase 3 (#26, Ostinato's own issues through the loop) the rest. Lanes 1, 3a, 3b, 14 and 15 get the second reviewer.
+and phase 3 (#26, Ostinato's own issues through the loop) the rest. Lanes
+1, 3a, 3b, 14 and 15 get the second reviewer.
 
 ## Identity work
 
@@ -99,7 +100,7 @@ folded in. CLAUDE.md carries the same map.
 | crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b | The loop, in Rust |
 | crates/project, crates/cli/src/cmd/project.rs, crates/cli/tests/project.rs | Loop lane 2 | Reading and checking a project's `ostinato/` folder |
 | crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Loop lane 6 | `osti spend`, read from the record through crates/record |
-| crates/project after lane 2 merges, or a new crate lane 3b names in its pull request | Loop lane 3b | The ready rules and trusted reads that `osti loop` picks with |
+| crates/project after lane 2 merges, or crates/loop | Loop lane 3b | The ready rules and trusted reads that `osti loop` picks with |
 | crates/repo-tools | 0. Foundation | The repo's own safety checks: the PR description check, the `gh pr ready` hook and the lint escape check |
 | Cargo.lock | Shared, written only by cargo | Every dependency's exact version |
 

@@ -29,7 +29,7 @@ this file supersedes it. The Build order board
 | crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b | The loop, in Rust |
 | crates/project, crates/cli/src/cmd/project.rs, crates/cli/tests/project.rs | Loop lane 2, project file | Reading and checking a project's `ostinato/` folder |
 | crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Loop lane 6, spend | `osti spend`, read from the record through crates/record |
-| crates/project after lane 2 merges, or a new crate lane 3b names in its pull request | Loop lane 3b, pick in Rust | The ready rules and trusted reads that `osti loop` picks with |
+| crates/project after lane 2 merges, or crates/loop | Loop lane 3b, pick in Rust | The ready rules and trusted reads that `osti loop` picks with |
 | Cargo.lock | Shared, written only by cargo | Every dependency's exact version |
 
 A lane edits only its own files. If it needs a change in someone else's file,
