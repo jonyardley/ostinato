@@ -1,9 +1,10 @@
 # Ostinato
 
-Ostinato is a small Rust kit that runs an unattended Claude Code loop on a
-project's GitHub issues and records what it does. You approve a plan and
-add a label; the loop builds the issue in its own worktree, has it reviewed
-and checked, and leaves you a draft pull request or one question. Its one
+Ostinato is a small Rust kit that will run an unattended Claude Code loop
+on a project's GitHub issues and records what it does. Once the loop is
+built, you approve a plan and add a label; the loop builds the issue in its
+own worktree, has it reviewed and checked, and leaves you a draft pull
+request or one question. Its one
 command, `osti`, also guards every session it starts: a session cannot
 merge, mark a pull request ready or push to main.
 
@@ -52,6 +53,7 @@ flowchart LR
         subgraph sandbox["Claude Code sandbox, one per worktree"]
             sessions["Builder, reviewer<br/>and QA sessions"]
             guard["osti guard<br/>before every command"]
+            outbox[("Outbox in<br/>the worktree")]
         end
         record[("Run record<br/>~/.local/state/ostinato/records")]
         readers["The Cockpit card, and planned:<br/>osti watch, osti report"]
@@ -66,15 +68,17 @@ flowchart LR
     guard -. refuses merge, ready, push to main .- sessions
     loop -->|reads ready issues| issues
     sessions -->|as ostinato-agent| prs
-    sessions -->|osti write| record
+    sessions -->|osti write| outbox
+    outbox -->|drained at attempt end| loop
     loop -->|osti write| record
     record --> readers
     prs -. only you merge .-> main
 ```
 
 The run record is one file per project on the machine, never in a repo
-([docs/record-format.md](docs/record-format.md)). Each step that writes to
-it also posts a short note on the issue.
+([docs/record-format.md](docs/record-format.md)). Only the loop writes it:
+a session's lines wait in an outbox in its worktree until the attempt ends.
+Each step of an attempt also posts a short note on the issue.
 
 ## What to expect
 
@@ -101,9 +105,9 @@ A project supplies one folder, `ostinato/`, at its root.
 
 1. Add `ostinato/project.toml` (settings, labels, limits, the osti version
    range) and `ostinato/brief.md` (the project's commands and order of
-   work).
-2. Install osti at a version the project names. Ostinato tags releases
-   from v0.2.0; the first tag is not cut yet.
+   work). Add `ostinato/risk.md`, the risk policy, before any auto-merge.
+2. Install osti at a version the project names. There are no release tags
+   yet; the first, v0.1.0, is cut when the loop's first real run passes.
 3. Give sessions the agent account, `ostinato-agent`, with its token in
    the Keychain under the service and account `project.toml` names.
 4. Create the labels: ready, needs-owner and in-flight, or the names in
