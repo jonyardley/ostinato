@@ -33,6 +33,10 @@ enum Command {
     Report(ReportArgs),
     /// Check a run record against the format.
     Check(CheckArgs),
+    /// Run the loop on this project's ready issues, from its main checkout.
+    Loop(LoopArgs),
+    /// Work with the project's `ostinato/` folder.
+    Project(ProjectArgs),
 }
 
 /// `osti write <event>`: the flags every event shares, then the event.
@@ -260,6 +264,52 @@ pub enum GuardAction {
         #[arg(long)]
         force: bool,
     },
+    /// Print the full `--settings` value a loop starts a session in this
+    /// worktree with: hooks kept on, and the sandbox block.
+    SandboxSettings {
+        /// The worktree the session runs in.
+        #[arg(long)]
+        worktree: PathBuf,
+    },
+    /// Start a short sandboxed session in this worktree and check that it
+    /// reaches GitHub as the agent account.
+    Probe {
+        /// The worktree to probe.
+        #[arg(long)]
+        worktree: PathBuf,
+    },
+}
+
+/// `osti loop` runs the loop; `osti loop stop` stops it.
+#[derive(Debug, Args)]
+pub struct LoopArgs {
+    #[command(subcommand)]
+    pub action: Option<LoopAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LoopAction {
+    /// Stop the running loop once its current attempt ends.
+    Stop,
+}
+
+/// `osti project <action>`.
+#[derive(Debug, Args)]
+pub struct ProjectArgs {
+    #[command(subcommand)]
+    pub action: ProjectAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectAction {
+    /// Check the project's `ostinato/` folder: its format, the osti version
+    /// range and the risk policy's headings.
+    Check {
+        /// Check the folder as it is in the working tree rather than on
+        /// origin/main, for the project's own CI.
+        #[arg(long)]
+        working_tree: bool,
+    },
 }
 
 /// `osti report`.
@@ -374,6 +424,8 @@ fn main() -> ExitCode {
         Command::Guard(args) => cmd::guard::run(&args),
         Command::Report(args) => cmd::report::run(&args),
         Command::Check(args) => cmd::check::run(&args),
+        Command::Loop(args) => cmd::loop_::run(&args),
+        Command::Project(args) => cmd::project::run(&args),
     };
     match result {
         Ok(code) => code,
@@ -712,6 +764,51 @@ mod tests {
         };
         assert_eq!(default_branches, ["trunk", "release"]);
         assert!(force);
+    }
+
+    #[test]
+    fn loop_runs_bare_or_stops() {
+        let bare = Cli::try_parse_from(["osti", "loop"]).unwrap();
+        assert!(matches!(
+            bare.command,
+            Command::Loop(LoopArgs { action: None })
+        ));
+        let stop = Cli::try_parse_from(["osti", "loop", "stop"]).unwrap();
+        assert!(matches!(
+            stop.command,
+            Command::Loop(LoopArgs {
+                action: Some(LoopAction::Stop)
+            })
+        ));
+    }
+
+    #[test]
+    fn project_check_reads_main_unless_told() {
+        let Command::Project(ProjectArgs {
+            action: ProjectAction::Check { working_tree },
+        }) = Cli::try_parse_from(["osti", "project", "check"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected project check");
+        };
+        assert!(!working_tree);
+        assert!(Cli::try_parse_from(["osti", "project"]).is_err());
+    }
+
+    #[test]
+    fn guard_sandbox_settings_and_probe_take_a_worktree() {
+        for action in ["sandbox-settings", "probe"] {
+            assert!(Cli::try_parse_from(["osti", "guard", action]).is_err());
+            let cli =
+                Cli::try_parse_from(["osti", "guard", action, "--worktree", "/tmp/w"]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Command::Guard(GuardArgs {
+                    action: Some(GuardAction::SandboxSettings { .. } | GuardAction::Probe { .. })
+                })
+            ));
+        }
     }
 
     #[test]

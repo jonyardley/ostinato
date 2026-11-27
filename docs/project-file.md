@@ -1,0 +1,120 @@
+# The project file
+
+What a project supplies to run Ostinato's loop: one folder, `ostinato/`, at
+its root. Everything else about the loop lives in Ostinato (docs/loop.md).
+Lane 2 builds the reading and checking (epic #61); until then `osti project
+check` says it is not built yet.
+
+The folder is `ostinato/`, not `.ostinato/`: the guard install already
+keeps `.ostinato/` out of git for the outbox.
+
+## The folder
+
+| File | Holds | Required |
+| --- | --- | --- |
+| `ostinato/project.toml` | Settings, below | Yes |
+| `ostinato/brief.md` | The project's part of the session brief: its commands, its order of work, where its lessons go | Yes |
+| `ostinato/risk.md` | The risk policy, in the format below | Yes, before any auto-merge |
+| `ostinato/qa.md` | How QA runs the real thing, such as a widget or a screenshot command | No |
+| `ostinato/sandbox.json` | Extra sandbox paths, domains and services, merged into the block osti writes | No |
+
+## project.toml
+
+The first version:
+
+```toml
+osti = "0.2"
+project = "jonyardley/handwritten-daily-notes"
+owner = "jonyardley"
+agent = "ostinato-agent"
+
+[labels]
+ready = "ready"
+needs_owner = "needs-owner"
+in_flight = "in-flight"
+
+[plan]
+sections = ["Done looks like", "Files", "Tests"]
+screen_paths = ["widget/**", "setup/**"]
+
+[commands]
+checks = "just pre-review"
+setup = ""
+
+[limits]
+spend_24h_usd = 150
+session_hours = 3
+silence_minutes = 45
+issues_per_run = 3
+
+[agent_token]
+keychain_service = "ostinato-hdn-loop"
+keychain_account = "ostinato-agent"
+```
+
+| Key | Holds |
+| --- | --- |
+| `osti` | The osti versions this project works with, as a version range |
+| `project` | The repository, as owner/repo; also the run record's name |
+| `owner` | The login whose labels and comments count as the owner's |
+| `agent` | The login sessions act as on GitHub |
+| `labels.ready` | The label the owner adds to approve a plan |
+| `labels.needs_owner` | The label a park adds |
+| `labels.in_flight` | The label on an issue the loop is building |
+| `plan.sections` | The headings a plan comment must have, each with something under it |
+| `plan.screen_paths` | Globs; a plan that names a matching path needs a Design section |
+| `commands.checks` | The project's one command a build must pass before review |
+| `commands.setup` | Optional. Runs outside the sandbox on a fresh worktree |
+| `limits.*` | Optional. Ostinato's defaults otherwise (docs/loop.md, Stopping) |
+| `agent_token.*` | The Keychain item holding the agent's token |
+
+## The risk policy
+
+`ostinato/risk.md` has fixed headings, each a list:
+
+- **Waits for the owner.** What a change does, in plain words. For example:
+  touches how handwriting or its text is stored, shown, logged or sent;
+  sign-in and tokens; secrets; who can see what; deleting data; deploy or
+  CI settings; the loop's own rules; a new service or dependency.
+- **Large.** The added lines and files over which a change waits.
+- **Unsure means wait.** Fixed text: a reviewer that cannot tell gives
+  "wait".
+
+A change to anything under `ostinato/` always waits for the owner, whatever
+the list says. docs/loop.md, Risk, says how the policy is used.
+
+## Pinning
+
+Ostinato tags releases from `v0.2.0` on. A project names the versions it
+works with in `osti = "..."`, and `osti loop` refuses to start when the
+installed osti is outside that range. Install a tagged osti with:
+
+```sh
+cargo install --locked --git https://github.com/jonyardley/ostinato --tag v0.2.0 osti
+```
+
+## Starting
+
+The project runs `osti loop` in its main checkout; a `just crew` recipe may
+wrap it. `osti loop stop` stops it once the current attempt ends.
+
+## Read from main
+
+The loop and the guard read `ostinato/` from the default branch on GitHub
+(origin/main), never from the worktree, so a session cannot change its own
+rules. A value the guard needs during a session, such as the ready label's
+name (#56), is written into the session marker at install, which the
+session may not edit.
+
+## Stable across the port
+
+The generic brief, the reviewer and QA prompts and the interim shell loop
+are compiled into osti. So the project's command and its files stay the
+same when the shell loop becomes Rust (phase 2 of #61).
+
+## osti project check
+
+`osti project check` checks the folder: the format of each file, the
+version range, and the risk policy's headings. It reads origin/main;
+`--working-tree` checks the folder as it is on disk, which is what the
+project's own CI runs on a pull request.

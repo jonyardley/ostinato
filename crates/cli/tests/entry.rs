@@ -66,6 +66,24 @@ fn other_errors_exit_1() -> TestResult {
 }
 
 #[test]
+fn stubs_say_they_are_not_built() -> TestResult {
+    for args in [
+        &["loop"][..],
+        &["loop", "stop"],
+        &["project", "check"],
+        &["project", "check", "--working-tree"],
+        &["guard", "sandbox-settings", "--worktree", "."],
+        &["guard", "probe", "--worktree", "."],
+    ] {
+        let out = osti(args, "", &[])?;
+        let stderr = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("not built yet"), "{args:?}: {stderr}");
+    }
+    Ok(())
+}
+
+#[test]
 fn check_file_wins_over_the_loops_project() -> TestResult {
     let out = osti(
         &["check", "--file", "record.jsonl"],

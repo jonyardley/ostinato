@@ -59,6 +59,10 @@ pub fn run(args: &GuardArgs) -> CmdResult {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Some(GuardAction::SandboxSettings { .. }) => {
+            Err("osti guard sandbox-settings is not built yet (#60)".into())
+        }
+        Some(GuardAction::Probe { .. }) => Err("osti guard probe is not built yet (#60)".into()),
         None => {
             let reason = match decide() {
                 Ok(ostinato_guard::Decision::Allow) => return Ok(ExitCode::SUCCESS),

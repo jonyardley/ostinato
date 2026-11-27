@@ -1,0 +1,239 @@
+# The loop
+
+How Ostinato's loop builds a project's ready issues unattended. This is the
+design; lanes 3a, 3b and 8 build it (epic #61). Until they do, `osti loop`
+says it is not built yet.
+
+The behaviour comes from Intrada's crew loop, which left Intrada on 19 Nov
+2026 (jonyardley/intrada#2909). Its spec is `specs/crew-loop.md` in Intrada
+at the commit before 77c595a (`git show 77c595a^:specs/crew-loop.md`). Where
+this page says "the old loop", it means that spec. The path, the caps and
+the park codes below come from it; what changed, and why, is said where it
+applies.
+
+Decisions behind this page are in docs/decisions.md.
+
+## What the loop is
+
+A command, `osti loop`, run by hand in a project's main checkout. It takes
+the project's ready issues one at a time, builds each in its own worktree
+and Claude Code session, and leaves either a draft pull request or the
+issue parked with one question for the owner. Every step writes a line to
+the project's run record (docs/record-format.md) and posts the matching
+note on the issue.
+
+`osti loop stop` stops it once the current attempt ends.
+
+How the loop works lives here. A project supplies only its settings: one
+folder, `ostinato/`, at its root. docs/project-file.md is that interface.
+The project's files stay the same when the loop moves from shell to Rust.
+
+## The roles
+
+| Role | Who | Does |
+| --- | --- | --- |
+| Planner and designer | The owner (Jon) | Writes or approves the plan, picks a mockup for a screen issue, adds the ready label |
+| Loop runner | osti, not an agent | Picks the issue, makes the worktree, installs the guard, starts and watches the session, enforces the caps, parks, writes the record |
+| Builder | A Claude Code session | Builds the plan in the worktree, a test per "Done looks like" line, opens the draft |
+| Reviewer | A separate agent | Reads the diff for correctness; did not write it |
+| QA | A separate agent | Runs the real thing and checks each "Done looks like" line, and a screen against its chosen mockup |
+| Retro | The builder, at the end | Sorts the slice's lessons by kind (see Learning) |
+| Docs tidy | A weekly session | Prunes stale lessons |
+| Reporter | `osti report` | The weekly trends from the run records (#4) |
+
+## One issue's path
+
+One build at a time. For each issue:
+
+1. **Plan.** The owner approves a plan comment with its "Done looks like",
+   "Files" and "Tests" sections (the project's `[plan] sections`).
+2. **Design.** An issue that changes a screen goes through the design step
+   first (below).
+3. **Ready.** The owner adds the ready label (below).
+4. **Pick.** The loop picks the first qualifying issue, as the old loop did:
+   a worktree left by an earlier run whose issue is still open and not
+   parked comes first, then the ready queue.
+5. **Worktree and guard.** The loop makes the worktree, runs `osti guard
+   install` with the agent's identity, and starts one session in it with
+   the project's brief. No session handles two issues.
+6. **Build.** The builder writes a test for each "Done looks like" line,
+   then the code, and runs the project's checks command.
+7. **Review and QA, side by side.** The reviewer and QA run at the same
+   time on the same commit.
+8. **Fix rounds.** Findings go back to the builder. Two fix rounds, then
+   one fresh session with the findings, then park.
+9. **Retro.** Lessons sorted by kind, in the same pull request or their own.
+10. **Draft.** The builder opens a draft pull request and waits for CI to be
+    green on its last commit.
+11. **Merge.** Today nothing merges: the owner merges every pull request.
+    See Risk for what would change that.
+12. **Next.** The loop takes the next ready issue, inside the caps.
+
+Each step posts its note on the issue through `osti write`. A restart reads
+the last note and the worktree before doing anything, as the old loop did.
+
+## Ready
+
+An issue qualifies only when all of these hold. They are the old loop's
+pick rules, with Intrada's own parts taken out (hdn#12, decision 2):
+
+- It is open and carries the project's ready label.
+- The owner added that label, and added it after the plan comment's last
+  edit. An edited plan needs the label again. The agent account can add
+  labels too, so its own label never counts.
+- The issue body is from the owner or the agent, and unchanged since the
+  label.
+- The plan comment has every heading in `[plan] sections`, each with
+  something under it.
+- A screen issue (its plan names a path in `[plan] screen_paths`) has a
+  Design section with the chosen mockup.
+- No open issue blocks it, and it does not carry the needs-owner label.
+
+An issue that fails a rule gets one comment listing every rule it failed,
+and no more until the plan or the label changes. Comments, plans and
+answers are read only from trusted logins: the owner and the agent.
+
+Lane 15 (#56) stops a session adding the ready label itself: the guard
+reads the label's name from the session marker written at install.
+
+## The design step
+
+For an issue that changes a screen, during planning:
+
+1. Two or three mockups go on a page for the owner.
+2. The owner picks one.
+3. The plan gets a Design section naming it.
+4. QA checks the built screen against it.
+
+The old loop had a Mockup line with an approval date; the Design section
+replaces it. Lane 12 builds the check.
+
+## Risk
+
+Nothing merges today. Jon's global rules say an agent never merges, and
+that stays until Jon writes an exception (open, below). What follows is
+the design for when he does (hdn#12, decision 3).
+
+- **The policy.** A written risk policy, `ostinato/risk.md`, says which
+  changes wait for the owner, by what a change does rather than which
+  folder it sits in. docs/project-file.md has the format.
+- **An independent reviewer.** A reviewer that did not build the change
+  reads the pull request against the policy, reading the policy from main.
+- **A required check.** GitHub enforces its verdict as a required status
+  check, so a change that waits cannot merge.
+- **Unsure means wait.** A reviewer that cannot tell gives "wait".
+- **Owner-only policy changes.** Any change to `ostinato/` waits for the
+  owner, whatever the policy says.
+- **Two weeks of marking.** For the first two weeks nothing merges alone:
+  the reviewer marks what it would have merged, and the owner checks its
+  calls.
+
+The old loop parked on a fixed list of sensitive paths. That list is not
+carried over; the policy replaces it. Lane 14 builds the check.
+
+## Learning
+
+From hdn#12, decision 4:
+
+- Every slice ends with a retro that sorts its lessons by kind.
+- Product lessons (how an API behaves, why a check exists) go into the
+  project's docs in the same pull request as the code.
+- Loop lessons (a prompt, a check, a limit) change the loop's rules, so
+  they arrive as their own small pull request in Ostinato, for the owner.
+- A finding seen twice becomes a lint or a test.
+- A weekly docs tidy prunes stale lessons, and the weekly report shows
+  whether the loop is improving: fewer pull requests sent back, fewer
+  corrections from the owner, a lower cost per merge.
+
+The old loop posted lessons as a comment and folded them in monthly. Lane
+11 builds the split.
+
+## Stopping
+
+Two kinds of stop (hdn#12, decision 5).
+
+**Park and carry on.** The issue gets the needs-owner label and one plain
+question as a comment, and the loop takes the next ready issue. The owner
+answers and adds the ready label again, and the loop picks it back up. A
+session parks when it needs something only the owner has (a real key, a
+sign-in, a device), when the plan does not say, when it is stuck twice, or
+on a permission prompt.
+
+**A limit stops the run.** Reaching any of these ends the whole run:
+
+| Limit | Default | `[limits]` key |
+| --- | --- | --- |
+| Wall clock per session | 3 hours | `session_hours` |
+| Silence: no write to the session's transcript, its subagents' or its background tasks' output | 45 minutes | `silence_minutes` |
+| Issues per run | 3 | `issues_per_run` |
+| Spend across the loop's sessions in the last 24 hours, from the run record | $150 | `spend_24h_usd` |
+| The subscription's usage limit | | |
+
+The defaults are the old loop's, set by Jon on 12 Nov 2026. The figures are
+API-equivalent prices, a weight rather than a bill. A record that cannot be
+read, or an attempt osti could not price, counts as past the spend limit.
+
+This differs from the old loop, which parked an issue that hit the session
+or silence limit and went on to the next. Here those stop the run too, as
+decision 5 says. The attempt still ends with its reason in the record.
+
+### Park reason codes
+
+Each park writes a reason code on its `parked` line. docs/record-format.md
+holds the list the weekly report reads, and a loop adds its codes there.
+The old loop's codes:
+
+| The attempt parked because | Code |
+| --- | --- |
+| A permission prompt | `permission_prompt` |
+| Waiting for an answer in its own chat | `input_needed` |
+| A request to go outside its sandbox | `sandbox_request` |
+| A worker's request | `worker_request` |
+| A dialog left open | `dialog_open` |
+| Waiting on nothing named, or on something the loop does not know | `waiting` |
+| A session that failed with an error | `session_failed` |
+| Working with no process behind it | `no_process` |
+| A turn that ended with no draft and no park note | `no_draft` |
+| The worktree could not be made | `no_worktree` |
+| A question, or a plan choice the owner has not made | `needs_decision` |
+| A second failed review, QA or CI round | `failed_rounds` |
+
+`waiting` and `session_failed` are not yet in docs/record-format.md's list;
+the lane that first writes them adds them there. The old loop's
+`silence`, `time_cap` and `sensitive_diff` codes stay in that list for old
+records, but this loop does not park with them: the first two stop the run
+and the third is replaced by the risk policy. A run stopped by a limit says
+why on `run_ended` (`--field stopped=spend_cap`, for example).
+
+## Identity and the sandbox
+
+Sessions act on GitHub as the agent account, `ostinato-agent`, which can
+push branches, open draft pull requests and comment, but cannot merge: the
+project's ruleset on main refuses it. Each session runs under Claude Code's
+sandbox, which `osti guard install` writes, with the guard hook on every
+command. docs/guards.md has both, and what they do not cover.
+
+The loop and the guard read `ostinato/` from origin/main, never the
+worktree, so a session cannot change its own rules.
+
+Lane 1 (#60) makes sandboxed sessions reach GitHub again on Claude Code
+2.1.328: `osti guard sandbox-settings` prints the `--settings` value the
+loop starts each session with, and `osti guard probe` checks at the start
+of a run that a session answers to the agent.
+
+## Known limits and open decisions
+
+- **Shell first, then Rust.** Phase 1 copies the old loop's shell into
+  `loop/` inside osti and phase 2 ports it to Rust, about 1,600 lines
+  written to be deleted. Lean: yes, as the handover asks. Jon's call.
+- **A separate Mac user.** Jon chose the sandbox over a separate macOS user
+  on 14 Nov 2026 and #18 is closed. The handwritten-daily-notes exploration
+  raised it again for handwriting data. Lean: keep the sandbox. Jon's call.
+- **Who gives the risk verdict.** A GitHub Action with its own key, or the
+  loop posting a status under a second identity the builder cannot use.
+  Lean: the Action, reading the policy from main. Jon's call.
+- **The merge exception.** Auto-merge needs a written exception to Jon's
+  global "never merge" rule. Raised here, not made; Jon's call.
+- **One build at a time.** No parallel issues.
+- **The Mac must be awake.** The loop keeps it awake while it runs; it does
+  not start itself.
