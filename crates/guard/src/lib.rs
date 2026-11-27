@@ -9,6 +9,7 @@ mod git;
 mod identity;
 mod install;
 mod json;
+mod launch;
 mod programs;
 mod protect;
 mod rules;
@@ -33,6 +34,11 @@ pub use rules::{HEADERS, LEADING_RESERVED, WRAPPERS, is_wrapper};
 /// The folder `osti guard install` keeps out of git: the one that holds a
 /// session's outbox (docs/record-format.md, "The outbox").
 pub use install::OUTBOX_EXCLUDE;
+
+/// What a loop starts a session with, and what `osti guard probe` reads
+/// back: the full `--settings` value and the login a probe session's gh
+/// answered with (docs/guards.md, "Installing it").
+pub use launch::{PROBE_COMMAND, PROBE_CURL, PROBE_PROMPT, probe_check, sandbox_settings};
 
 /// The agent's GitHub identity, which `osti guard install` hands a session
 /// (docs/guards.md, "The agent's identity"), and the variables the install

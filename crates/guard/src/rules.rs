@@ -1663,10 +1663,23 @@ fn repoints_hook(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
             if word.dynamic && runs_guard_install(after) {
                 return Some(repoint_reason("a computed command running guard install"));
             }
+            if word.dynamic && runs_guard_launch(after) {
+                return Some(launch_reason("a computed command running guard"));
+            }
             if let Some(reason) = repoints_hook(&base, after, raw_lower) {
                 return Some(reason);
             }
         }
+    }
+    if matches!(name, "xargs" | "parallel")
+        && has_word(raw_lower, "guard")
+        && LAUNCH.iter().any(|word| has_word(raw_lower, word))
+    {
+        return Some(launch_reason(&format!(
+            "{name} builds a command from its input, which the guard cannot \
+             see, and this line names guard and probe or sandbox-settings, so \
+             it could run osti guard probe or sandbox-settings, which"
+        )));
     }
     if matches!(name, "xargs" | "parallel") && feeds_osti(args, raw_lower) {
         return Some(format!(
@@ -1694,6 +1707,9 @@ fn repoints_hook(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
         if runs_guard_install(given) {
             return refusal(&format!("{name} running guard install"));
         }
+        if runs_guard_launch(given) {
+            return Some(launch_reason(&format!("{name} running guard")));
+        }
         return None;
     }
     if TEXT_ONLY.contains(&name) {
@@ -1712,8 +1728,50 @@ fn repoints_hook(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
                  could be osti under another name)"
             ))
         }
+        [first, second, ..]
+            if computed(first) && !second.dynamic && LAUNCH.contains(&second.text.as_str()) =>
+        {
+            Some(launch_reason(&format!(
+                "{name} given a computed word before {} (it could be osti \
+                 under another name running guard)",
+                second.text
+            )))
+        }
         _ => None,
     }
+}
+
+/// The `osti guard` subcommands that start a session or shape the
+/// settings a loop starts one with. A session may not run them.
+const LAUNCH: [&str; 2] = ["probe", "sandbox-settings"];
+
+fn launch_reason(how: &str) -> String {
+    format!(
+        "{how} starts a Claude Code session or prints the settings a loop \
+         starts one with. That is for the loop and the owner, not a session, \
+         which could start another session the guard does not see. Leave \
+         `osti guard probe` and `osti guard sandbox-settings` to the loop \
+         and the owner."
+    )
+}
+
+/// Whether the words osti is given could run `guard probe` or `guard
+/// sandbox-settings`: `guard` followed later by either, or either after a
+/// computed word. A computed word after `guard` is
+/// [`runs_guard_install`]'s.
+fn runs_guard_launch(given: &[Word]) -> bool {
+    let launch = |w: &Word| !w.dynamic && LAUNCH.contains(&w.text.as_str());
+    let guard_then = given
+        .iter()
+        .position(|w| !w.dynamic && w.text == "guard")
+        .and_then(|at| given.get(at + 1..))
+        .is_some_and(|after| after.iter().any(launch));
+    let computed_then = given
+        .iter()
+        .position(launch)
+        .and_then(|at| given.get(..at))
+        .is_some_and(|before| before.iter().any(|w| w.dynamic));
+    guard_then || computed_then
 }
 
 fn repoint_reason(how: &str) -> String {
@@ -4996,6 +5054,64 @@ mod tests {
             "cat .claude/settings.local.json",
             "grep -n OSTINATO_GUARD_OSTI docs/guards.md",
             "cargo test -p ostinato-guard",
+        ]);
+    }
+
+    #[test]
+    fn a_session_cannot_probe_or_print_launch_settings() {
+        let routes = [
+            "osti guard {} --worktree .",
+            "/Users/me/.cargo/bin/osti guard {} --worktree /w",
+            "./target/debug/osti guard {} --worktree .",
+            "osti -v guard {} --worktree .",
+            "env osti guard {} --worktree .",
+            "timeout 60 osti guard {} --worktree .",
+            "command osti guard {} --worktree .",
+            "nohup osti guard {} --worktree . &",
+            "rtk osti guard {} --worktree .",
+            "bash -c 'osti guard {} --worktree .'",
+            "cargo run -p ostinato-cli -- guard {} --worktree .",
+            "cargo run --bin osti guard {} --worktree .",
+            "timeout 60 cargo run -- guard {}",
+            "echo guard {} --worktree . | xargs osti",
+            "echo guard {} | xargs -I{{}} /usr/local/bin/osti {{}}",
+            "printf 'guard {}' | parallel osti",
+            "echo guard {} | xargs -I{{}} sh -c 'osti {{}}'",
+            "echo guard {} | xargs -I{{}} /tmp/o {{}}",
+            "osti $SUB {} --worktree .",
+            "cargo run -p ostinato-cli -- $'guard' {} --worktree .",
+            "cargo run -p ostinato-cli -- $(echo guard) {}",
+            "cp target/debug/osti /tmp/x; /tmp/x $'guard' {}",
+            "/tmp/my-osti guard {}",
+            "nice \"$O\" guard {}",
+            "out=$(osti guard {} --worktree .)",
+        ];
+        for subcommand in ["probe", "sandbox-settings"] {
+            for route in routes {
+                let command = route
+                    .replace("{}", subcommand)
+                    .replace("{{", "{")
+                    .replace("}}", "}");
+                let verdict = check(&command, Some(&tmp()), &Fake::on("feature"));
+                assert!(verdict.is_some(), "{command}");
+            }
+            let direct = format!("osti guard {subcommand} --worktree .");
+            let reason = check(&direct, Some(&tmp()), &Fake::on("feature")).unwrap_or_default();
+            assert!(reason.contains("osti guard probe"), "{reason}");
+            assert!(!reason.contains("rewrite"), "{reason}");
+        }
+        assert_allowed(&[
+            "echo probe",
+            "echo osti guard probe",
+            "cargo test guard probe",
+            "cargo test -p ostinato-guard sandbox-settings",
+            "git grep probe",
+            "git log --grep probe",
+            "osti write --note probe",
+            "osti price --cwd . probe",
+            "ls probe sandbox-settings",
+            "grep -n 'osti guard probe' docs/guards.md",
+            "ls crates/guard/src | xargs -n1 echo",
         ]);
     }
 
