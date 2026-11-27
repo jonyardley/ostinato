@@ -229,9 +229,6 @@ of a run that a session answers to the agent.
 
 ## Known limits and open decisions
 
-- **Who gives the risk verdict.** A GitHub Action with its own key, or the
-  loop posting a status under a second identity the builder cannot use.
-  Lean: the Action, reading the policy from main. Jon's call.
 - **The merge exception.** Auto-merge needs a written exception to Jon's
   global "never merge" rule. Raised here, not made; Jon's call.
 - **One build at a time.** No parallel issues.
