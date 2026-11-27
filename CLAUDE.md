@@ -21,12 +21,12 @@ this file supersedes it. The Build order board
 | Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github, .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, docs/plan.md, docs/repo-hooks.md | Foundation | Workspace, rules, checks, hooks |
 | crates/repo-tools | Foundation | The repo's own safety checks, in Rust: the PR description check, the `gh pr ready` hook and the lint escape check. Never ships to loops |
 | crates/cli/src/main.rs, crates/cli/src/cmd/mod.rs, crates/cli/Cargo.toml, crates/cli/tests/entry.rs | Foundation | Argument parsing and the commands, wired to stubs, and their tests; lanes never edit them |
-| crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | Lane A, record and write | The record format, reading and writing lines, the issue note |
+| crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | Lane A, record and write; loop lanes 6 (#67), 3a (#64) and 3c (#93) may also change them, and say so in their pull requests | The record format, reading and writing lines, the issue note |
 | crates/price, crates/cli/src/cmd/price.rs, crates/cli/tests/price.rs, fixtures/transcripts | Lane B, pricing | Pricing a session from its chat log, subagents included |
 | crates/guard, crates/cli/src/cmd/guard.rs, crates/cli/tests/guard.rs, docs/guards.md | Lane C, guards; loop lanes 1 (#60) and 15 (#56) also edit them | The hook a session runs before each command |
 | crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | Lane F, weekly report | Stub until phase 3 |
 | docs/loop.md, docs/project-file.md, docs/decisions.md | Foundation | The loop's design, the project's interface and the decisions |
-| crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b | The loop, in Rust |
+| crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a, 3b and 3c | The loop, in Rust |
 | crates/project, crates/cli/src/cmd/project.rs, crates/cli/tests/project.rs | Loop lane 2, project file | Reading and checking a project's `ostinato/` folder |
 | crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Loop lane 6, spend | `osti spend`, read from the record through crates/record |
 | crates/project after lane 2 merges, or crates/loop | Loop lane 3b, pick in Rust | The ready rules and trusted reads that `osti loop` picks with |
