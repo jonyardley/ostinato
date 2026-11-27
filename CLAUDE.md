@@ -26,10 +26,10 @@ this file supersedes it. The Build order board
 | crates/guard, crates/cli/src/cmd/guard.rs, crates/cli/tests/guard.rs, docs/guards.md | Lane C, guards; loop lanes 1 (#60) and 15 (#56) also edit them | The hook a session runs before each command |
 | crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | Lane F, weekly report | Stub until phase 3 |
 | docs/loop.md, docs/project-file.md, docs/decisions.md | Foundation | The loop's design, the project's interface and the decisions |
-| loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b, then 7 and 8 | The loop: the shell loop first, then Rust |
+| crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a and 3b | The loop, in Rust |
 | crates/project, crates/cli/src/cmd/project.rs, crates/cli/tests/project.rs | Loop lane 2, project file | Reading and checking a project's `ostinato/` folder |
 | crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Loop lane 6, spend | `osti spend`, read from the record through crates/record |
-| crates/project after lane 2 merges, or a new crate lane 7 names in its pull request | Loop lane 7, pick in Rust | The ready rules and trusted reads that `osti loop` picks with |
+| crates/project after lane 2 merges, or crates/loop | Loop lane 3b, pick in Rust | The ready rules and trusted reads that `osti loop` picks with |
 | Cargo.lock | Shared, written only by cargo | Every dependency's exact version |
 
 A lane edits only its own files. If it needs a change in someone else's file,
