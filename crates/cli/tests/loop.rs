@@ -1,7 +1,6 @@
 //! `osti loop` and `osti loop stop`, through the built osti. Owned by loop
-//! lanes 3a and 3b, then lane 8. Until a lane builds a command, its test
-//! here checks it says it is not built yet; that lane replaces the test
-//! with its real ones.
+//! lanes 3a and 3b. Until a lane builds a command, its test here checks it
+//! says it is not built yet; that lane replaces the test with its real ones.
 
 use std::error::Error;
 use std::process::{Command, Output, Stdio};
