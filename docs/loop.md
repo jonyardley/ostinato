@@ -32,14 +32,18 @@ The loop is Rust from the start; no shell loop is revived.
 
 | Role | Who | Does |
 | --- | --- | --- |
-| Planner and designer | The owner (Jon) | Writes or approves the plan, picks a mockup for a screen issue, adds the ready label |
-| Loop runner | osti, not an agent | Picks the issue, makes the worktree, installs the guard, starts and watches the session, enforces the caps, parks, writes the record |
-| Builder | A Claude Code session | Builds the plan in the worktree, a test per "Done looks like" line, opens the draft |
-| Reviewer | A separate agent | Reads the diff for correctness; did not write it |
-| QA | A separate agent | Runs the real thing and checks each "Done looks like" line, and a screen against its chosen mockup |
-| Retro | The builder, at the end | Sorts the slice's lessons by kind (see Learning) |
+| PM and designer | The owner (Jon) | Writes or approves the plan, picks a mockup for a screen issue, adds the ready label |
+| Lead | osti itself, a program with fixed rules, not an agent | Picks the issue, makes the worktree, installs the guard, fills each role's brief, starts and watches the sessions, enforces the caps, parks, writes the record |
+| Builder | An agent, in its own session | Builds the plan in the worktree, a test per "Done looks like" line, opens the draft |
+| Reviewer | An agent, in its own session | Reads the diff for correctness; did not write it |
+| QA | An agent, in its own session | Runs the real thing and checks each "Done looks like" line, and a screen against its chosen mockup |
+| Retro | An agent, in its own session | Sorts the slice's lessons by kind (see Learning) |
 | Docs tidy | A weekly session | Prunes stale lessons |
 | Reporter | `osti report` | The weekly trends from the run records (#4) |
+
+The builder, reviewer, QA and retro prompts ship in osti, so a project
+writes no agents. An agent PM that drafts plans for the owner to approve is
+planned (#84); until then the owner writes or approves every plan.
 
 ## One issue's path
 
@@ -54,8 +58,8 @@ One build at a time. For each issue:
    a worktree left by an earlier run whose issue is still open and not
    parked comes first, then the ready queue.
 5. **Worktree and guard.** The loop makes the worktree, runs `osti guard
-   install` with the agent's identity, and starts one session in it with
-   the project's brief. No session handles two issues.
+   install` with the agent's identity, and starts the builder's session
+   in it with the builder's brief. No session handles two issues.
 6. **Build.** The builder writes a test for each "Done looks like" line,
    then the code, and runs the project's checks command.
 7. **Review and QA, side by side.** The reviewer and QA run at the same
@@ -71,6 +75,26 @@ One build at a time. For each issue:
 
 Each step posts its note on the issue through `osti write`. A restart reads
 the last note and the worktree before doing anything, as the old loop did.
+
+## What each role is given
+
+Each role is a fresh session, given only what its job needs, as files. osti
+fills a fixed brief template for each role from the list below; no agent
+writes another's brief. Lane 3b builds the templates (#65), and lane 10 the
+fresh session (#71).
+
+| Role | Given | Not given |
+| --- | --- | --- |
+| Builder | The plan, the project's `ostinato/brief.md` and its lessons docs, the files the plan names, the checks command | |
+| Reviewer | The diff, the plan, the builder's hand-over note | The builder's reasoning |
+| QA | The "Done looks like" lines, `ostinato/qa.md`, the running build, the chosen mockup | The diff |
+| Fresh session, after two fix rounds | The plan, all the findings, the current diff | The old chat |
+| Retro | The plan, every round's findings, how the attempt ended | |
+
+The builder ends with a hand-over note: what it built, what it skipped and
+why. The reviewer reads that note in place of the builder's chat, so it
+judges the code as written. QA never sees the diff, so it tests what the
+thing does.
 
 ## Ready
 
@@ -226,10 +250,12 @@ session cannot change its own rules. The guard does not read it: a value it
 needs, such as the ready label's name, reaches it through the session
 marker written at install, as docs/project-file.md, Read from main, says.
 
-Lane 1 (#60) makes sandboxed sessions reach GitHub again on Claude Code
+Lane 1 (#60) made sandboxed sessions reach GitHub again on Claude Code
 2.1.328: `osti guard sandbox-settings` prints the `--settings` value the
-loop starts each session with, and `osti guard probe` checks at the start
-of a run that a session answers to the agent.
+loop will start each session with, and `osti guard probe` checks that a
+session started with that value answers to the agent. The loop will run
+the probe at the start of each run and stop if it fails. docs/guards.md,
+Starting a session, has both.
 
 ## Known limits
 
