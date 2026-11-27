@@ -1,4 +1,5 @@
-//! `osti guard` and `osti guard install`: owned by lane C (guards).
+//! `osti guard`, `osti guard install`, `osti guard sandbox-settings` and
+//! `osti guard probe`: owned by lane C (guards).
 //!
 //! Bare `osti guard` is a Claude Code `PreToolUse` hook: it reads the event on
 //! standard input and exits 2 to refuse the command, with the reason on
@@ -6,9 +7,12 @@
 //! what it refuses.
 
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use super::CmdResult;
 use crate::{GuardAction, GuardArgs};
@@ -59,10 +63,16 @@ pub fn run(args: &GuardArgs) -> CmdResult {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Some(GuardAction::SandboxSettings { .. }) => {
-            Err("osti guard sandbox-settings is not built yet (#60)".into())
+        Some(GuardAction::SandboxSettings { worktree }) => {
+            let mut text = ostinato_guard::sandbox_settings(worktree)?;
+            text.push('\n');
+            let mut out = std::io::stdout().lock();
+            out.write_all(text.as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|err| format!("could not write the settings: {err}"))?;
+            Ok(ExitCode::SUCCESS)
         }
-        Some(GuardAction::Probe { .. }) => Err("osti guard probe is not built yet (#60)".into()),
+        Some(GuardAction::Probe { worktree }) => probe(worktree),
         None => {
             let reason = match decide() {
                 Ok(ostinato_guard::Decision::Allow) => return Ok(ExitCode::SUCCESS),
@@ -345,4 +355,182 @@ fn decide() -> Result<ostinato_guard::Decision, String> {
     let cwd = std::env::current_dir()
         .map_err(|err| format!("could not find the working directory: {err}"))?;
     ostinato_guard::run_hook(&event, &cwd).map_err(|err| err.to_string())
+}
+
+/// Names the program `osti guard probe` runs in place of `claude`, read
+/// only by a debug build, for the tests.
+const PROBE_CLAUDE_VAR: &str = "OSTINATO_PROBE_CLAUDE";
+
+/// Overrides how many seconds `osti guard probe` waits for its session.
+const PROBE_TIMEOUT_VAR: &str = "OSTINATO_PROBE_TIMEOUT_SECS";
+
+/// How long `osti guard probe` waits for its session by default.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long the probe waits for the session's output to close once the
+/// session has exited.
+const PROBE_GRACE: Duration = Duration::from_secs(5);
+
+/// How often the probe checks whether its session has ended.
+const PROBE_POLL: Duration = Duration::from_millis(50);
+
+/// Runs `osti guard probe`: starts a short session in `worktree` with the
+/// value `osti guard sandbox-settings` prints, and passes only when gh in
+/// that session's sandbox answers as the agent account and a request to a
+/// host off the sandbox's list fails. Any doubt fails.
+fn probe(worktree: &Path) -> CmdResult {
+    let account = match ostinato_guard::Agent::from_env(|var| std::env::var_os(var))? {
+        ostinato_guard::Agent::Account(identity) => identity.account().to_owned(),
+        ostinato_guard::Agent::None => {
+            return Err(format!(
+                "the probe checks that a session acts as the agent account, and \
+                 {}=none says this project has none",
+                ostinato_guard::AGENT_VAR
+            )
+            .into());
+        }
+    };
+    let timeout = match std::env::var(PROBE_TIMEOUT_VAR) {
+        Ok(text) => Duration::from_secs(
+            text.trim()
+                .parse()
+                .map_err(|_| format!("{PROBE_TIMEOUT_VAR} {text:?} is not a whole number"))?,
+        ),
+        Err(std::env::VarError::NotPresent) => PROBE_TIMEOUT,
+        Err(err) => return Err(format!("{PROBE_TIMEOUT_VAR}: {err}").into()),
+    };
+    let program = if cfg!(debug_assertions) {
+        std::env::var_os(PROBE_CLAUDE_VAR)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "claude".into())
+    } else {
+        "claude".into()
+    };
+    let settings = ostinato_guard::sandbox_settings(worktree)?;
+    let stream = run_session(&program, worktree, &settings, timeout)?;
+    let login = ostinato_guard::probe_check(&stream, &account)
+        .map_err(|why| format!("probe failed: {why}"))?;
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "osti guard probe: a sandboxed session in {} reaches GitHub as {login} and \
+         nothing off the host list",
+        worktree.display()
+    )
+    .and_then(|()| out.flush())
+    .map_err(|err| format!("could not write the result: {err}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Runs the probe session with `settings` as its `--settings` value, the
+/// way a loop passes it, and returns what it printed. It runs in a process
+/// group of its own, so stopping it stops whatever it started.
+fn run_session(
+    program: &std::ffi::OsStr,
+    worktree: &Path,
+    settings: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let name = Path::new(program).display().to_string();
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| format!("{PROBE_TIMEOUT_VAR} is too large to wait for"))?;
+    let mut child = Command::new(program)
+        .args([
+            "-p",
+            ostinato_guard::PROBE_PROMPT,
+            "--setting-sources",
+            "project,local",
+            "--settings",
+            settings,
+            "--permission-mode",
+            "auto",
+            "--model",
+            "haiku",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ])
+        .current_dir(worktree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|err| match err.kind() {
+            ErrorKind::NotFound => format!("probe failed: {name} was not found"),
+            _ => format!("probe failed: could not start {name}: {err}"),
+        })?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(PROBE_POLL),
+            Ok(None) => {
+                stop(&mut child);
+                return Err(format!(
+                    "probe failed: {name} did not finish within {} seconds, so it was stopped",
+                    timeout.as_secs()
+                ));
+            }
+            Err(err) => {
+                stop(&mut child);
+                return Err(format!("probe failed: could not wait for {name}: {err}"));
+            }
+        }
+    };
+    if !status.success() {
+        let err = stderr.recv_timeout(PROBE_GRACE).unwrap_or_default();
+        return Err(format!(
+            "probe failed: {name} exited with {status}: {}",
+            String::from_utf8_lossy(&err).trim()
+        ));
+    }
+    let Ok(out) = stdout.recv_timeout(PROBE_GRACE) else {
+        // The leader is reaped, but its output is still held open, so
+        // something it started is alive in its group, and a group id is not
+        // given to a new process while the group has a member.
+        kill_group(child.id());
+        return Err(format!(
+            "probe failed: {name} exited but its output was still open after {} seconds, \
+             so what it left running was stopped",
+            PROBE_GRACE.as_secs()
+        ));
+    };
+    String::from_utf8(out)
+        .map_err(|_| format!("probe failed: {name} printed text that is not UTF-8"))
+}
+
+/// Reads all of `pipe` on a thread of its own and sends it when the pipe
+/// closes, so a full pipe never stops the session and a waiter can give up.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (send, receive) = mpsc::channel();
+    if let Some(mut pipe) = pipe {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            let _ = send.send(bytes);
+        });
+    }
+    receive
+}
+
+/// Kills the session's process group while its leader is still unreaped,
+/// so the group id cannot yet belong to anyone else, then the leader
+/// itself, and reaps it. Run only before the leader has been reaped.
+fn stop(child: &mut std::process::Child) {
+    kill_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Sends SIGKILL to every process in the process group `group`.
+fn kill_group(group: u32) {
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{group}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }

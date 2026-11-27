@@ -302,7 +302,7 @@ fn is_git_folder(folder: &Path) -> bool {
 /// Fails, naming `path`, when `text`, its path or name as the install
 /// writes it, holds a character a rule would read as a pattern, or a
 /// control character.
-fn literal(path: &Path, text: &str) -> Result<(), CheckoutError> {
+pub(crate) fn literal(path: &Path, text: &str) -> Result<(), CheckoutError> {
     if text.contains(PATTERN_CHARS) || text.chars().any(char::is_control) {
         return Err(unprotected(
             path,

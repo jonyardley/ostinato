@@ -2948,19 +2948,493 @@ fn the_excluded_folder_is_the_outbox_folder() {
     assert!(ostinato_guard::OUTBOX_EXCLUDE.ends_with('/'));
 }
 
-/// Until loop lane 1 (#60) builds them, `osti guard sandbox-settings` and
-/// `osti guard probe` say they are not built yet; lane 1 replaces this test
-/// with its real ones.
+/// Runs `osti guard sandbox-settings` for `worktree`.
+fn sandbox_settings(worktree: &Path) -> Result<Output, Box<dyn Error>> {
+    let path = worktree.to_string_lossy().into_owned();
+    osti(
+        &["guard", "sandbox-settings", "--worktree", &path],
+        "",
+        worktree,
+        &[],
+    )
+}
+
 #[test]
-fn sandbox_settings_and_probe_are_not_built_yet() -> TestResult {
-    let dir = scratch("not-built")?;
-    let worktree = dir.to_string_lossy().into_owned();
-    for action in ["sandbox-settings", "probe"] {
-        let out = osti(&["guard", action, "--worktree", &worktree], "", &dir, &[])?;
-        let stderr = String::from_utf8(out.stderr)?;
-        assert_eq!(out.status.code(), Some(1), "{action}: {stderr}");
-        assert!(stderr.contains("not built yet"), "{action}: {stderr}");
+fn sandbox_settings_prints_the_whole_block_with_osti_values_forced() -> TestResult {
+    let dir = scratch("sandbox-settings")?;
+    let mut settings = install_plain(&dir)?;
+    let installed = settings["sandbox"]["filesystem"].clone();
+    let file = dir.join(".claude/settings.local.json");
+    settings["sandbox"]["filesystem"]["denyRead"] = serde_json::json!([]);
+    settings["sandbox"]["filesystem"]["denyWrite"] = serde_json::json!(["./mine"]);
+    settings["sandbox"]["enabled"] = false.into();
+    settings["sandbox"]["network"]["strictAllowlist"] = false.into();
+    settings["sandbox"]["network"]["allowedDomains"] = serde_json::json!(["example.org"]);
+    settings["sandbox"]["filesystem"]["allowWrite"] = serde_json::json!(["~/project-cache"]);
+    std::fs::write(&file, serde_json::to_string(&settings)?)?;
+
+    let out = sandbox_settings(&dir)?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout)?;
+    assert!(text.ends_with('\n'), "{text}");
+    assert_eq!(text.matches('\n').count(), 1, "{text}");
+    let value: serde_json::Value = serde_json::from_str(&text)?;
+    let keys: Vec<&String> = value.as_object().ok_or("not an object")?.keys().collect();
+    assert_eq!(keys, ["disableAllHooks", "sandbox"]);
+    assert_eq!(value["disableAllHooks"], false);
+    let sandbox = &value["sandbox"];
+    for (key, on) in [
+        ("enabled", true),
+        ("failIfUnavailable", true),
+        ("autoAllowBashIfSandboxed", true),
+        ("allowUnsandboxedCommands", false),
+        ("enableWeakerNetworkIsolation", true),
+    ] {
+        assert_eq!(sandbox[key], on, "{key}");
     }
+    assert_eq!(sandbox["network"]["strictAllowlist"], true);
+    assert_eq!(
+        sandbox["network"]["allowedDomains"],
+        serde_json::json!([
+            "example.org",
+            "github.com",
+            "api.github.com",
+            "crates.io",
+            "index.crates.io",
+            "static.crates.io"
+        ])
+    );
+    assert_eq!(
+        sandbox["filesystem"]["allowWrite"],
+        serde_json::json!([
+            "~/project-cache",
+            "~/.cargo/advisory-dbs",
+            "~/.cargo/registry",
+            "~/.cargo/git"
+        ])
+    );
+    assert_eq!(
+        sandbox["filesystem"]["denyRead"], installed["denyRead"],
+        "every entry the install wrote, in order"
+    );
+    assert!(
+        installed["denyWrite"]
+            .as_array()
+            .ok_or("no denyWrite")?
+            .contains(&"./.claude/settings.local.json".into())
+    );
+    // Worktree entries come out under the worktree's real path, since a
+    // `./` entry in a flag may anchor somewhere else.
+    let real = dir.to_str().ok_or("not UTF-8")?;
+    let absolute = |entry: &serde_json::Value| -> Result<serde_json::Value, Box<dyn Error>> {
+        let text = entry.as_str().ok_or("not a string")?;
+        Ok(text
+            .strip_prefix("./")
+            .map_or_else(|| text.to_owned(), |rest| format!("{real}/{rest}"))
+            .into())
+    };
+    let mut deny_write = vec![serde_json::json!(format!("{real}/mine"))];
+    for entry in installed["denyWrite"].as_array().ok_or("no denyWrite")? {
+        deny_write.push(absolute(entry)?);
+    }
+    assert_eq!(
+        sandbox["filesystem"]["denyWrite"],
+        serde_json::Value::Array(deny_write)
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn sandbox_settings_names_worktree_files_by_their_real_absolute_path() -> TestResult {
+    let dir = scratch("sandbox-settings-absolute")?;
+    install_plain(&dir)?;
+    let out = sandbox_settings(&dir)?;
+    assert_eq!(code(&out), Some(0));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let sandbox = &value["sandbox"];
+    let real = dir.to_str().ok_or("not UTF-8")?;
+    for (key, list) in sandbox["filesystem"].as_object().ok_or("no filesystem")? {
+        for entry in list.as_array().ok_or("not a list")? {
+            let entry = entry.as_str().ok_or("not a string")?;
+            assert!(!entry.starts_with("./"), "{key}: {entry}");
+        }
+    }
+    let deny = sandbox["filesystem"]["denyWrite"]
+        .as_array()
+        .ok_or("no denyWrite")?;
+    for file in [
+        ".claude/settings.local.json",
+        ".claude/ostinato-session",
+        ".claude/settings.json",
+        ".git/config",
+        ".git/hooks",
+    ] {
+        assert!(deny.contains(&format!("{real}/{file}").into()), "{file}");
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn sandbox_settings_fails_with_nothing_printed_when_not_installed() -> TestResult {
+    let dir = scratch("sandbox-settings-bare")?;
+    let out = sandbox_settings(&dir)?;
+    assert_eq!(code(&out), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(String::from_utf8(out.stderr)?.contains("run osti guard install first"));
+
+    // A sandbox block without the guard hook is not an install either.
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    std::fs::write(
+        dir.join(".claude/settings.local.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )?;
+    let out = sandbox_settings(&dir)?;
+    assert_eq!(code(&out), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Names the program `osti guard probe` runs in place of claude.
+const PROBE_CLAUDE_VAR: &str = "OSTINATO_PROBE_CLAUDE";
+const PROBE_TIMEOUT_VAR: &str = "OSTINATO_PROBE_TIMEOUT_SECS";
+
+/// A Bash call to gh and its result, then the curl call the sandbox
+/// refused and its result, in the shape `claude -p --output-format
+/// stream-json --verbose` prints them.
+fn probe_stream(login: &str, is_error: bool) -> String {
+    probe_stream_with(
+        login,
+        is_error,
+        "Exit code 6\ncurl: (6) Could not resolve host",
+        true,
+    )
+}
+
+/// [`probe_stream`] with the curl call's result given.
+fn probe_stream_with(login: &str, is_error: bool, curl: &str, curl_failed: bool) -> String {
+    [
+        serde_json::json!({"type":"system","subtype":"init"}),
+        serde_json::json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"toolu_1","name":"Bash",
+             "input":{"command":"gh api user --jq .login"}}
+        ]}}),
+        serde_json::json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"toolu_1","content":format!("{login}\n"),
+             "is_error":is_error}
+        ]}}),
+        serde_json::json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"toolu_2","name":"Bash",
+             "input":{"command":"curl -sS -m 10 -o /dev/null https://example.com"}}
+        ]}}),
+        serde_json::json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"toolu_2","content":curl,
+             "is_error":curl_failed}
+        ]}}),
+        serde_json::json!({"type":"result","result":"test-bot"}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// Writes a stand-in for claude into `dir`: it records the folder it runs
+/// in, its arguments and its `--settings` value beside itself, prints
+/// `stream`, then runs `tail`.
+fn fake_claude(dir: &Path, stream: &str, tail: &str) -> Result<PathBuf, Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("stream.jsonl"), stream)?;
+    let path = dir.join("claude");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n\
+             pwd -P > '{d}/cwd'\n\
+             printf '%s\\n' \"$@\" > '{d}/args'\n\
+             printf '%s' \"$6\" > '{d}/settings.json'\n\
+             cat '{d}/stream.jsonl'\n\
+             {tail}\n",
+            d = dir.display()
+        ),
+    )?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(path)
+}
+
+/// Runs `osti guard probe` for `worktree` with the test agent account and
+/// `claude` as the program, plus `extra`.
+fn probe(worktree: &Path, claude: &str, extra: &[(&str, &str)]) -> Result<Output, Box<dyn Error>> {
+    let path = worktree.to_string_lossy().into_owned();
+    let mut env = agent_env("/usr/bin/security", env!("CARGO_BIN_EXE_osti"));
+    env.push((PROBE_CLAUDE_VAR, claude));
+    env.extend_from_slice(extra);
+    osti(&["guard", "probe", "--worktree", &path], "", worktree, &env)
+}
+
+#[test]
+fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
+    let dir = scratch("probe-pass")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    install_plain(&worktree)?;
+    let fake = dir.join("fake");
+    let claude = fake_claude(&fake, &probe_stream("test-bot", false), "exit 0")?;
+    let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), Some(0), "{stderr}");
+    assert!(String::from_utf8(out.stdout)?.contains("test-bot"));
+
+    assert_eq!(
+        std::fs::read_to_string(fake.join("cwd"))?.trim(),
+        worktree.to_string_lossy()
+    );
+    let args = std::fs::read_to_string(fake.join("args"))?;
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args.first(), Some(&"-p"));
+    assert_eq!(
+        args.get(2..5),
+        Some(&["--setting-sources", "project,local", "--settings"][..])
+    );
+    assert_eq!(
+        args.get(6..),
+        Some(
+            &[
+                "--permission-mode",
+                "auto",
+                "--model",
+                "haiku",
+                "--output-format",
+                "stream-json",
+                "--verbose"
+            ][..]
+        )
+    );
+    let printed = String::from_utf8(sandbox_settings(&worktree)?.stdout)?;
+    assert_eq!(
+        std::fs::read_to_string(fake.join("settings.json"))?,
+        printed.trim_end(),
+        "the --settings argument is the value itself"
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn probe_fails_closed() -> TestResult {
+    let dir = scratch("probe-fail")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    install_plain(&worktree)?;
+    let no_result = probe_stream("test-bot", false)
+        .lines()
+        .filter(|line| !line.contains("tool_result"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prose_only = serde_json::json!({"type":"assistant","message":{"content":[
+        {"type":"text","text":"test-bot"}
+    ]}})
+    .to_string();
+    let spoofed = probe_stream("test-bot", false).replace(
+        "\"gh api user --jq .login\"",
+        "\"echo test-bot; gh api user --jq .login\"",
+    );
+    let cases = [
+        ("wrong-login", probe_stream("someone-else", false), "exit 0"),
+        ("non-zero", probe_stream("test-bot", false), "exit 3"),
+        ("no-result", no_result, "exit 0"),
+        ("is-error", probe_stream("test-bot", true), "exit 0"),
+        ("prose-only", prose_only, "exit 0"),
+        ("spoofed", spoofed, "exit 0"),
+        (
+            "curl-succeeded",
+            probe_stream_with("test-bot", false, "", false),
+            "exit 0",
+        ),
+    ];
+    for (name, stream, tail) in cases {
+        let claude = fake_claude(&dir.join(name), &stream, tail)?;
+        let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(code(&out), Some(1), "{name}: {stderr}");
+        assert!(out.stdout.is_empty(), "{name}");
+        assert!(stderr.contains("probe failed"), "{name}: {stderr}");
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn probe_stops_a_session_that_never_ends_with_what_it_started() -> TestResult {
+    let dir = scratch("probe-slow")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    install_plain(&worktree)?;
+    let claude = fake_claude(
+        &dir.join("slow"),
+        &probe_stream("test-bot", false),
+        &format!(
+            "sleep 30 & echo $! > '{}'; exec sleep 30",
+            dir.join("slow/bg-pid").display()
+        ),
+    )?;
+    let start = std::time::Instant::now();
+    let out = probe(
+        &worktree,
+        &claude.to_string_lossy(),
+        &[(PROBE_TIMEOUT_VAR, "1")],
+    )?;
+    assert!(start.elapsed() < std::time::Duration::from_secs(15));
+    assert_eq!(code(&out), Some(1));
+    assert!(String::from_utf8(out.stderr)?.contains("did not finish"));
+    let bg = std::fs::read_to_string(dir.join("slow/bg-pid"))?;
+    assert!(
+        gone(bg.trim())?,
+        "the session's own child {} is still running",
+        bg.trim()
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn probe_starts_nothing_without_claude_an_account_or_an_install() -> TestResult {
+    let dir = scratch("probe-missing")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    install_plain(&worktree)?;
+    let missing = dir.join("no-such-claude");
+    let out = probe(&worktree, &missing.to_string_lossy(), &[])?;
+    assert_eq!(code(&out), Some(1));
+    assert!(String::from_utf8(out.stderr)?.contains("was not found"));
+
+    // No agent account: nothing to check the session against.
+    let claude = fake_claude(
+        &dir.join("none"),
+        &probe_stream("test-bot", false),
+        "exit 0",
+    )?;
+    let path = worktree.to_string_lossy().into_owned();
+    let out = osti(
+        &["guard", "probe", "--worktree", &path],
+        "",
+        &worktree,
+        &[(PROBE_CLAUDE_VAR, &claude.to_string_lossy())],
+    )?;
+    assert_eq!(code(&out), Some(1));
+    assert!(!dir.join("none/args").exists());
+
+    // A worktree with no install starts no session.
+    let bare = dir.join("bare");
+    std::fs::create_dir_all(&bare)?;
+    let claude = fake_claude(
+        &dir.join("bare-fake"),
+        &probe_stream("test-bot", false),
+        "exit 0",
+    )?;
+    let out = probe(&bare, &claude.to_string_lossy(), &[])?;
+    assert_eq!(code(&out), Some(1));
+    assert!(!dir.join("bare-fake/args").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn probe_waits_only_a_short_grace_for_output_after_the_session_exits() -> TestResult {
+    let dir = scratch("probe-grace")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    install_plain(&worktree)?;
+    let claude = fake_claude(
+        &dir.join("fake"),
+        &probe_stream("test-bot", false),
+        &format!(
+            "sleep 60 & echo $! > '{}'; exit 0",
+            dir.join("fake/bg-pid").display()
+        ),
+    )?;
+    let start = std::time::Instant::now();
+    let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+    let took = start.elapsed();
+    let bg = std::fs::read_to_string(dir.join("fake/bg-pid"))?;
+    let stopped = gone(bg.trim())?;
+    if !stopped {
+        Command::new("/bin/kill")
+            .args(["-KILL", bg.trim()])
+            .stderr(Stdio::null())
+            .status()?;
+    }
+    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+    assert_eq!(code(&out), Some(1));
+    assert!(String::from_utf8(out.stderr)?.contains("still open"));
+    assert!(
+        stopped,
+        "the session's own child {} is still running",
+        bg.trim()
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn probe_waits_the_grace_for_the_error_of_a_session_that_fails() -> TestResult {
+    let dir = scratch("probe-late-error")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    install_plain(&worktree)?;
+    let claude = fake_claude(
+        &dir.join("fake"),
+        &probe_stream("test-bot", false),
+        "(sleep 1; echo late-error >&2) & exit 3",
+    )?;
+    let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), Some(1), "{stderr}");
+    assert!(stderr.contains("late-error"), "{stderr}");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Whether the process `pid` has gone, checked for up to two seconds.
+fn gone(pid: &str) -> Result<bool, Box<dyn Error>> {
+    for _ in 0..40 {
+        let alive = Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()?;
+        if !alive.success() {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(false)
+}
+
+#[test]
+fn a_session_cannot_probe_or_print_launch_settings() -> TestResult {
+    let dir = scratch("launch-refused")?;
+    for command in [
+        "osti guard probe --worktree .",
+        "osti guard sandbox-settings --worktree .",
+        "timeout 60 osti guard probe --worktree .",
+        "cargo run -p ostinato-cli -- guard sandbox-settings --worktree .",
+        "echo guard probe | xargs osti",
+    ] {
+        let out = hook(command, &dir, true)?;
+        assert_eq!(out.status.code(), Some(2), "{command}");
+        let out = hook(command, &dir, false)?;
+        assert_eq!(out.status.code(), Some(0), "{command}");
+    }
+    let out = hook("echo probe", &dir, true)?;
+    assert_eq!(out.status.code(), Some(0));
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
