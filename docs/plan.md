@@ -78,9 +78,11 @@ Phase 1 is the milestone "Loop works on handwritten-daily-notes", steps 1
 to 6, built in Rust from the start (Jon chose Rust first on 27 Nov 2026,
 so no shell loop is revived). Spend (lane 6), once phase 2 (#33), now
 sits in phase 1, before 3a, and the ready label guard (lane 15) moved in
-before the first real run. Lanes 12 and 14 wait for real runs. Phase 3 (#26,
-Ostinato's own issues through the loop) is the rest, after the milestone.
-About 2,350 planned lines are left in phase 1; the three lanes built so
+before the first real run. Lane 12 (#73) waits for the first screen
+issue. Lane 14 (#75) waits for real pull requests from the loop. Phase 3
+(#26, Ostinato's own issues through the loop) is the rest, after the
+milestone.
+About 2,280 planned lines are left in phase 1; the three lanes built so
 far came in at about 2.8 times their plan. Lanes 1, 3a, 3b, 3c and 15 get
 the second reviewer.
 

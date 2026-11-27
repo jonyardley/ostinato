@@ -36,7 +36,7 @@ The loop is Rust from the start; no shell loop is revived.
 | Lead | osti itself, a program with fixed rules, not an agent | Picks the issue, makes the worktree, installs the guard, fills each role's brief, starts and watches the sessions, enforces the caps, parks, opens the draft pull request as the agent, writes the record |
 | Builder | An agent, in its own session | Builds the plan in the worktree, a test per "Done looks like" line, ends with a hand-over note |
 | Reviewer | An agent, in its own session | Reads the diff for correctness; did not write it |
-| QA | An agent, in its own session | Runs the real thing and checks each "Done looks like" line, and a screen against its chosen mockup |
+| QA | An agent, in its own session | Runs the real thing and checks each "Done looks like" line. Checking a screen against its chosen mockup is deferred to #73, until the first screen issue |
 | Retro | An agent, in its own session after the reviewer and QA | Sorts the slice's lessons by kind (see Learning) |
 | Docs tidy | A weekly session | Prunes stale lessons |
 | Reporter | `osti report` | The weekly trends from the run records (#4) |
@@ -65,9 +65,11 @@ One build at a time. For each issue:
 7. **Review, then QA.** The reviewer, then QA, one after the other on the
    same commit, each a fresh session osti starts. Neither starts before the
    builder's hand-over note exists.
-8. **Fix rounds.** Each round is a fresh builder session given the plan,
-   all the findings and the current diff, never the old chat and never a
-   resume. Up to two rounds, then park with `failed_rounds`.
+8. **Fix rounds.** After the builder's first attempt, up to two fix
+   rounds, each a fresh builder session given the plan, all the findings
+   and the current diff, never the old chat and never a resume. If the
+   reviewer or QA still finds something after the second fix round, the
+   issue parks with `failed_rounds`.
 9. **Retro.** Its own fresh session, after the reviewer and QA and before
    the draft, sorts the lessons by kind, in the same pull request or their
    own.
@@ -97,15 +99,15 @@ note's full fields, and lane 10 the fix round's fresh session (#71).
 | --- | --- | --- |
 | Builder | The plan, the project's `ostinato/brief.md` and its lessons docs, the files the plan names, the checks command | |
 | Reviewer | The diff, the plan, the builder's hand-over note | The builder's reasoning |
-| QA | The "Done looks like" lines, `ostinato/qa.md`, the running build, the chosen mockup | The diff |
+| QA | The "Done looks like" lines, `ostinato/qa.md`, the running build; the chosen mockup only once #73 is built, after the first screen issue | The diff |
 | Fix round, a fresh builder session each round | The plan, all the findings, the current diff | The old chat |
 | Retro | The plan, every round's findings, how the attempt ended | |
 
 The builder ends with a hand-over note: what it built, what it skipped and
 why, where the logic lives, the riskiest spot, how to run it, and a lessons
-line. A builder that ends with no hand-over note and no draft parks the
-issue with `no_draft`. The reviewer reads that note in place of the
-builder's chat, so it judges the code as written.
+line. A builder that ends with no hand-over note parks with `no_draft`.
+The reviewer reads that note in place of the builder's chat, so it judges
+the code as written.
 QA never sees the diff, so it tests what the thing does.
 
 ## Ready
@@ -243,10 +245,10 @@ The old loop's codes:
 | Waiting on nothing named, or on something the loop does not know | `waiting` |
 | A session that failed with an error | `session_failed` |
 | Working with no process behind it | `no_process` |
-| A turn that ended with no draft and no park note, or a builder that ended with no hand-over note and no draft | `no_draft` |
+| A turn that ended with no draft and no park note, or a builder that ended with no hand-over note | `no_draft` |
 | The worktree could not be made | `no_worktree` |
 | A question, or a plan choice the owner has not made | `needs_decision` |
-| A second failed review, QA or CI round | `failed_rounds` |
+| The reviewer or QA still finds something after the second fix round | `failed_rounds` |
 
 `waiting` and `session_failed` are not yet in docs/record-format.md's list;
 lane 3a (#64) adds them there. The old loop also parked with `silence`,
