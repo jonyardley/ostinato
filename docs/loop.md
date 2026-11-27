@@ -229,8 +229,9 @@ of a run that a session answers to the agent.
 
 ## Known limits and open decisions
 
-- **The merge exception.** Auto-merge needs a written exception to Jon's
-  global "never merge" rule. Raised here, not made; Jon's call.
+- **The merge exception.** Jon's global rules allow GitHub to auto-merge a
+  loop pull request whose required risk check passed, once the check has
+  marked for two weeks. No session merges by hand. Lane 14 builds it.
 - **One build at a time.** No parallel issues.
 - **The Mac must be awake.** The loop keeps it awake while it runs; it does
   not start itself.
