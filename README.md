@@ -49,7 +49,7 @@ with every step and rule, is [docs/loop.md](docs/loop.md).
 ```mermaid
 flowchart LR
     subgraph mac["Your Mac"]
-        loop["osti loop"]
+        loop["osti loop<br/>(planned)"]
         subgraph sandbox["Claude Code sandbox, one per worktree"]
             sessions["Builder, reviewer<br/>and QA sessions"]
             guard["osti guard<br/>before every command"]
@@ -98,7 +98,8 @@ has the design for letting some merge on their own later.
 
 Any of these stops the whole run: 3 hours in one session, 45 minutes of
 silence, 3 issues, $150 of spend in 24 hours at API prices, or the
-subscription's usage limit. A project can change the numbers.
+subscription's usage limit. A project can change the first four in
+`[limits]` in `project.toml`.
 
 ## Setting up a project
 
@@ -110,15 +111,14 @@ A project supplies one folder, `ostinato/`, at its root.
    work). Add `ostinato/risk.md`, the risk policy, before any auto-merge.
 2. Install osti at a version the project names. There are no release tags
    yet; the first, v0.1.0, is cut when the loop's first real run passes.
+   Until then, run `just install` in a clone of this repo. After it:
+   `cargo install --locked --git https://github.com/jonyardley/ostinato --tag v0.1.0 ostinato-cli`.
 3. Give sessions the agent account, `ostinato-agent`, with its token in
    the Keychain under the service and account `project.toml` names.
 4. Create the labels: ready, needs-owner and in-flight, or the names in
    `[labels]`.
 5. Protect main with a ruleset that has no bypass, so the agent account
    cannot merge or push there.
-
-*Planned:* `osti project check` checks the folder in the project's own CI
-([#63](https://github.com/jonyardley/ostinato/issues/63)).
 
 ## Using it
 
@@ -131,6 +131,8 @@ A project supplies one folder, `ostinato/`, at its root.
 | `osti price` | Prices one Claude Code session at API prices, subagents included | Works |
 | `osti write` | Adds a line to the run record and posts the issue note; for loop authors | Works |
 | `osti guard` | The hook each session runs before a command; `osti guard install` sets it up ([docs/guards.md](docs/guards.md)) | Works |
+| `osti guard sandbox-settings`, `osti guard probe` | The settings a loop starts a session with, and a check that a session reaches GitHub as the agent | Planned, [#60](https://github.com/jonyardley/ostinato/issues/60) |
+| `osti project check` | Checks a project's `ostinato/` folder, in its own CI | Planned, [#63](https://github.com/jonyardley/ostinato/issues/63) |
 | `osti report` | The weekly trends across the run records | Planned, [#4](https://github.com/jonyardley/ostinato/issues/4) |
 
 `osti <command> --help` gives each command's options.
