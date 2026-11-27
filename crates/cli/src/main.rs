@@ -37,6 +37,9 @@ enum Command {
     Loop(LoopArgs),
     /// Work with the project's `ostinato/` folder.
     Project(ProjectArgs),
+    /// Sum what a project's loop sessions cost over the last few hours,
+    /// from its run record.
+    Spend(SpendArgs),
 }
 
 /// `osti write <event>`: the flags every event shares, then the event.
@@ -241,6 +244,10 @@ pub struct PriceArgs {
 pub struct GuardArgs {
     #[command(subcommand)]
     pub action: Option<GuardAction>,
+    /// With install: the project's ready label, written into the session
+    /// marker so the guard refuses a session adding it.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub ready_label: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -282,9 +289,14 @@ pub enum GuardAction {
 
 /// `osti loop` runs the loop; `osti loop stop` stops it.
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct LoopArgs {
     #[command(subcommand)]
     pub action: Option<LoopAction>,
+    /// Build this one issue, by number, rather than picking the next ready
+    /// one.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub issue: Option<u64>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -310,6 +322,17 @@ pub enum ProjectAction {
         #[arg(long)]
         working_tree: bool,
     },
+}
+
+/// `osti spend --project OWNER/REPO --hours N`.
+#[derive(Debug, Args)]
+pub struct SpendArgs {
+    /// The project whose record to read, as owner/repo.
+    #[arg(long, value_name = "OWNER/REPO")]
+    pub project: String,
+    /// How many hours back to sum, from now.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub hours: u32,
 }
 
 /// `osti report`.
@@ -410,22 +433,32 @@ fn hook_exit(result: cmd::CmdResult) -> ExitCode {
     })
 }
 
+/// `--ready-label` parses for lane 15 (#56) to build; until then every
+/// guard command given it fails.
+fn ready_label_not_built(args: &GuardArgs) -> cmd::CmdResult {
+    if args.ready_label.is_some() {
+        return Err("osti guard install --ready-label is not built yet".into());
+    }
+    cmd::guard::run(args)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Command::Guard(args) = &cli.command
         && args.action.is_none()
     {
         refuse_on_panic();
-        return hook_exit(cmd::guard::run(args));
+        return hook_exit(ready_label_not_built(args));
     }
     let result = match cli.command {
         Command::Write(args) => cmd::write::run(&args),
         Command::Price(args) => cmd::price::run(&args),
-        Command::Guard(args) => cmd::guard::run(&args),
+        Command::Guard(args) => ready_label_not_built(&args),
         Command::Report(args) => cmd::report::run(&args),
         Command::Check(args) => cmd::check::run(&args),
         Command::Loop(args) => cmd::loop_::run(&args),
         Command::Project(args) => cmd::project::run(&args),
+        Command::Spend(args) => cmd::spend::run(&args),
     };
     match result {
         Ok(code) => code,
@@ -710,14 +743,15 @@ mod tests {
         let bare = Cli::try_parse_from(["osti", "guard"]).unwrap();
         assert!(matches!(
             bare.command,
-            Command::Guard(GuardArgs { action: None })
+            Command::Guard(GuardArgs { action: None, .. })
         ));
         let install =
             Cli::try_parse_from(["osti", "guard", "install", "--worktree", "/tmp/w"]).unwrap();
         assert!(matches!(
             install.command,
             Command::Guard(GuardArgs {
-                action: Some(GuardAction::Install { .. })
+                action: Some(GuardAction::Install { .. }),
+                ..
             })
         ));
     }
@@ -731,6 +765,7 @@ mod tests {
                     force,
                     ..
                 }),
+            ..
         }) = Cli::try_parse_from(["osti", "guard", "install", "--worktree", "/tmp/w"])
             .unwrap()
             .command
@@ -746,6 +781,7 @@ mod tests {
                     force,
                     ..
                 }),
+            ..
         }) = Cli::try_parse_from([
             "osti",
             "guard",
@@ -771,15 +807,86 @@ mod tests {
         let bare = Cli::try_parse_from(["osti", "loop"]).unwrap();
         assert!(matches!(
             bare.command,
-            Command::Loop(LoopArgs { action: None })
+            Command::Loop(LoopArgs { action: None, .. })
         ));
         let stop = Cli::try_parse_from(["osti", "loop", "stop"]).unwrap();
         assert!(matches!(
             stop.command,
             Command::Loop(LoopArgs {
-                action: Some(LoopAction::Stop)
+                action: Some(LoopAction::Stop),
+                ..
             })
         ));
+    }
+
+    #[test]
+    fn loop_takes_one_issue() {
+        let Command::Loop(LoopArgs { action, issue }) =
+            Cli::try_parse_from(["osti", "loop", "--issue", "64"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected loop");
+        };
+        assert!(action.is_none());
+        assert_eq!(issue, Some(64));
+        for bad in [
+            &["osti", "loop", "--issue"][..],
+            &["osti", "loop", "--issue", "0"],
+            &["osti", "loop", "--issue", "x"],
+            &["osti", "loop", "--issue", "64", "stop"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn spend_takes_a_project_and_hours() {
+        let Command::Spend(SpendArgs { project, hours }) = Cli::try_parse_from([
+            "osti",
+            "spend",
+            "--project",
+            "jonyardley/intrada",
+            "--hours",
+            "24",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected spend");
+        };
+        assert_eq!(project, "jonyardley/intrada");
+        assert_eq!(hours, 24);
+        for bad in [
+            &["osti", "spend", "--hours", "24"][..],
+            &["osti", "spend", "--project", "o/r"],
+            &["osti", "spend", "--project", "o/r", "--hours", "0"],
+            &["osti", "spend", "--project", "o/r", "--hours", "-1"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn guard_install_takes_a_ready_label() {
+        let Command::Guard(GuardArgs {
+            action: Some(GuardAction::Install { .. }),
+            ready_label,
+        }) = Cli::try_parse_from([
+            "osti",
+            "guard",
+            "install",
+            "--worktree",
+            "/tmp/w",
+            "--ready-label",
+            "ready",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected guard install");
+        };
+        assert_eq!(ready_label.as_deref(), Some("ready"));
     }
 
     #[test]
@@ -807,7 +914,8 @@ mod tests {
         assert!(matches!(
             settings.command,
             Command::Guard(GuardArgs {
-                action: Some(GuardAction::SandboxSettings { .. })
+                action: Some(GuardAction::SandboxSettings { .. }),
+                ..
             })
         ));
         let probe =
@@ -815,7 +923,8 @@ mod tests {
         assert!(matches!(
             probe.command,
             Command::Guard(GuardArgs {
-                action: Some(GuardAction::Probe { .. })
+                action: Some(GuardAction::Probe { .. }),
+                ..
             })
         ));
     }

@@ -157,6 +157,7 @@ dependencies = [
  "clap",
  "ostinato-github",
  "ostinato-guard",
+ "ostinato-loop",
  "ostinato-price",
  "ostinato-project",
  "ostinato-record",
@@ -179,6 +180,10 @@ dependencies = [
  "serde_json",
  "thiserror",
 ]
+
+[[package]]
+name = "ostinato-loop"
+version = "0.1.0"
 
 [[package]]
 name = "ostinato-price"

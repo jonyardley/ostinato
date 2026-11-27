@@ -47,25 +47,30 @@ added lines sit beside them.
 
 The rows follow the build order from the loop design review
 (https://claude.ai/artifact/MTBoHsb2BoDBviwkS6y5aP), as Jon approved it on
-27 Nov 2026. Rows in the same step are built side by side.
+27 Nov 2026. Rows in the same step are built side by side. Jon split
+lanes 3a, 3b and 3c into two parts each on 27 Nov 2026, so each lane stays
+under 800 added lines.
 
 | Step | Lane | What | Lines | Waits on |
 | --- | --- | --- | --- | --- |
 | Done | 0. Loop foundation (#62) | The three docs, ownership rows, stubs for `osti loop`, `osti project check`, `osti guard sandbox-settings` and `osti guard probe` | 600 planned, 754 actual | Nothing |
 | Done | 1. GitHub from the sandbox (#60, with #53) | `osti guard sandbox-settings` and `osti guard probe` | 250 planned, 1,759 actual | Nothing |
 | Done | 2. Project file (#63) | crates/project: read and check `ostinato/` from main, `osti project check`, the version range | 500 planned, 1,274 actual | 0 |
-| 1 | Flags and stubs (#91), foundation | `osti loop --issue N`, `osti spend --project OWNER/REPO --hours N` and the ready label's name on `osti guard install`, each with a not-built-yet test for its lane to replace | 80 | Nothing |
+| 1 | Flags and stubs (#91), foundation | `osti loop --issue N`, `osti spend --project OWNER/REPO --hours N` and the ready label's name on `osti guard install`, each with a not-built-yet test for its lane to replace; and the empty crates/loop, so the loop lanes can start | 120 | Nothing |
 | 1 | Docs | This file, docs/loop.md, docs/decisions.md, README.md and CLAUDE.md matched to the review | Small | Nothing |
-| 1 | 6. Spend (#67) | The 24 hour sum in crates/record and `osti spend --project OWNER/REPO --hours 24`. Lane 3a calls the sum. Folds in #33 | 150 | Flags |
 | 1 | 4. The project's setup (jonyardley/handwritten-daily-notes#15) | Built there: its `ostinato/` folder, labels, agent access, the Keychain item, ruleset | The project's | 2 |
-| 2 | 3a. Run in Rust (#64) | `osti loop --issue N` for one named issue: the worktree, the guard install and the sandbox value, the probe at the start, start and watch the builder through `claude --bg`, the limits, park, stop, the record lines; a minimal builder brief compiled into osti, and the builder's hand-over note, which ends with a lessons line; osti opens the draft with that note and waits for CI. Folds in #69 and the old lane 8 | 500 | Flags, 6 |
+| 2 | 6. Spend (#67) | The 24 hour sum in crates/record and `osti spend --project OWNER/REPO --hours 24`. Lane 3a part 2 calls the sum. Folds in #33 | 150 | Flags |
+| 2 | 3a part 1. Start (#64) | `osti loop --issue N` up to the session: the worktree, the guard install with the ready label flag, the project check, the probe, the sandbox value check, a minimal builder brief compiled into osti, and the `claude --bg` command line, built but not run. Folds in #69 and the old lane 8 | 700 | Flags |
 | 2 | 15. Ready label guard (#56) | The label's name from the session marker | 150 | Flags |
-| 3 | First real run (#92) | One issue Jon names on handwritten-daily-notes, builder alone, no ready rules, ending in a draft or a park | Live check | 3a, 15, 4 |
-| 4 | 3b. Pick in Rust (#65) | The ready rules, trusted reads from main, one comment listing every failed rule, the Design section rule, and keep going. Folds in #74 (the old lane 13), #68 and the old lane 7 | 450 | First real run |
-| 4 | 3c. Reviewer and QA (#93) | The full builder brief, and the reviewer and QA briefs, compiled into osti, the hand-over note's full fields, reviewer then QA as fresh sessions, a test per "Done looks like" line. Folds in #70 (the old lane 9) | 500 | First real run |
-| 5 | 10. Fix rounds (#71) | Each round a fresh builder session, never a resume; two rounds, then park | 150 | 3c |
-| 5 | 11. Retro (#72) | Its own session before the draft: product lessons in the same pull request, loop lessons as their own | 300 | 3c |
-| 6 | 5. The milestone run (#66) | A reviewed and QA'd draft with its retro, or a park, from one command; then tag v0.1.0 | Live check | 3b, 3c, 10, 11, 4 |
+| 3 | 3a part 2. Watch and finish (#64) | Start and watch the builder session, silence, the limits (spend through #67), stop, the park codes, the record lines; the builder's hand-over note, which ends with a lessons line; osti opens the draft with that note, waits for CI and prices the attempt | 750 | 6, 3a part 1 |
+| 4 | First real run (#92) | One issue Jon names on handwritten-daily-notes, builder alone, no ready rules, ending in a draft or a park | Live check | 3a part 2, 15, 4 |
+| 5 | 3b part 1. Ready rules (#65) | The ready rules in crates/project: trusted reads from main, one comment listing every failed rule, the Design section rule. Folds in #74 (the old lane 13), #68 and the old lane 7 | 650 | First real run |
+| 5 | 3c part 1. Briefs (#93) | The full builder brief, and the reviewer and QA briefs, compiled into osti, and the hand-over note's full fields. Folds in #70 (the old lane 9) | 650 | First real run |
+| 6 | 3b part 2. Pick (#65) | Pick the next ready issue and keep going, in crates/loop | 600 | 3b part 1 |
+| 6 | 3c part 2. Reviewer and QA (#93) | Reviewer then QA as fresh sessions, a test per "Done looks like" line | 650 | 3c part 1 |
+| 7 | 10. Fix rounds (#71) | Each round a fresh builder session, never a resume; two rounds, then park | 150 | 3c part 2 |
+| 7 | 11. Retro (#72) | Its own session before the draft: product lessons in the same pull request, loop lessons as their own | 300 | 3c part 2 |
+| 8 | 5. The milestone run (#66) | A reviewed and QA'd draft with its retro, or a park, from one command; then tag v0.1.0 | Live check | 3b part 2, 3c part 2, 10, 11, 4 |
 | Deferred | 12. QA against the mockup (#73) | QA checks a built screen against the chosen mockup | Not sized | The first screen issue |
 | Deferred | 14. Risk check (#75) | A GitHub workflow and a prompt in the project, with no Rust in osti; the required check, two weeks of marking (none on handwritten-daily-notes) | In the project | Real pull requests from the loop |
 | After | Restart pick (#94) | The loop picks back up an issue whose attempt was stopped part way | Not sized | 5 |
@@ -75,14 +80,14 @@ The rows follow the build order from the loop design review
 | Folded | 7, 8, 9 and 13 | 7 into 3b, 8 into 3a, 9 into 3c, 13 into 3b | None | None |
 
 Phase 1 is the milestone "Loop works on handwritten-daily-notes", steps 1
-to 6, built in Rust from the start (Jon chose Rust first on 27 Nov 2026,
+to 8, built in Rust from the start (Jon chose Rust first on 27 Nov 2026,
 so no shell loop is revived). Spend (lane 6), once phase 2 (#33), now
-sits in phase 1, before 3a, and the ready label guard (lane 15) moved in
+sits in phase 1, beside 3a part 1, and the ready label guard (lane 15) moved in
 before the first real run. Lane 12 (#73) waits for the first screen
 issue. Lane 14 (#75) waits for real pull requests from the loop. Phase 3
 (#26, Ostinato's own issues through the loop) is the rest, after the
 milestone.
-About 2,280 planned lines are left in phase 1; the three lanes built so
+About 4,870 planned lines are left in phase 1; the three lanes built so
 far came in at about 2.8 times their plan. Lanes 1, 3a, 3b, 3c and 15 get
 the second reviewer.
 

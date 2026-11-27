@@ -79,3 +79,42 @@ fn check_file_wins_over_the_loops_project() -> TestResult {
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     Ok(())
 }
+
+/// Checks a stub command exits with `code` and says it is not built yet.
+fn not_built(args: &[&str], code: i32) -> TestResult {
+    let out = osti(args, "", &[])?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
+    assert!(stderr.contains("not built yet"), "{args:?}: {stderr}");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_is_not_built_yet() -> TestResult {
+    not_built(&["loop", "--issue", "64"], 1)
+}
+
+#[test]
+fn spend_is_not_built_yet() -> TestResult {
+    not_built(
+        &["spend", "--project", "jonyardley/intrada", "--hours", "24"],
+        1,
+    )
+}
+
+#[test]
+fn guard_install_ready_label_is_not_built_yet() -> TestResult {
+    not_built(
+        &[
+            "guard",
+            "install",
+            "--worktree",
+            "/nonexistent/osti-worktree",
+            "--ready-label",
+            "ready",
+        ],
+        1,
+    )?;
+    // The bare hook still refuses with exit 2 when given the flag.
+    not_built(&["guard", "--ready-label", "ready"], 2)
+}
