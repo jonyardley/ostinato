@@ -119,7 +119,6 @@ pub struct Labels {
 #[non_exhaustive]
 pub struct Plan {
     pub sections: Vec<String>,
-    #[serde(default)]
     pub screen_paths: Vec<String>,
 }
 
@@ -330,6 +329,20 @@ fn check_risk(text: &str, problems: &mut Vec<Problem>) {
                 &format!("the heading {wanted:?} has no list item under it"),
             )),
             Some(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_refuses_a_folder_with_problems() {
+        let options = CheckOptions { working_tree: true };
+        match load(&options) {
+            Err(ProjectError::Invalid(problems)) => assert_eq!(problems.len(), 3, "{problems:?}"),
+            other => panic!("expected Invalid, got {other:?}"),
         }
     }
 }

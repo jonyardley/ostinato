@@ -485,3 +485,16 @@ fn missing_origin_main_says_to_fetch() -> TestResult {
     assert!(stderr.contains("git fetch"), "{stderr}");
     Ok(())
 }
+
+#[test]
+fn runs_from_a_subfolder() -> TestResult {
+    let dir = repo("subfolder", &valid())?;
+    let out = osti(&dir.join("ostinato"), &[])?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8(out.stderr)?
+    );
+    Ok(())
+}

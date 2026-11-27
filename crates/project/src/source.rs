@@ -23,7 +23,7 @@ impl Source {
             Some(1) => return Err(ProjectError::MissingRef),
             _ => return Err(failed("rev-parse", &found)),
         }
-        let listed = git(&["ls-tree", "--name-only", REF, "ostinato/"])?;
+        let listed = git(&["ls-tree", "--full-tree", "--name-only", REF, "ostinato/"])?;
         if !listed.status.success() {
             return Err(failed("ls-tree", &listed));
         }
