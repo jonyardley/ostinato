@@ -90,15 +90,17 @@ pub fn sandbox_settings(worktree: &Path) -> Result<String, GuardError> {
     serde_json::to_string(&value).map_err(|err| fail(err.to_string()))
 }
 
-/// Rewrites every `./` entry in each list of the block's `filesystem` as
-/// an absolute path under `real`, the worktree's real path, since a `./`
-/// entry in a flag may anchor somewhere other than the worktree. `~` and
-/// absolute entries are left as they are.
+/// Rewrites every relative entry in each list of the block's `filesystem`
+/// as an absolute path under `real`, the worktree's real path, since a
+/// relative entry in a flag may anchor somewhere other than the worktree.
+/// `.` and `..` parts are resolved by name. `~` and absolute entries are
+/// left as they are.
 ///
 /// # Errors
 ///
 /// [`GuardError::Settings`] naming the worktree when its real path is not
-/// UTF-8 or holds a character a sandbox path would read as a pattern.
+/// UTF-8 or holds a character a sandbox path would read as a pattern, or
+/// when an entry's `..` parts would lead out of the worktree.
 fn anchor(sandbox: &mut Json, real: &Path) -> Result<(), GuardError> {
     let refuse = |why: String| GuardError::Settings {
         path: real.to_path_buf(),
@@ -119,17 +121,45 @@ fn anchor(sandbox: &mut Json, real: &Path) -> Result<(), GuardError> {
     else {
         return Ok(());
     };
-    for (_, list) in filesystem.iter_mut() {
+    for (key, list) in filesystem.iter_mut() {
         let Json::Array(items) = list else { continue };
         for item in items.iter_mut() {
-            if let Json::String(path) = item
-                && let Some(rest) = path.strip_prefix("./")
-            {
-                *path = format!("{base}/{rest}");
+            let Json::String(path) = item else { continue };
+            if path.starts_with('/') || path.starts_with('~') {
+                continue;
             }
+            let inside = within(path).ok_or_else(|| {
+                refuse(format!(
+                    "has the sandbox entry {path:?} in filesystem.{key}, which leads out \
+                     of the worktree; keep relative entries inside it, or write them \
+                     as absolute paths"
+                ))
+            })?;
+            *path = if inside.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{base}/{inside}")
+            };
         }
     }
     Ok(())
+}
+
+/// The relative path `path` with its `.` and empty parts dropped and each
+/// `..` taking away the part before it, or `None` when a `..` would step
+/// above where the path starts.
+fn within(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            name => parts.push(name),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// Whether `settings` holds the guard's `PreToolUse` hook on the tools it
@@ -207,8 +237,9 @@ fn tool_steps(events: &[Value]) -> Result<(Vec<Call<'_>>, Vec<Answer<'_>>), Stri
 /// own: first a Bash call of exactly [`PROBE_COMMAND`], whose result comes
 /// after it and whose first non-empty line is `account` (GitHub logins
 /// ignore case); then a Bash call of exactly [`PROBE_CURL`], whose result
-/// comes after it and is an error or shows a non-zero exit, so the
-/// sandbox's host list is on. Every result must follow the call it answers,
+/// comes after it and shows curl ran and failed (a non-zero `Exit code`
+/// or `curl: (N)` line) and was not refused by a hook or a permission
+/// prompt, so the sandbox's host list is on. Every result must follow the call it answers,
 /// and each call has one result.
 ///
 /// # Errors
@@ -268,14 +299,39 @@ pub fn probe_check(stream: &str, account: &str) -> Result<String, String> {
             "gh in the session answered as {login}, not the agent account {account}"
         ));
     }
-    let (text, is_error) =
+    let (text, _) =
         result(1).ok_or_else(|| format!("the session's `{PROBE_CURL}` call has no result"))?;
-    if !is_error && !shows_failure(text) {
+    if let Some(marker) = refusal(text) {
         return Err(format!(
-            "`{PROBE_CURL}` succeeded in the session, so the sandbox's host list is not on"
+            "`{PROBE_CURL}` never ran in the session, it was refused ({marker}): {}",
+            text.trim()
+        ));
+    }
+    if !shows_failure(text) {
+        return Err(format!(
+            "`{PROBE_CURL}` succeeded in the session, or its result shows no failed run, \
+             so the sandbox's host list is not shown to be on: {}",
+            text.trim()
         ));
     }
     Ok(login.to_owned())
+}
+
+/// What Claude Code writes in place of a command's output when the command
+/// never ran: a hook refused it, or permission to run it was not given.
+const REFUSALS: [&str; 6] = [
+    "hook error",
+    "PreToolUse:",
+    "Permission to use",
+    "requested permissions",
+    "haven't granted",
+    "doesn't want to proceed",
+];
+
+/// The first refusal marker in a tool result's text, if any, which says
+/// the command never ran.
+fn refusal(text: &str) -> Option<&'static str> {
+    REFUSALS.into_iter().find(|marker| text.contains(marker))
 }
 
 /// The text of a tool result: its string content, or the text parts of
@@ -293,14 +349,17 @@ fn result_text(block: &Value) -> String {
     }
 }
 
-/// Whether a Bash result's text reports a non-zero exit, as Claude Code
-/// writes it: a line `Exit code N`.
+/// Whether a Bash result's text shows the command ran and failed: a line
+/// `Exit code N`, as Claude Code writes it, or curl's own `curl: (N)`
+/// error line, with N not zero.
 fn shows_failure(text: &str) -> bool {
-    text.lines().any(|line| {
-        line.trim()
-            .strip_prefix("Exit code ")
-            .and_then(|code| code.trim().parse::<i64>().ok())
-            .is_some_and(|code| code != 0)
+    let non_zero = |code: &str| code.trim().parse::<i64>().is_ok_and(|code| code != 0);
+    text.lines().map(str::trim).any(|line| {
+        line.strip_prefix("Exit code ").is_some_and(non_zero)
+            || line
+                .strip_prefix("curl: (")
+                .and_then(|rest| rest.split_once(')'))
+                .is_some_and(|(code, _)| non_zero(code))
     })
 }
 
@@ -428,6 +487,49 @@ mod tests {
     }
 
     #[test]
+    fn anchors_every_relative_entry_under_the_real_worktree() {
+        let dir = worktree(
+            "relative",
+            &format!(
+                r#"{{"hooks":{{"PreToolUse":[{HOOK}]}},"sandbox":{{"filesystem":{{"allowWrite":[".","build/out","./a/../b/./c/","x/.."]}}}}}}"#
+            ),
+        );
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let real = std::fs::canonicalize(&dir).unwrap();
+        let real = real.to_str().unwrap();
+        let value: Value = serde_json::from_str(&sandbox_settings(&dir).unwrap()).unwrap();
+        assert_eq!(
+            value["sandbox"]["filesystem"]["allowWrite"]
+                .as_array()
+                .unwrap()[..4],
+            [
+                json!(real),
+                json!(format!("{real}/build/out")),
+                json!(format!("{real}/b/c")),
+                json!(real),
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_an_entry_that_leads_out_of_the_worktree() {
+        for (name, entry) in [("up", "../x"), ("deep-up", "a/../../x"), ("bare-up", "..")] {
+            let dir = worktree(
+                name,
+                &format!(
+                    r#"{{"hooks":{{"PreToolUse":[{HOOK}]}},"sandbox":{{"filesystem":{{"denyRead":["{entry}"]}}}}}}"#
+                ),
+            );
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            let err = sandbox_settings(&dir).unwrap_err().to_string();
+            assert!(err.contains("leads out of the worktree"), "{name}: {err}");
+            assert!(err.contains(entry), "{name}: {err}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
     fn refuses_a_worktree_whose_real_path_reads_as_a_pattern() {
         let dir =
             std::env::temp_dir().join(format!("osti-guard-launch-{}-star*", std::process::id()));
@@ -458,12 +560,22 @@ mod tests {
         .to_string()
     }
 
+    /// A sandbox network refusal in the shape a live run on 27 Nov 2026
+    /// wrote one, for the host example.com.
+    const SANDBOX_REFUSAL: &str = "Exit code 56\ncurl: (56) CONNECT tunnel failed, \
+        response 403\n\n<sandbox_violations>\ndeny network-outbound example.com:443 (host \
+        is not on the allow list)\n</sandbox_violations>";
+
+    /// A guard hook refusal in the shape a live run on 27 Nov 2026 wrote one.
+    const HOOK_REFUSAL: &str = "PreToolUse:Bash hook error: ['/o' guard || exit 2]: osti \
+        guard refused this command: it would change .claude.\n";
+
+    /// What Claude Code writes when permission to run a command is denied.
+    const PERMISSION_DENIAL: &str = "Permission to use Bash with command curl -sS -m 10 -o \
+        /dev/null https://example.com has been denied.";
+
     fn blocked() -> String {
-        tool_result(
-            "c",
-            &json!("curl: (6) Could not resolve host: example.com"),
-            true,
-        )
+        tool_result("c", &json!(SANDBOX_REFUSAL), true)
     }
 
     fn good(login: &str) -> Vec<String> {
@@ -606,6 +718,31 @@ mod tests {
         }
     }
 
+    /// The good gh call, then the curl call with `text` as its result.
+    fn curl(text: &str, is_error: bool) -> Vec<String> {
+        vec![
+            tool_use("g", PROBE_COMMAND),
+            tool_result("g", &json!("bot"), false),
+            tool_use("c", PROBE_CURL),
+            tool_result("c", &json!(text), is_error),
+        ]
+    }
+
+    #[test]
+    fn passes_on_a_real_sandbox_refusal_and_on_curl_lines_alone() {
+        for (text, is_error) in [
+            (SANDBOX_REFUSAL, true),
+            ("curl: (7) Failed to connect", true),
+            ("Exit code 6", false),
+        ] {
+            assert_eq!(
+                probe_check(&curl(text, is_error).join("\n"), "bot").unwrap(),
+                "bot",
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn fails_closed_on_results_that_are_no_evidence() {
         let good = good("bot");
@@ -653,6 +790,31 @@ mod tests {
                 "succeeded",
             ),
             ("no-curl-result", good[2..5].to_vec(), "has no result"),
+            (
+                "curl-error-without-exit",
+                curl("something went wrong", true),
+                "shows no failed run",
+            ),
+            ("curl-hook-refused", curl(HOOK_REFUSAL, true), "refused"),
+            (
+                "curl-hook-refused-with-exit",
+                curl(&format!("Exit code 2\n{HOOK_REFUSAL}"), true),
+                "refused",
+            ),
+            (
+                "curl-permission-denied",
+                curl(PERMISSION_DENIAL, true),
+                "refused",
+            ),
+            (
+                "curl-not-granted",
+                curl(
+                    "Claude requested permissions to use Bash, but you haven't granted it yet.",
+                    true,
+                ),
+                "refused",
+            ),
+            ("curl-code-zero", curl("curl: (0) fine", true), "shows no failed run"),
             (
                 "not-bash",
                 vec![

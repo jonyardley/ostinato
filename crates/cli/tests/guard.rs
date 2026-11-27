@@ -3296,20 +3296,8 @@ fn probe_stops_a_session_that_never_ends_with_what_it_started() -> TestResult {
     assert_eq!(code(&out), Some(1));
     assert!(String::from_utf8(out.stderr)?.contains("did not finish"));
     let bg = std::fs::read_to_string(dir.join("slow/bg-pid"))?;
-    let mut gone = false;
-    for _ in 0..40 {
-        let alive = Command::new("kill")
-            .args(["-0", bg.trim()])
-            .stderr(Stdio::null())
-            .status()?;
-        if !alive.success() {
-            gone = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
     assert!(
-        gone,
+        gone(bg.trim())?,
         "the session's own child {} is still running",
         bg.trim()
     );
@@ -3377,15 +3365,57 @@ fn probe_waits_only_a_short_grace_for_output_after_the_session_exits() -> TestRe
     let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
     let took = start.elapsed();
     let bg = std::fs::read_to_string(dir.join("fake/bg-pid"))?;
-    Command::new("/bin/kill")
-        .args(["-KILL", bg.trim()])
-        .stderr(Stdio::null())
-        .status()?;
+    let stopped = gone(bg.trim())?;
+    if !stopped {
+        Command::new("/bin/kill")
+            .args(["-KILL", bg.trim()])
+            .stderr(Stdio::null())
+            .status()?;
+    }
     assert!(took < std::time::Duration::from_secs(15), "{took:?}");
     assert_eq!(code(&out), Some(1));
     assert!(String::from_utf8(out.stderr)?.contains("still open"));
+    assert!(
+        stopped,
+        "the session's own child {} is still running",
+        bg.trim()
+    );
     std::fs::remove_dir_all(&dir)?;
     Ok(())
+}
+
+#[test]
+fn probe_waits_the_grace_for_the_error_of_a_session_that_fails() -> TestResult {
+    let dir = scratch("probe-late-error")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    install_plain(&worktree)?;
+    let claude = fake_claude(
+        &dir.join("fake"),
+        &probe_stream("test-bot", false),
+        "(sleep 1; echo late-error >&2) & exit 3",
+    )?;
+    let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), Some(1), "{stderr}");
+    assert!(stderr.contains("late-error"), "{stderr}");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Whether the process `pid` has gone, checked for up to two seconds.
+fn gone(pid: &str) -> Result<bool, Box<dyn Error>> {
+    for _ in 0..40 {
+        let alive = Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()?;
+        if !alive.success() {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(false)
 }
 
 #[test]

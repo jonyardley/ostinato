@@ -480,21 +480,24 @@ fn run_session(
             }
         }
     };
-    // The leader is reaped, so its pid, and the group's, may already be
-    // another process's: nothing is signalled from here on.
     if !status.success() {
-        let err = stderr.recv_timeout(PROBE_POLL).unwrap_or_default();
+        let err = stderr.recv_timeout(PROBE_GRACE).unwrap_or_default();
         return Err(format!(
             "probe failed: {name} exited with {status}: {}",
             String::from_utf8_lossy(&err).trim()
         ));
     }
-    let out = stdout.recv_timeout(PROBE_GRACE).map_err(|_| {
-        format!(
-            "probe failed: {name} exited but its output was still open after {} seconds",
+    let Ok(out) = stdout.recv_timeout(PROBE_GRACE) else {
+        // The leader is reaped, but its output is still held open, so
+        // something it started is alive in its group, and a group id is not
+        // given to a new process while the group has a member.
+        kill_group(child.id());
+        return Err(format!(
+            "probe failed: {name} exited but its output was still open after {} seconds, \
+             so what it left running was stopped",
             PROBE_GRACE.as_secs()
-        )
-    })?;
+        ));
+    };
     String::from_utf8(out)
         .map_err(|_| format!("probe failed: {name} printed text that is not UTF-8"))
 }
@@ -517,12 +520,17 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
 /// so the group id cannot yet belong to anyone else, then the leader
 /// itself, and reaps it. Run only before the leader has been reaped.
 fn stop(child: &mut std::process::Child) {
+    kill_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Sends SIGKILL to every process in the process group `group`.
+fn kill_group(group: u32) {
     let _ = Command::new("/bin/kill")
-        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .args(["-KILL", "--", &format!("-{group}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let _ = child.kill();
-    let _ = child.wait();
 }

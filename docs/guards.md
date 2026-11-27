@@ -863,13 +863,15 @@ from the local settings (#53). A live probe with the whole block in the
 flag reached GitHub as the agent account (#60). The value is built in
 memory and written in one go.
 
-Every worktree-relative entry in the block's `filesystem` lists, the
-install's `./.claude/...` and `./.git/...` and any `./` entry a project
-added, is printed as an absolute path: the worktree's real path joined
-with the entry. A `./` entry in a flag may anchor somewhere other than
-the worktree, and the flag is the only place the lists come from. `~`
-and absolute entries stay as they are. It fails when the worktree's real
-path holds a character a sandbox path would read as a pattern. What
+Every relative entry in the block's `filesystem` lists, the install's
+`./.claude/...` and `./.git/...` and any entry a project added such as
+`.` or `build/out`, is printed as an absolute path: the worktree's real
+path joined with the entry, its `.` and `..` parts resolved by name. A
+relative entry in a flag may anchor somewhere other than the worktree,
+and the flag is the only place the lists come from. `~` and absolute
+entries stay as they are. It fails when the worktree's real path holds a
+character a sandbox path would read as a pattern, or when an entry's
+`..` parts lead out of the worktree, such as `../x`. What
 `osti guard install` writes to the local file is unchanged.
 
 Starting from the installed block is on purpose, so a project's own
@@ -903,8 +905,9 @@ tool calls and their results in the session's output, never what the
 model says. It passes only when the first tool call of the session is
 exactly the gh command and its result, after it, has the agent account
 as its first line (case ignored, as GitHub ignores it); the second is
-exactly the curl command and its result, after it, is an error or shows
-a non-zero exit, which shows the host list is on; there is no other tool
+exactly the curl command and its result, after it, shows curl ran and
+failed (a non-zero `Exit code N` or `curl: (N)` line) and is not a hook
+refusal or permission denial, which shows the host list is on; there is no other tool
 call; and no call id appears twice. Then it prints one line naming the
 account. A command that also prints something of its own (`echo
 <login>; gh api user ...`) or an earlier call of any kind is no
