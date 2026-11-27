@@ -1,12 +1,12 @@
 # Ostinato
 
-Ostinato is a small Rust kit that will run an unattended Claude Code loop
-on a project's GitHub issues and records what it does. Once the loop is
-built, you approve a plan and add a label; the loop builds the issue in its
-own worktree, has it reviewed and checked, and leaves you a draft pull
-request or one question. Its one
-command, `osti`, also guards every session it starts: a session cannot
-merge, mark a pull request ready or push to main.
+Ostinato is a small Rust kit that records what an unattended Claude Code
+loop does on a project's GitHub issues, and is growing to run that loop
+itself. Once it does, you approve a plan and add a label; the loop builds
+the issue in its own worktree, has it reviewed and checked, and leaves you
+a draft pull request or one question. Its one command, `osti`, also
+guards every session it starts: a session cannot merge, mark a pull
+request ready or push to main.
 
 The loop is being built now (epic [#61](https://github.com/jonyardley/ostinato/issues/61)).
 Recording, pricing and the guard work today. Anything marked *planned*
@@ -93,6 +93,8 @@ On GitHub you will see:
 The loop never merges, never marks a pull request ready and never pushes to
 main. The guard refuses those commands in a session, and on GitHub the
 ruleset on main stops the agent account merging or pushing there.
+Today you merge every pull request; [docs/loop.md](docs/loop.md), Risk,
+has the design for letting some merge on their own later.
 
 Any of these stops the whole run: 3 hours in one session, 45 minutes of
 silence, 3 issues, $150 of spend in 24 hours at API prices, or the
