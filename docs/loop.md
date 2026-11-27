@@ -229,9 +229,6 @@ of a run that a session answers to the agent.
 
 ## Known limits and open decisions
 
-- **A separate Mac user.** Jon chose the sandbox over a separate macOS user
-  on 14 Nov 2026 and #18 is closed. The handwritten-daily-notes exploration
-  raised it again for handwriting data. Lean: keep the sandbox. Jon's call.
 - **Who gives the risk verdict.** A GitHub Action with its own key, or the
   loop posting a status under a second identity the builder cannot use.
   Lean: the Action, reading the policy from main. Jon's call.

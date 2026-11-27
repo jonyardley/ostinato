@@ -80,7 +80,7 @@ backstop (#11). The real lock sits on GitHub's side and on the machine.
 | --- | --- | --- |
 | #11 | Loop sessions act through a GitHub identity (the machine account ostinato-agent) that can push branches, open draft pull requests and comment, but cannot merge | Closed |
 | #16 | `osti guard install` hands a session that identity and nothing else does | Closed |
-| #18 | Loops run as a separate Mac user with no access to Jon's logins | Closed; Jon chose the sandbox on 14 Nov 2026. Raised again by epic #61 as an open decision (docs/decisions.md) |
+| #18 | Loops run as a separate Mac user with no access to Jon's logins | Closed; Jon chose the sandbox on 14 Nov 2026. Raised again by epic #61; Jon kept the sandbox on 27 Nov 2026 (docs/decisions.md) |
 | #19 | Closed the gaps the review of #17 found | Done |
 
 ## Who owns which files
