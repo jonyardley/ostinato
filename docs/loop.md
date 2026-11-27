@@ -275,13 +275,10 @@ Lane 1 (#60) made sandboxed sessions reach GitHub again on Claude Code
 2.1.328: `osti guard sandbox-settings` prints the `--settings` value the
 loop will start each session with, and `osti guard probe` checks that a
 session started with that value answers to the agent. The loop will run
-the probe at the start of each run and stop if it fails. docs/guards.md,
-Starting a session, has both.
-
-The loop runs `osti guard probe` once at the start of each run and stops
-the run if it fails. Before each session it runs `osti guard
-sandbox-settings`, and does not start the session on a non-zero exit, on
-empty output, or on output that is not one JSON object (#82).
+the probe at the start of each run and stop if it fails. Before each
+session it will run `osti guard sandbox-settings`, and will not start the
+session on a non-zero exit, on empty output, or on output that is not one
+JSON object (#82). docs/guards.md, Starting a session, has both.
 
 ## Known limits
 
