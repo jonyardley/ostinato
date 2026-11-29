@@ -147,6 +147,8 @@ pub struct Listed {
     pub state: SessionState,
     pub transcript_id: String,
     pub cwd: PathBuf,
+    /// What Claude Code says the session waits for, in its own words.
+    pub waiting_for: Option<String>,
 }
 
 /// Where Claude Code writes a session's files: transcripts under
@@ -383,6 +385,10 @@ pub fn state(claude: &Path, id: &SessionId, worktree: &Path) -> Result<Listing, 
         state: state_of(entry),
         transcript_id: transcript_id.to_owned(),
         cwd: cwd.clone(),
+        waiting_for: entry
+            .get("waitingFor")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }))
 }
 
@@ -1150,6 +1156,7 @@ mod tests {
             state: SessionState::Working,
             transcript_id: "s-1".to_owned(),
             cwd: PathBuf::from("/work/repo-7"),
+            waiting_for: None,
         };
         let latest = || {
             latest_write(&dirs, &listed)
@@ -1188,6 +1195,7 @@ mod tests {
             state: SessionState::Working,
             transcript_id: "s-1".to_owned(),
             cwd: PathBuf::from("/work/repo-7"),
+            waiting_for: None,
         };
         let latest = || {
             latest_write(&dirs, &listed)

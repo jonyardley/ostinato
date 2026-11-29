@@ -8,17 +8,20 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ostinato_github::{IssueRef, add_label_with, comment_with};
 use ostinato_loop::finish::{POLL_ERRORS_TOLERATED, agent_gh};
+use ostinato_loop::interrupt::Interrupt;
 use ostinato_loop::limits::{Limits, SPEND_WINDOW_HOURS};
 use ostinato_loop::lines::{
     AttemptRef, Stamp, Stop, attempt_ended, park_lines, picked, run_ended, run_started,
 };
 use ostinato_loop::park::ParkCode;
+use ostinato_loop::price::price_sessions;
 use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId};
 use ostinato_loop::spend::spend_gate;
 use ostinato_loop::start::{
@@ -26,9 +29,11 @@ use ostinato_loop::start::{
     agent_env, builder_brief, builder_command, clear_handover, read_handover, sandbox_value,
 };
 use ostinato_loop::trust::{self, Act, IssueFacts, Labelled};
-use ostinato_loop::watch::{HandOver, SessionTimes, Verdict, decide};
+use ostinato_loop::watch::{HandOver, SessionState, SessionTimes, Verdict, decide};
 use ostinato_project::CheckOptions;
-use ostinato_record::{Event, Line, Outcome, append, read_spend, record_path, records_dir};
+use ostinato_record::{
+    Event, Line, Outcome, RecordError, append, read_spend, record_path, records_dir,
+};
 use serde_json::Value;
 
 use super::CmdResult;
@@ -107,19 +112,7 @@ fn start(issue: u64) -> CmdResult {
     let settings = &project.settings;
     origin_is(&checkout, &settings.project)?;
 
-    if !is_login(&settings.agent) {
-        return Err(format!("{:?} is not a GitHub login", settings.agent).into());
-    }
-    if !is_login(&settings.owner) {
-        return Err(format!("the owner {:?} is not a GitHub login", settings.owner).into());
-    }
-    if settings.owner.eq_ignore_ascii_case(&settings.agent) {
-        return Err(format!(
-            "the owner and the agent are both {}; they must be different accounts",
-            settings.agent
-        )
-        .into());
-    }
+    accounts(settings)?;
     let users = format!("users/{}", settings.agent);
     let id = answer(&gh, &["api", &users, "--jq", ".id"], "the agent's id")?;
     if !id.bytes().all(|b| b.is_ascii_digit()) {
@@ -150,14 +143,21 @@ fn start(issue: u64) -> CmdResult {
     let limits = Limits::from_settings(&settings.limits)?;
     let dirs = ClaudeDirs::for_user()?;
 
+    let interrupt = Interrupt::install()
+        .map_err(|err| format!("could not catch Ctrl-C and kill signals: {err}"))?;
     let log = Log::open(&settings.project, issue)?;
     log.begin(&settings.project, &limits)?;
     let _awake = Awake::start();
 
     let worktree = Worktree::for_issue(&checkout, &settings.project, issue);
-    if let Err(why) = make(&worktree, issue) {
-        return Err(log.failed(why).into());
-    }
+    let park_in = ParkIn {
+        log: &log,
+        settings,
+        security: &security,
+        checkout: &checkout,
+        worktree: &worktree,
+    };
+    make(&park_in)?;
     let sandbox = match guard(&osti, &env, &worktree.path, &settings.labels.ready) {
         Ok(sandbox) => sandbox,
         Err(err) => return Err(log.failed(format!("{err}; {}", unmake(&worktree))).into()),
@@ -177,81 +177,160 @@ fn start(issue: u64) -> CmdResult {
         log.run,
         brief.chars().count()
     );
-    let park_in = ParkIn {
-        log: &log,
-        settings,
-        security: &security,
-        checkout: &checkout,
-        worktree: &worktree,
+    let watch = Watch {
+        claude: &claude,
+        worktree: &worktree.path,
+        dirs: &dirs,
+        limits: &limits,
+        started: 0,
+        interrupt: &interrupt,
+        every: poll_every(),
     };
-    builder(&park_in, &command, &claude, &dirs, &limits)
+    builder(&park_in, &command, watch)
 }
 
-fn builder(
-    park_in: &ParkIn<'_>,
-    command: &SessionCommand,
-    claude: &Path,
-    dirs: &ClaudeDirs,
-    limits: &Limits,
-) -> CmdResult {
+/// Makes the worktree and writes `picked`, or says why not: a leftover
+/// starts no attempt, and any other failure parks with `no_worktree`.
+fn make(park_in: &ParkIn<'_>) -> Result<(), String> {
     let (log, worktree, issue) = (park_in.log, park_in.worktree, park_in.log.issue);
-    let started = now().saturating_sub(debug_number(STARTED_AGO_VAR).unwrap_or(0));
-    let id = match session::start(command, claude) {
+    match worktree.make(OsStr::new("git"), "origin/main") {
+        Ok(()) => log
+            .pick()
+            .map_err(|err| format!("{err}; {}", unmake(worktree)))?,
+        Err(err @ (WorktreeError::FolderExists(_) | WorktreeError::BranchExists(_))) => {
+            return Err(park_in.left_over(&err));
+        }
+        Err(err) => {
+            log.pick()?;
+            let why = format!("could not make the worktree for #{issue}: {err}");
+            return Err(park_in.park(ParkCode::NoWorktree, Some(&why), &[], &BTreeMap::new()));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses an agent or owner that is not a GitHub login, or one account as both.
+fn accounts(settings: &ostinato_project::Settings) -> Result<(), String> {
+    if !is_login(&settings.agent) {
+        return Err(format!("{:?} is not a GitHub login", settings.agent));
+    }
+    if !is_login(&settings.owner) {
+        return Err(format!(
+            "the owner {:?} is not a GitHub login",
+            settings.owner
+        ));
+    }
+    if settings.owner.eq_ignore_ascii_case(&settings.agent) {
+        return Err(format!(
+            "the owner and the agent are both {}; they must be different accounts",
+            settings.agent
+        ));
+    }
+    Ok(())
+}
+
+fn builder(park_in: &ParkIn<'_>, command: &SessionCommand, mut watch: Watch<'_>) -> CmdResult {
+    let (log, worktree, issue) = (park_in.log, park_in.worktree, park_in.log.issue);
+    let none = BTreeMap::new();
+    if watch.interrupt.raised() {
+        let why = format!("osti loop was stopped before #{issue}'s session started");
+        return Err(log
+            .ended(
+                Outcome::Cancelled,
+                &[],
+                &none,
+                format!("{why}; {}", unmake(worktree)),
+            )
+            .into());
+    }
+    watch.started = now().saturating_sub(debug_number(STARTED_AGO_VAR).unwrap_or(0));
+    let id = match session::start(command, watch.claude) {
         Ok(id) => id,
         Err(err @ (SessionError::Untrusted { .. } | SessionError::NotProgram { .. })) => {
             return Err(log.failed(format!("{err}; {}", unmake(worktree))).into());
         }
+        Err(err) if watch.interrupt.raised() => {
+            return Err(log
+                .ended(
+                    Outcome::Cancelled,
+                    &[],
+                    &none,
+                    format!("osti loop was stopped: {err}"),
+                )
+                .into());
+        }
         Err(err) => {
             return Err(park_in
-                .park(ParkCode::SessionFailed, Some(&err.to_string()), &[])
+                .park(ParkCode::SessionFailed, Some(&err.to_string()), &[], &none)
                 .into());
         }
     };
 
-    let watch = Watch {
-        claude,
-        id: &id,
-        worktree: &worktree.path,
-        dirs,
-        limits,
-        started,
-    };
-    let (outcome, sessions) = watch.run();
-    let stopped = session::stop(claude, &id)
+    let mut sessions = vec![id.as_str().to_owned()];
+    let outcome = watch.run(&id, &mut sessions);
+    let stopped = session::stop(watch.claude, &id)
         .err()
         .map_or_else(String::new, |err| {
             format!("; osti could not stop session {}: {err}", id.as_str())
         });
+    let wait = watch.every.min(Duration::from_secs(2));
+    let (priced, unpriced) =
+        price_sessions(&sessions, &worktree.path, &watch.dirs.projects, 3, wait);
+    for why in unpriced {
+        eprintln!("osti loop: {why}; the attempt is left unpriced");
+    }
+    let left = format!(
+        "the worktree {} and the branch {} are left as they are{stopped}",
+        worktree.path.display(),
+        worktree.branch
+    );
     let said = match outcome {
         Watched::Finished => match read_handover(&worktree.path) {
-            Ok(_) => {
-                return Err(format!(
-                    "#{issue}'s builder finished with a hand-over note, but {DraftNotBuilt}; the \
-                     worktree {} and the branch {} are left as they are{stopped}",
-                    worktree.path.display(),
-                    worktree.branch
-                )
-                .into());
+            Ok(_) => log.ended(
+                Outcome::Failed,
+                &sessions,
+                &priced,
+                format!(
+                    "#{issue}'s builder finished with a hand-over note, but {DraftNotBuilt}; {left}"
+                ),
+            ),
+            Err(err) => {
+                let said = park_in.park(
+                    ParkCode::NoDraft,
+                    Some(&err.to_string()),
+                    &sessions,
+                    &priced,
+                );
+                format!("{said}{stopped}")
             }
-            Err(err) => park_in.park(ParkCode::NoDraft, Some(&err.to_string()), &sessions),
         },
-        Watched::Park(code, detail) => park_in.park(code, detail.as_deref(), &sessions),
+        Watched::Park(code, detail) => {
+            let said = park_in.park(code, detail.as_deref(), &sessions, &priced);
+            format!("{said}{stopped}")
+        }
+        Watched::Interrupted => log.ended(
+            Outcome::Cancelled,
+            &sessions,
+            &priced,
+            format!("osti loop was stopped while #{issue}'s builder ran; {left}"),
+        ),
     };
-    Err(format!("{said}{stopped}").into())
+    Err(said.into())
 }
 
-fn make(worktree: &Worktree, issue: u64) -> Result<(), String> {
-    worktree
-        .make(OsStr::new("git"), "origin/main")
-        .map_err(|err| match err {
-            WorktreeError::FolderExists(_) | WorktreeError::BranchExists(_) => format!(
-                "{err}, left by an earlier attempt at #{issue}; remove the worktree {} and the \
-                 branch {} before trying again",
-                worktree.path.display(),
-                worktree.branch
-            ),
-            other => format!("could not make the worktree for #{issue}: {other}"),
-        })
+/// The fixed words a public comment uses for the leftovers: names only, no
+/// local path.
+fn leftovers(worktree: &Worktree) -> String {
+    let folder = worktree
+        .path
+        .strip_prefix(&worktree.checkout)
+        .unwrap_or(&worktree.path)
+        .display();
+    format!(
+        "Before adding the ready label again, remove the worktree `{folder}` in the checkout \
+         and the branch `{}`, there and on GitHub, or the next run cannot start.",
+        worktree.branch
+    )
 }
 
 struct Log {
@@ -268,8 +347,8 @@ impl Log {
         let path = record_path(&records_dir()?, project)?;
         let name = project.split_once('/').map_or(project, |(_, name)| name);
         let item = format!("{name}#{issue}");
-        let attempt = ostinato_record::read(&path).map_or(1, |record| {
-            record
+        let attempt = match ostinato_record::read(&path) {
+            Ok(record) => record
                 .lines
                 .iter()
                 .filter_map(|line| match &line.event {
@@ -281,11 +360,18 @@ impl Log {
                     _ => None,
                 })
                 .max()
-                .map_or(1, |last| last.saturating_add(1))
-        });
+                .map_or(1, |last| last.saturating_add(1)),
+            Err(RecordError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => 1,
+            Err(err) => {
+                return Err(format!(
+                    "could not read the record to number the attempt at {item}: {err}"
+                )
+                .into());
+            }
+        };
         Ok(Self {
             path,
-            run: format!("r-{}", now()),
+            run: format!("r-{}-{}", now(), std::process::id()),
             issue,
             item,
             url: format!("https://github.com/{project}/issues/{issue}"),
@@ -308,10 +394,11 @@ impl Log {
                 .map_or_else(String::new, |err| format!("; {err}"));
             return Err(format!("{why}; no session started{wrote}").into());
         }
-        Ok(self.write(&[
-            run_started(self.stamp(), project, limits),
-            picked(self.stamp(), self.attempt(&[])),
-        ])?)
+        Ok(self.write(&[run_started(self.stamp(), project, limits)])?)
+    }
+
+    fn pick(&self) -> Result<(), String> {
+        self.write(&[picked(self.stamp(), self.attempt(&[]))])
     }
 
     fn stamp(&self) -> Stamp<'_> {
@@ -343,13 +430,18 @@ impl Log {
     }
 
     fn failed(&self, why: String) -> String {
+        self.ended(Outcome::Failed, &[], &BTreeMap::new(), why)
+    }
+
+    fn ended(
+        &self,
+        outcome: Outcome,
+        sessions: &[String],
+        priced: &BTreeMap<String, f64>,
+        why: String,
+    ) -> String {
         let lines = [
-            attempt_ended(
-                self.stamp(),
-                self.attempt(&[]),
-                Outcome::Failed,
-                &BTreeMap::new(),
-            ),
+            attempt_ended(self.stamp(), self.attempt(sessions), outcome, priced),
             run_ended(self.stamp(), 1, None),
         ];
         match self.write(&lines) {
@@ -368,20 +460,72 @@ struct ParkIn<'a> {
 }
 
 impl ParkIn<'_> {
-    // Error text holds local paths and child output, so the public comment gets only the fixed question.
-    fn park(&self, code: ParkCode, detail: Option<&str>, sessions: &[String]) -> String {
+    // Error text holds local paths and child output, so the public comment gets only fixed words.
+    fn park(
+        &self,
+        code: ParkCode,
+        detail: Option<&str>,
+        sessions: &[String],
+        priced: &BTreeMap<String, f64>,
+    ) -> String {
         let log = self.log;
-        let (mut lines, stop) = park_lines(
-            log.stamp(),
-            log.attempt(sessions),
-            code,
-            detail,
-            &BTreeMap::new(),
-        );
+        let (mut lines, stop) =
+            park_lines(log.stamp(), log.attempt(sessions), code, detail, priced);
         lines.push(run_ended(log.stamp(), 1, stop));
         let mut problems: Vec<String> = log.write(&lines).err().into_iter().collect();
+        let question = format!("{}\n\n{}", code.question(None), leftovers(self.worktree));
+        problems.extend(self.tell(Some(&self.settings.labels.needs_owner), &question));
+        let mut said = if code == ParkCode::NoWorktree {
+            format!("{} parked with {}", log.item, code.as_str())
+        } else {
+            format!(
+                "{} parked with {}; the worktree {} and the branch {} are left for the owner to read",
+                log.item,
+                code.as_str(),
+                self.worktree.path.display(),
+                self.worktree.branch
+            )
+        };
+        for part in detail.into_iter().map(str::to_owned).chain(problems) {
+            said.push_str("; ");
+            said.push_str(&part);
+        }
+        said
+    }
+
+    /// A worktree or branch left by an earlier attempt: no attempt starts,
+    /// so the run ends with none, and the issue says what to remove.
+    fn left_over(&self, err: &WorktreeError) -> String {
+        let log = self.log;
+        let comment = format!(
+            "osti found the worktree or the branch of an earlier attempt at this issue, so it \
+             did not start. {}",
+            leftovers(self.worktree)
+        );
+        let mut said = format!(
+            "{err}, left by an earlier attempt at #{}; remove the worktree {} and the branch {} \
+             before trying again",
+            log.issue,
+            self.worktree.path.display(),
+            self.worktree.branch
+        );
+        let problems = log
+            .write(&[run_ended(log.stamp(), 0, None)])
+            .err()
+            .into_iter()
+            .chain(self.tell(None, &comment));
+        for part in problems {
+            said.push_str("; ");
+            said.push_str(&part);
+        }
+        said
+    }
+
+    /// Adds `label`, if any, and posts `comment` as the agent; says what failed.
+    fn tell(&self, label: Option<&str>, comment: &str) -> Vec<String> {
+        let mut problems = Vec::new();
         let token = &self.settings.agent_token;
-        let issue = IssueRef::new(&self.settings.project, log.issue);
+        let issue = IssueRef::new(&self.settings.project, self.log.issue);
         match agent_gh(
             self.security,
             (&token.keychain_service, &token.keychain_account),
@@ -390,83 +534,116 @@ impl ParkIn<'_> {
         ) {
             Err(err) => problems.push(format!("could not act as the agent: {err}")),
             Ok(agent) => {
-                let label = &self.settings.labels.needs_owner;
-                if let Err(err) = add_label_with(&agent, &issue, label) {
+                if let Some(label) = label
+                    && let Err(err) = add_label_with(&agent, &issue, label)
+                {
                     problems.push(format!("could not add the {label} label: {err}"));
                 }
-                if let Err(err) = comment_with(&agent, &issue, &code.question(None)) {
-                    problems.push(format!("could not post the question: {err}"));
+                if let Err(err) = comment_with(&agent, &issue, comment) {
+                    problems.push(format!("could not post the comment: {err}"));
                 }
             }
         }
-        let mut said = format!(
-            "{} parked with {}; the worktree {} and the branch {} are left for the owner to read",
-            log.item,
-            code.as_str(),
-            self.worktree.path.display(),
-            self.worktree.branch
-        );
-        for part in detail.into_iter().map(str::to_owned).chain(problems) {
-            said.push_str("; ");
-            said.push_str(&part);
-        }
-        said
+        problems
     }
 }
 
 enum Watched {
     Finished,
     Park(ParkCode, Option<String>),
+    Interrupted,
 }
 
 struct Watch<'a> {
     claude: &'a Path,
-    id: &'a SessionId,
     worktree: &'a Path,
     dirs: &'a ClaudeDirs,
     limits: &'a Limits,
     started: i64,
+    interrupt: &'a Interrupt,
+    every: Duration,
+}
+
+/// One look at the session: its transcript, once listed, and what to do.
+struct Look {
+    transcript: Option<String>,
+    said: Result<Verdict, (ParkCode, String)>,
+    waiting_for: Option<String>,
 }
 
 impl Watch<'_> {
-    fn run(&self) -> (Watched, Vec<String>) {
-        let every = Duration::from_secs(debug_number(POLL_VAR).map_or(30, i64::unsigned_abs));
-        let mut sessions = Vec::new();
+    fn run(&self, id: &SessionId, sessions: &mut Vec<String>) -> Watched {
         let mut misses = 0;
         loop {
-            match self.poll() {
-                Ok((transcript, verdict)) => {
-                    sessions = vec![transcript];
-                    misses = 0;
-                    match verdict {
-                        Verdict::Running => {}
-                        Verdict::Finished => return (Watched::Finished, sessions),
-                        Verdict::Park(code) => return (Watched::Park(code, None), sessions),
-                    }
-                }
+            self.pause();
+            if self.interrupt.raised() {
+                return Watched::Interrupted;
+            }
+            let look = self.poll(id);
+            if let Some(transcript) = look.transcript {
+                *sessions = vec![transcript];
+            }
+            if self.interrupt.raised() {
+                return Watched::Interrupted;
+            }
+            match look.said {
+                Ok(Verdict::Running) => misses = 0,
+                Ok(Verdict::Finished) => return Watched::Finished,
+                Ok(Verdict::Park(code)) => return Watched::Park(code, look.waiting_for),
                 Err((code, why)) => {
                     misses += 1;
                     if misses > POLL_ERRORS_TOLERATED {
-                        return (Watched::Park(code, Some(why)), sessions);
+                        return Watched::Park(code, Some(why));
                     }
                 }
             }
-            std::thread::sleep(every);
         }
     }
 
-    fn poll(&self) -> Result<(String, Verdict), (ParkCode, String)> {
+    fn pause(&self) {
+        let until = Instant::now() + self.every;
+        while !self.interrupt.raised() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(200)));
+        }
+    }
+
+    fn poll(&self, id: &SessionId) -> Look {
         let failed = |err: SessionError| (ParkCode::SessionFailed, err.to_string());
-        let listed = match session::state(self.claude, self.id, self.worktree).map_err(failed)? {
-            Listing::Listed(listed) => listed,
-            Listing::Missing => {
-                return Err((
-                    ParkCode::NoProcess,
-                    format!("claude agents no longer lists session {}", self.id.as_str()),
-                ));
+        let miss = |transcript, said| Look {
+            transcript,
+            said: Err(said),
+            waiting_for: None,
+        };
+        let listed = match session::state(self.claude, id, self.worktree) {
+            Err(err) => return miss(None, failed(err)),
+            Ok(Listing::Listed(listed)) => listed,
+            Ok(Listing::Missing) => {
+                let why = format!("claude agents no longer lists session {}", id.as_str());
+                return miss(None, (ParkCode::NoProcess, why));
             }
         };
-        let latest_write = session::latest_write(self.dirs, &listed).map_err(failed)?;
+        let transcript = Some(listed.transcript_id.clone());
+        let unclear = match listed.state {
+            SessionState::NoProcess => Some((ParkCode::NoProcess, "has no process")),
+            SessionState::Unknown => Some((ParkCode::Waiting, "is in a state osti does not know")),
+            _ => None,
+        };
+        if let Some((code, what)) = unclear {
+            let why = format!("claude agents says session {} {what}", id.as_str());
+            return miss(transcript, (code, why));
+        }
+        let latest_write = if listed.state == SessionState::Working {
+            match session::latest_write(self.dirs, &listed) {
+                Ok(latest) => latest,
+                Err(err) => return miss(transcript, failed(err)),
+            }
+        } else {
+            None
+        };
         let hand_over = if self.worktree.join(HANDOVER_FILE).symlink_metadata().is_ok() {
             HandOver::Written
         } else {
@@ -477,9 +654,16 @@ impl Watch<'_> {
             latest_write,
             now: now(),
         };
-        let verdict = decide(listed.state, hand_over, times, self.limits);
-        Ok((listed.transcript_id, verdict))
+        Look {
+            transcript,
+            said: Ok(decide(listed.state, hand_over, times, self.limits)),
+            waiting_for: listed.waiting_for,
+        }
     }
+}
+
+fn poll_every() -> Duration {
+    Duration::from_secs(debug_number(POLL_VAR).map_or(30, i64::unsigned_abs))
 }
 
 struct Awake(Option<Child>);
