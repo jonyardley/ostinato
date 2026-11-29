@@ -477,8 +477,9 @@ pub struct Branches<'a> {
 pub struct DraftPr {
     /// The pull request.
     pub pr: IssueRef,
-    /// The full sha of its head commit when it was opened.
-    pub head_sha: String,
+    /// The full sha of its head commit when it was opened, or why it
+    /// could not be read once the pull request was open.
+    pub head_sha: Result<String, String>,
 }
 
 /// Opens a draft pull request from `branches.head` into `branches.base`
@@ -498,7 +499,9 @@ pub fn create_draft_pr(
 }
 
 /// Opens a draft pull request in `repo` from `branches.head` into
-/// `branches.base` through `runner`, then reads its head commit. The body
+/// `branches.base` through `runner`, then reads its head commit; once
+/// the pull request is open, a head that cannot be read is kept as the
+/// reason in [`DraftPr::head_sha`], so its number is never lost. The body
 /// goes on standard input, and each value is joined to its flag in one
 /// argument, so a title starting with a dash stays a title.
 ///
@@ -507,8 +510,8 @@ pub fn create_draft_pr(
 /// [`GithubError::Invalid`] for a repo that is not owner/repo, a branch
 /// that is empty, starts with a dash or holds white space, or an empty
 /// title or body; [`GithubError::Run`] or [`GithubError::Failed`] as for
-/// [`comment_with`]; [`GithubError::Answer`] when gh printed no pull
-/// request link, a link to another repo, or no head sha.
+/// [`comment_with`] for `gh pr create`; [`GithubError::Answer`] when gh
+/// printed no pull request link or a link to another repo.
 pub fn create_draft_pr_with(
     runner: &impl Runner,
     repo: &str,
@@ -539,11 +542,48 @@ pub fn create_draft_pr_with(
             pr.repo, pr.number
         )));
     }
-    let endpoint = format!("repos/{repo}/pulls/{}", pr.number);
+    let head_sha = pr_head_with(runner, repo, pr.number)
+        .map(|head| head.sha)
+        .map_err(|err| err.to_string());
+    Ok(DraftPr { pr, head_sha })
+}
+
+/// A pull request's head commit and how many commits GitHub says it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PrHead {
+    /// The full sha of its head commit.
+    pub sha: String,
+    /// The number of commits it holds.
+    pub commits: u64,
+}
+
+/// One commit of a pull request as GitHub holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PrCommit {
+    /// Its full sha.
+    pub sha: String,
+    /// Its whole message.
+    pub message: String,
+}
+
+/// Pull request `number`'s head commit and commit count in `repo`,
+/// through `runner`.
+///
+/// # Errors
+///
+/// [`GithubError::Invalid`] for a repo that is not owner/repo;
+/// [`GithubError::Run`] or [`GithubError::Failed`] as for
+/// [`comment_with`]; [`GithubError::Answer`] when the head sha is not 40
+/// hex digits or the count is missing.
+pub fn pr_head_with(runner: &impl Runner, repo: &str, number: u64) -> Result<PrHead, GithubError> {
+    IssueRef::new(repo, number).check()?;
+    let endpoint = format!("repos/{repo}/pulls/{number}");
     let printed = run_for_output(runner, "gh api", &["api", "--method=GET", &endpoint], "")?;
     let answer: Value = serde_json::from_str(&printed)
         .map_err(|_| GithubError::Answer("the pull request was not in the answer".to_owned()))?;
-    let head_sha = answer
+    let sha = answer
         .pointer("/head/sha")
         .and_then(Value::as_str)
         .filter(|sha| is_sha(sha))
@@ -551,7 +591,70 @@ pub fn create_draft_pr_with(
             GithubError::Answer("the pull request's head sha was not in the answer".to_owned())
         })?
         .to_owned();
-    Ok(DraftPr { pr, head_sha })
+    let commits = answer
+        .get("commits")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            GithubError::Answer("the pull request's commit count was not in the answer".to_owned())
+        })?;
+    Ok(PrHead { sha, commits })
+}
+
+/// GitHub lists at most this many commits of a pull request.
+const PR_COMMITS_LISTED: u64 = 250;
+const PR_COMMITS_PAGE: usize = 100;
+
+/// Every commit of pull request `number` in `repo`, oldest first, read
+/// page by page through `runner`.
+///
+/// # Errors
+///
+/// As [`pr_head_with`], and [`GithubError::Answer`] for a commit without
+/// a 40 hex digit sha or a message, or a list that may be cut short:
+/// GitHub lists at most 250.
+pub fn pr_commits_with(
+    runner: &impl Runner,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<PrCommit>, GithubError> {
+    IssueRef::new(repo, number).check()?;
+    let mut commits = Vec::new();
+    for page in 1.. {
+        let endpoint =
+            format!("repos/{repo}/pulls/{number}/commits?per_page={PR_COMMITS_PAGE}&page={page}");
+        let printed = run_for_output(runner, "gh api", &["api", "--method=GET", &endpoint], "")?;
+        let answer: Value = serde_json::from_str(&printed).map_err(|_| {
+            GithubError::Answer("the pull request's commits were not in the answer".to_owned())
+        })?;
+        let listed = answer.as_array().ok_or_else(|| {
+            GithubError::Answer("the pull request's commits were not in the answer".to_owned())
+        })?;
+        for commit in listed {
+            let sha = commit
+                .get("sha")
+                .and_then(Value::as_str)
+                .filter(|sha| is_sha(sha));
+            let message = commit.pointer("/commit/message").and_then(Value::as_str);
+            let (Some(sha), Some(message)) = (sha, message) else {
+                return Err(GithubError::Answer(
+                    "a pull request commit had no full sha or message".to_owned(),
+                ));
+            };
+            commits.push(PrCommit {
+                sha: sha.to_owned(),
+                message: message.to_owned(),
+            });
+        }
+        if u64::try_from(commits.len()).unwrap_or(u64::MAX) >= PR_COMMITS_LISTED {
+            return Err(GithubError::Answer(format!(
+                "the pull request lists {PR_COMMITS_LISTED} commits or more, so the list may be cut short"
+            )));
+        }
+        if listed.len() < PR_COMMITS_PAGE {
+            break;
+        }
+    }
+    Ok(commits)
 }
 
 /// The arguments for `gh pr create`, each value joined to its flag.
@@ -1073,7 +1176,9 @@ mod tests {
 
     fn draft_answer(last: &str) -> Ran {
         if last == "repos/o/r/pulls/9" {
-            Ran::printed(format!(r#"{{"number":9,"head":{{"sha":"{SHA}"}}}}"#))
+            Ran::printed(format!(
+                r#"{{"number":9,"head":{{"sha":"{SHA}"}},"commits":1}}"#
+            ))
         } else {
             Ran::printed("https://github.com/O/R/pull/9\n")
         }
@@ -1089,7 +1194,7 @@ mod tests {
         let gh = Fake::answering(|last| Ok(draft_answer(last)));
         let draft = create_draft_pr_with(&gh, "o/r", MAIN, "-x --merge", "note").unwrap();
         assert_eq!(draft.pr, IssueRef::new("O/R", 9));
-        assert_eq!(draft.head_sha, SHA);
+        assert_eq!(draft.head_sha.as_deref(), Ok(SHA));
         assert_eq!(
             gh.calls(),
             [
@@ -1151,8 +1256,8 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_with_no_head_sha_is_an_error() {
-        for answer in ["{}", r#"{"head":{"sha":"main"}}"#, "not json"] {
+    fn a_draft_with_no_head_sha_keeps_its_number() {
+        for answer in ["{}", r#"{"head":{"sha":"main"},"commits":1}"#, "not json"] {
             let gh = Fake::answering(move |last| {
                 Ok(Ran::printed(if last == "repos/o/r/pulls/9" {
                     answer
@@ -1160,9 +1265,20 @@ mod tests {
                     "https://github.com/o/r/pull/9"
                 }))
             });
-            let err = create_draft_pr_with(&gh, "o/r", MAIN, "t", "b").unwrap_err();
-            assert!(matches!(err, GithubError::Answer(_)), "{err}");
+            let draft = create_draft_pr_with(&gh, "o/r", MAIN, "t", "b").unwrap();
+            assert_eq!(draft.pr, IssueRef::new("o/r", 9));
+            assert!(draft.head_sha.is_err(), "{answer}");
         }
+        let gh = Fake::answering(|last| {
+            if last == "repos/o/r/pulls/9" {
+                Err(std::io::Error::other("network down"))
+            } else {
+                Ok(Ran::printed("https://github.com/o/r/pull/9"))
+            }
+        });
+        let draft = create_draft_pr_with(&gh, "o/r", MAIN, "t", "b").unwrap();
+        assert_eq!(draft.pr, IssueRef::new("o/r", 9));
+        assert!(draft.head_sha.is_err());
     }
 
     fn rules(names: &[&str]) -> String {
@@ -1765,5 +1881,68 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    fn listed(count: usize, start: usize) -> String {
+        let commits: Vec<String> = (start..start + count)
+            .map(|n| format!(r#"{{"sha":"{n:040x}","commit":{{"message":"Commit {n}"}}}}"#))
+            .collect();
+        format!("[{}]", commits.join(","))
+    }
+
+    #[test]
+    fn pr_commits_are_read_page_by_page() {
+        let gh = Fake::answering(|endpoint| {
+            Ok(Ran::printed(if endpoint.ends_with("page=1") {
+                listed(100, 0)
+            } else {
+                listed(3, 100)
+            }))
+        });
+        let commits = pr_commits_with(&gh, "jonyardley/intrada", 12).unwrap();
+        assert_eq!(commits.len(), 103);
+        assert_eq!(commits[102].message, "Commit 102");
+        assert_eq!(
+            gh.calls()[1].0,
+            strings(&[
+                "api",
+                "--method=GET",
+                "repos/jonyardley/intrada/pulls/12/commits?per_page=100&page=2"
+            ])
+        );
+    }
+
+    #[test]
+    fn pr_commits_refuse_a_list_github_may_have_cut_short() {
+        let gh = Fake::answering(|_| Ok(Ran::printed(listed(100, 0))));
+        let err = pr_commits_with(&gh, "jonyardley/intrada", 12).unwrap_err();
+        assert!(err.to_string().contains("cut short"), "{err}");
+    }
+
+    #[test]
+    fn pr_commits_refuse_a_short_sha_and_pr_head_a_missing_count() {
+        let gh = Fake::answering(|_| {
+            Ok(Ran::printed(
+                r#"[{"sha":"abc","commit":{"message":"Fixes #1"}}]"#,
+            ))
+        });
+        assert!(pr_commits_with(&gh, "jonyardley/intrada", 12).is_err());
+        let sha = "a".repeat(40);
+        let gh =
+            Fake::answering(move |_| Ok(Ran::printed(format!(r#"{{"head":{{"sha":"{sha}"}}}}"#))));
+        assert!(pr_head_with(&gh, "jonyardley/intrada", 12).is_err());
+        let gh = Fake::answering(|_| {
+            Ok(Ran::printed(format!(
+                r#"{{"head":{{"sha":"{}"}},"commits":2}}"#,
+                "b".repeat(40)
+            )))
+        });
+        assert_eq!(
+            pr_head_with(&gh, "jonyardley/intrada", 12).unwrap(),
+            PrHead {
+                sha: "b".repeat(40),
+                commits: 2
+            }
+        );
     }
 }
