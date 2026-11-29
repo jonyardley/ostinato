@@ -7,11 +7,13 @@
 //! skips a malformed line with a warning rather than stopping) and checked
 //! line by line with [`check`]. [`Record::runs`] says how each run ended,
 //! closing a run that never wrote `run_ended` at the project's next
-//! `run_started`.
+//! `run_started`. [`read_spend`] sums what the sessions cost in a window,
+//! and fails closed on a line it could not read that may hold a cost.
 
 mod line;
 mod outbox;
 mod runs;
+mod spend;
 mod store;
 mod time;
 
@@ -23,6 +25,7 @@ pub use line::{
 };
 pub use outbox::{OUTBOX, OUTBOX_LIMIT, append_draining};
 pub use runs::{Run, RunEnd};
+pub use spend::{Spend, SpendRead, read_spend, spend_since};
 pub use store::{CheckReport, Record, append, check, read, record_path, records_dir};
 pub use time::{format_utc, now_utc, utc_seconds};
 

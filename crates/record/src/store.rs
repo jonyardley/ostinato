@@ -244,20 +244,21 @@ fn sort(path: &Path) -> Result<Sorted, RecordError> {
     for (number, outcome) in scan(path)? {
         match outcome {
             Scanned::Line(line) => sorted.kept.push((number, line)),
-            Scanned::Skipped(why) => sorted.skipped.push((number, why)),
+            Scanned::Skipped { why, .. } => sorted.skipped.push((number, why)),
             Scanned::Torn => sorted.torn.push(number),
-            Scanned::Invalid(message) => sorted.invalid.push((number, message)),
+            Scanned::Invalid { why, .. } => sorted.invalid.push((number, why)),
         }
     }
     Ok(sorted)
 }
 
-/// One line of a file, as [`scan`] found it.
-enum Scanned {
+/// One line of a file, as [`scan`] found it. A line left out keeps its
+/// text, when it is UTF-8, for a reader that must judge what it held.
+pub(crate) enum Scanned {
     Line(Line),
-    Skipped(String),
+    Skipped { why: String, text: String },
     Torn,
-    Invalid(String),
+    Invalid { why: String, text: Option<String> },
 }
 
 /// Reads the file at `path` and sorts each line, numbered from 1. A line is
@@ -266,7 +267,7 @@ enum Scanned {
 /// stops in the middle of a JSON value. A whole JSON object that breaks the
 /// format is invalid, last line or not, so a line's verdict never changes
 /// when the next append ends it with a newline.
-fn scan(path: &Path) -> Result<Vec<(usize, Scanned)>, RecordError> {
+pub(crate) fn scan(path: &Path) -> Result<Vec<(usize, Scanned)>, RecordError> {
     let bytes = std::fs::read(path).map_err(|source| RecordError::Io {
         path: path.to_path_buf(),
         source,
@@ -284,13 +285,25 @@ fn scan(path: &Path) -> Result<Vec<(usize, Scanned)>, RecordError> {
             {
                 Scanned::Torn
             }
-            Err(_) => Scanned::Invalid("not UTF-8 text".to_owned()),
-            Ok(text) if text.trim().is_empty() => Scanned::Invalid("an empty line".to_owned()),
+            Err(_) => Scanned::Invalid {
+                why: "not UTF-8 text".to_owned(),
+                text: None,
+            },
+            Ok(text) if text.trim().is_empty() => Scanned::Invalid {
+                why: "an empty line".to_owned(),
+                text: None,
+            },
             Ok(text) => match parse_line(text) {
                 Ok(Parsed::Line(line)) => Scanned::Line(line),
-                Ok(Parsed::Skipped(why)) => Scanned::Skipped(why),
+                Ok(Parsed::Skipped(why)) => Scanned::Skipped {
+                    why,
+                    text: text.to_owned(),
+                },
                 Err(LineError::Torn) => Scanned::Torn,
-                Err(LineError::Invalid(message)) => Scanned::Invalid(message),
+                Err(LineError::Invalid(why)) => Scanned::Invalid {
+                    why,
+                    text: Some(text.to_owned()),
+                },
             },
         };
         scanned.push((index + 1, outcome));
