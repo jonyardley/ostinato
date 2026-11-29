@@ -760,7 +760,8 @@ number out); a label flag with no value after it, or a value holding the
 create` with `--recover`, whose saved input may carry labels; and a `gh
 api` write to those endpoints with `--input`, a `labels` field read from
 a file with `-F labels[]=@file`, holding a gh placeholder such as
-`{branch}`, or a field built from a variable or a glob pattern (quote a
+`{branch}`, any word holding `{}` or a field name holding `{`, or a
+field built from a variable or a glob pattern (quote a
 field holding `[ ]`). A command that mentions gh and the label's name,
 compared as above, is read as strictly as one that mentions gh with
 ready or merge, so `eval`, `bash -c`, substitutions and the rest are

@@ -249,13 +249,14 @@ enum Short<'a> {
 }
 
 /// The value a cluster holds after a flag that takes one, `rest` being
-/// the text after the flag's letter: pflag drops one `=` there, so `-l=x`
-/// gives `x` and `-l=` an empty value.
+/// the text after the flag's letter: pflag drops one `=` there when text
+/// follows it (`parseSingleShortArg`), so `-l=x` gives `x` and `-l=`
+/// gives `=`.
 pub fn inline(rest: &str) -> Option<&str> {
     match rest.strip_prefix('=') {
-        Some(value) => Some(value),
-        None if rest.is_empty() => None,
-        None => Some(rest),
+        Some(value) if !value.is_empty() => Some(value),
+        _ if rest.is_empty() => None,
+        _ => Some(rest),
     }
 }
 

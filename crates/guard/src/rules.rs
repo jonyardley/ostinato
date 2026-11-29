@@ -4641,6 +4641,9 @@ mod tests {
             "gh api repos/o/r/issues/1/labels -F=\"$X\"",
             "gh api repos/o/r/issues/1/labels -if 'labels[]=queue me'",
             "gh api repos/o/r/issues/1 -iX PATCH -f 'labels[]=queue me'",
+            "gh api repos/o/r/issues/1/labels -f {}",
+            "gh api repos/o/r/issues/1/labels -F '{}=queue me'",
+            "gh api repos/o/r/issues/1/labels -f '{x}=queue me'",
             "gh api repos/o/r/issues/5/labels -F 'labels[]={branch}'",
             "gh issue edit 5 --add-label",
             "gh issue edit 5 --add-label {}",
@@ -4648,17 +4651,6 @@ mod tests {
             "gh pr new -d --recover=f.json",
         ] {
             assert!(refused(command), "{command}");
-        }
-        let folds = vec!["status".to_owned(), "kanban".to_owned()];
-        for command in [
-            "gh issue edit 5 --add-label '\u{17f}tatus'",
-            "gh issue edit 5 --add-label '\u{212a}anban'",
-            "gh api repos/o/r/issues/1/labels -f 'labels[]=\u{212a}ANBAN'",
-        ] {
-            assert!(
-                super::check(command, Some(&tmp()), &[], &folds, &fake).is_some(),
-                "{command}"
-            );
         }
         for command in [
             "gh issue edit 5 --add-label bug",
@@ -4687,6 +4679,22 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_label_that_only_case_folds_to_the_ready_label_is_refused() {
+        let fake = Fake::on("feature");
+        let folds = vec!["status".to_owned(), "kanban".to_owned()];
+        for command in [
+            "gh issue edit 5 --add-label '\u{17f}tatus'",
+            "gh issue edit 5 --add-label '\u{212a}anban'",
+            "gh api repos/o/r/issues/1/labels -f 'labels[]=\u{212a}ANBAN'",
+        ] {
+            assert!(
+                super::check(command, Some(&tmp()), &[], &folds, &fake).is_some(),
+                "{command}"
+            );
+        }
     }
 
     #[test]

@@ -242,11 +242,20 @@ pub fn adds_label(args: &[Word], labels: &[String]) -> Option<String> {
              ready label. Pass the fields with -f."
         ));
     }
+    if args.iter().any(|w| w.text.contains("{}")) {
+        return Some(format!(
+            "this gh api write to {to} holds a {{}} that find, xargs or \
+             parallel fills in, so the guard cannot tell whether it adds the \
+             project's ready label. Write it out."
+        ));
+    }
     for (field, computed) in call.fields.iter().zip(&call.computed) {
         let (key, value) = field.split_once('=').unwrap_or((field, ""));
         let names_labels = key.starts_with("labels");
-        // gh fills {owner}, {repo} and {branch} in a field's value.
+        // gh fills {owner}, {repo} and {branch} in a field's value, and
+        // find or xargs fill {} anywhere in it, a labels key included.
         if *computed == Some(true)
+            || key.contains('{')
             || (names_labels
                 && (computed.is_some() || value.starts_with('@') || value.contains('{')))
         {
@@ -336,6 +345,10 @@ impl ApiCall {
             // A computed part right after the flag is its value, as in
             // -f"$X"; otherwise the value is the next word.
             let value = match at {
+                // -f="$X": pflag drops the = once the shell fills in text.
+                Some(at) if word.dynamic && word.text.get(at..) == Some("=") => {
+                    Some(Part::of(word, at + 1))
+                }
                 Some(at) => Some(Part::of(word, at)),
                 None if word.dynamic => Some(Part::of(word, text.len())),
                 None => words.next().map(|next| Part::of(next, 0)),
