@@ -7,7 +7,8 @@
 //! skips a malformed line with a warning rather than stopping) and checked
 //! line by line with [`check`]. [`Record::runs`] says how each run ended,
 //! closing a run that never wrote `run_ended` at the project's next
-//! `run_started`. [`read_spend`] sums what the sessions cost in a window.
+//! `run_started`. [`read_spend`] sums what the sessions cost in a window,
+//! and fails closed on a line it could not read that may hold a cost.
 
 mod line;
 mod outbox;

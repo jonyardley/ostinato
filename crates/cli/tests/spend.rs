@@ -110,10 +110,28 @@ fn an_unpriced_attempt_prints_no_figure_and_fails() -> TestResult {
 }
 
 #[test]
-fn a_malformed_line_is_named_in_a_warning() -> TestResult {
+fn a_malformed_line_in_the_window_prints_no_figure_and_is_named() -> TestResult {
     let sandbox = Sandbox::new("malformed")?;
     sandbox.record(&[
-        r#"{"v":1,"event":"attempt_ended"}"#.to_owned(),
+        ended(1, r#","cost_usd":"40""#)?,
+        ended(1, r#","cost_usd":2.5"#)?,
+    ])?;
+    let out = sandbox.spend()?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(String::from_utf8(out.stdout)?, "");
+    assert!(
+        stderr.contains("skipped line 1") && stderr.contains("line 1 could not be read"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_malformed_line_before_the_window_is_named_in_a_warning() -> TestResult {
+    let sandbox = Sandbox::new("old-malformed")?;
+    sandbox.record(&[
+        ended(30, r#","cost_usd":"40""#)?,
         ended(1, r#","cost_usd":2.5"#)?,
     ])?;
     let out = sandbox.spend()?;
