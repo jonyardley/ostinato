@@ -3,7 +3,6 @@
 //! in; docs/loop.md is the design.
 
 pub mod limits;
-pub mod lines;
 pub mod park;
 pub mod spend;
 pub mod start;
