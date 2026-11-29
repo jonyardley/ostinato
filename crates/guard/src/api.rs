@@ -224,6 +224,17 @@ pub fn adds_label(args: &[Word], labels: &[String]) -> Option<String> {
         return None;
     }
     let to = path.join("/");
+    if let Some(flag) = args
+        .iter()
+        .find(|w| w.dynamic && w.text.starts_with('-') && !w.text.contains('='))
+    {
+        return Some(format!(
+            "the gh api flag {} in this write to {to} is built from a \
+             variable or a substitution, so the guard cannot tell whether it \
+             adds the project's ready label. Write it out.",
+            flag.text
+        ));
+    }
     if call.input {
         return Some(format!(
             "this gh api write to {to} reads its body from a file or standard \

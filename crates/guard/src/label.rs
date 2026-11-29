@@ -125,7 +125,7 @@ pub fn gh(group: &str, sub: Option<&str>, args: &[Word], labels: &[String]) -> O
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let text = word.text.as_str();
-        if text == "--" {
+        if text == "--" && !word.dynamic {
             break;
         }
         if let Some(long) = text.strip_prefix("--") {
@@ -133,6 +133,9 @@ pub fn gh(group: &str, sub: Option<&str>, args: &[Word], labels: &[String]) -> O
                 Some((name, _)) => (format!("--{name}"), true),
                 None => (text.to_owned(), false),
             };
+            if word.dynamic && (!value || word.name_built()) {
+                return Some(unseen(&format!("the flag {text} of {how}")));
+            }
             if flags.long.contains(&name.as_str()) {
                 if value {
                     let mut rest = word.clone();
@@ -145,8 +148,6 @@ pub fn gh(group: &str, sub: Option<&str>, args: &[Word], labels: &[String]) -> O
                 } else if let Some(reason) = words.next().and_then(check) {
                     return Some(reason);
                 }
-            } else if word.dynamic && (!value || word.name_built()) {
-                return Some(unseen(&format!("the flag {text} of {how}")));
             } else if !value && VALUE_LONG.contains(&text) {
                 words.next();
             }
