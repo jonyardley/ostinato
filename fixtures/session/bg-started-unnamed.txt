@@ -1,0 +1,6 @@
+Starting background service…
+backgrounded · 0a1b2c3d
+  claude agents             list sessions
+  claude attach 0a1b2c3d    open in this terminal
+  claude logs 0a1b2c3d      show recent output
+  claude stop 0a1b2c3d      stop this session

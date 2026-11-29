@@ -3,8 +3,9 @@
 //! Claude Code 2.1.332; fixtures/session holds hand-written copies.
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read as _};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -16,16 +17,28 @@ use serde_json::{Map, Value};
 use crate::start::SessionCommand;
 use crate::watch::{LatestWrite, SessionState, WaitingOn};
 
-const START_WAIT: Duration = Duration::from_secs(120);
-const LIST_WAIT: Duration = Duration::from_secs(30);
-const STOP_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(20);
+const FOLDER_LIMIT: usize = 200;
+const UNTRUSTED: &str = "Workspace not trusted";
+
+#[derive(Debug, Clone, Copy)]
+struct Waits {
+    start: Duration,
+    list: Duration,
+    stop: Duration,
+}
+
+const WAITS: Waits = Waits {
+    start: Duration::from_secs(120),
+    list: Duration::from_secs(30),
+    stop: Duration::from_secs(30),
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
     #[error("could not run {program}: {source}")]
     Run { program: String, source: io::Error },
-    #[error("{program} {action} gave no answer within {seconds} seconds, so it was stopped")]
+    #[error("{program} {action} gave no answer within {seconds} seconds, so osti killed it")]
     TimedOut {
         program: String,
         action: String,
@@ -38,25 +51,61 @@ pub enum SessionError {
         status: ExitStatus,
         said: String,
     },
+    #[error("Claude Code does not trust {}, so no session started: {said}", dir.display())]
+    Untrusted { dir: PathBuf, said: String },
+    #[error("{}", abandoned(cause, stopped, problems))]
+    Abandoned {
+        cause: Box<SessionError>,
+        stopped: Vec<SessionId>,
+        problems: Vec<String>,
+    },
     #[error("claude --bg printed no session id; it printed: {0}")]
     NoId(String),
     #[error("claude agents --json did not print a list osti can read: {0}")]
     BadList(String),
+    #[error("claude agents lists session {} in {}, not in {}", id.as_str(), listed.display(), worktree.display())]
+    Elsewhere {
+        id: SessionId,
+        listed: PathBuf,
+        worktree: PathBuf,
+    },
+    #[error("claude agents lists {count} sessions {} in {}, so osti cannot tell which is this one", id.as_str(), worktree.display())]
+    Ambiguous {
+        id: SessionId,
+        worktree: PathBuf,
+        count: usize,
+    },
+    #[error("{} cannot start a session: {why}", path.display())]
+    NotProgram { path: PathBuf, why: &'static str },
+    #[error("{} is not UTF-8, so osti cannot name its Claude Code folder", .0.display())]
+    NotUtf8(PathBuf),
     #[error("could not read {}: {source}", path.display())]
     Read { path: PathBuf, source: io::Error },
     #[error("HOME is not set, so osti cannot find Claude Code's folders")]
     NoHome,
 }
 
-/// The short id `claude --bg` prints, which `claude agents` lists as `id`
-/// and `claude stop` takes.
+fn abandoned(cause: &SessionError, stopped: &[SessionId], problems: &[String]) -> String {
+    let mut said = format!("the session did not start ({cause}); ");
+    if stopped.is_empty() {
+        said.push_str("osti found no live session in its folder to stop");
+    } else {
+        let ids: Vec<&str> = stopped.iter().map(SessionId::as_str).collect();
+        let _ = write!(said, "osti stopped {} in its folder", ids.join(", "));
+    }
+    for problem in problems {
+        let _ = write!(said, "; {problem}");
+    }
+    said
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionId(String);
 
 impl SessionId {
     #[must_use]
     pub fn parse(id: &str) -> Option<Self> {
-        is_id(id).then(|| Self(id.to_owned()))
+        is_short_id(id).then(|| Self(id.to_owned()))
     }
 
     #[must_use]
@@ -65,8 +114,24 @@ impl SessionId {
     }
 }
 
-fn is_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+fn is_hex(part: &str, len: usize) -> bool {
+    part.len() == len
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_short_id(id: &str) -> bool {
+    is_hex(id, 8)
+}
+
+fn is_uuid(id: &str) -> bool {
+    let parts: Vec<&str> = id.split('-').collect();
+    parts.len() == 5
+        && parts
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(part, len)| is_hex(part, len))
 }
 
 /// What `claude agents --json --all` says of one session. A stopped or
@@ -80,7 +145,6 @@ pub enum Listing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
     pub state: SessionState,
-    /// The full id the session's transcript and output files are named by.
     pub transcript_id: String,
     pub cwd: PathBuf,
 }
@@ -95,11 +159,11 @@ pub struct ClaudeDirs {
 
 impl ClaudeDirs {
     /// `$CLAUDE_CONFIG_DIR/projects` (else `~/.claude/projects`) and
-    /// `/tmp/claude-<uid>`, the uid read from the home folder's owner.
+    /// `/tmp/claude-<uid>`, the uid this process runs as.
     ///
     /// # Errors
     ///
-    /// HOME is not set or its folder cannot be read.
+    /// HOME is not set, or osti cannot create a file to learn its uid.
     pub fn for_user() -> Result<Self, SessionError> {
         let home = std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
@@ -108,7 +172,7 @@ impl ClaudeDirs {
         let config = std::env::var_os("CLAUDE_CONFIG_DIR")
             .filter(|dir| !dir.is_empty())
             .map_or_else(|| home.join(".claude"), PathBuf::from);
-        let uid = fs::metadata(&home).map_err(read(&home))?.uid();
+        let uid = own_uid()?;
         Ok(Self {
             projects: config.join("projects"),
             temp: PathBuf::from(format!("/tmp/claude-{uid}")),
@@ -116,23 +180,50 @@ impl ClaudeDirs {
     }
 }
 
-/// Runs `claude` with the command's arguments, folder and environment, and
-/// reads the id it prints.
+fn own_uid() -> Result<u32, SessionError> {
+    let (scratch, file) = Scratch::new()?;
+    Ok(file.metadata().map_err(read(&scratch.0))?.uid())
+}
+
+/// Runs the claude program at `claude`, an absolute path to the program
+/// itself rather than a script in front of it, with the command's
+/// arguments, folder and environment, and reads the id it prints.
 ///
 /// # Errors
 ///
-/// claude could not run, took too long, failed (an untrusted folder, say;
-/// its message is kept), or printed no id.
+/// `claude` is not an absolute path to a program; the folder is not
+/// trusted ([`SessionError::Untrusted`]); or claude could not run, took
+/// too long, failed or printed no id, in which case osti stops every live
+/// session in the folder and says so ([`SessionError::Abandoned`]).
 pub fn start(command: &SessionCommand, claude: &Path) -> Result<SessionId, SessionError> {
-    start_within(command, claude, START_WAIT)
+    check_program(claude)?;
+    start_within(command, claude, WAITS)
+}
+
+fn check_program(claude: &Path) -> Result<(), SessionError> {
+    let refuse = |why| SessionError::NotProgram {
+        path: claude.to_path_buf(),
+        why,
+    };
+    if !claude.is_absolute() {
+        return Err(refuse("it is not an absolute path"));
+    }
+    let mut first = Vec::with_capacity(2);
+    File::open(claude)
+        .and_then(|file| file.take(2).read_to_end(&mut first))
+        .map_err(read(claude))?;
+    if first == b"#!" {
+        return Err(refuse("it is a script, not the claude program"));
+    }
+    Ok(())
 }
 
 fn start_within(
     command: &SessionCommand,
     claude: &Path,
-    wait: Duration,
+    waits: Waits,
 ) -> Result<SessionId, SessionError> {
-    let out = run(claude, &command.args, "--bg", wait, |child| {
+    let started = run(claude, &command.args, "--bg", waits.start, |child| {
         child.current_dir(&command.dir);
         for name in &command.env_remove {
             child.env_remove(name);
@@ -140,52 +231,155 @@ fn start_within(
         for (name, value) in &command.env {
             child.env(name, value);
         }
-    })?;
-    parse_started(&out).ok_or_else(|| SessionError::NoId(out.trim().to_owned()))
+    })
+    .and_then(|out| parse_started(&out).ok_or_else(|| SessionError::NoId(out.trim().to_owned())));
+    match started {
+        Err(SessionError::Failed { said, .. }) if said.contains(UNTRUSTED) => {
+            Err(SessionError::Untrusted {
+                dir: command.dir.clone(),
+                said,
+            })
+        }
+        Err(cause) => Err(abandon(claude, &command.dir, cause, waits)),
+        Ok(id) => Ok(id),
+    }
+}
+
+fn abandon(claude: &Path, dir: &Path, cause: SessionError, waits: Waits) -> SessionError {
+    let mut stopped = Vec::new();
+    let mut problems = Vec::new();
+    match list(claude, waits.list) {
+        Err(err) => problems.push(format!("osti could not list sessions to stop: {err}")),
+        Ok(entries) => {
+            for entry in entries.iter().filter(|entry| live_in(entry, dir)) {
+                let Some(id) = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(SessionId::parse)
+                else {
+                    problems
+                        .push("a live session in its folder has no id osti can stop".to_owned());
+                    continue;
+                };
+                match stop_within(claude, &id, waits.stop) {
+                    Ok(()) => stopped.push(id),
+                    Err(err) => problems.push(format!("could not stop {}: {err}", id.as_str())),
+                }
+            }
+        }
+    }
+    SessionError::Abandoned {
+        cause: Box::new(cause),
+        stopped,
+        problems,
+    }
+}
+
+fn live_in(entry: &Map<String, Value>, dir: &Path) -> bool {
+    entry.get("kind").and_then(Value::as_str) == Some("background")
+        && entry.get("pid").is_some_and(|pid| !pid.is_null())
+        && entry
+            .get("cwd")
+            .and_then(Value::as_str)
+            .is_some_and(|cwd| same_folder(Path::new(cwd), dir))
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    real(a) == real(b)
 }
 
 fn parse_started(stdout: &str) -> Option<SessionId> {
-    let mut parts = stdout
-        .lines()
-        .next()?
-        .strip_prefix("backgrounded")?
-        .split('·');
-    let empty = parts.next()?;
-    if !empty.trim().is_empty() {
-        return None;
-    }
-    SessionId::parse(parts.next()?.trim())
+    stdout.lines().find_map(|line| {
+        let mut parts = line.strip_prefix("backgrounded")?.split('·');
+        if !parts.next()?.trim().is_empty() {
+            return None;
+        }
+        SessionId::parse(parts.next()?.trim())
+    })
 }
 
+fn list(claude: &Path, wait: Duration) -> Result<Vec<Map<String, Value>>, SessionError> {
+    let args = ["agents", "--json", "--all"].map(OsString::from);
+    let out = run(claude, &args, "agents --json --all", wait, |_| {})?;
+    let list: Vec<Value> = serde_json::from_str(&out).map_err(|_| bad_list(&out))?;
+    Ok(list
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Value::Object(entry) => Some(entry),
+            _ => None,
+        })
+        .collect())
+}
+
+fn bad_list(out: &str) -> SessionError {
+    SessionError::BadList(out.trim().chars().take(200).collect())
+}
+
+/// The session `id` started in `worktree`, as `claude agents --json --all`
+/// lists it.
+///
 /// # Errors
 ///
-/// claude could not run, took too long, failed, or printed no list.
-pub fn state(claude: &Path, id: &SessionId) -> Result<Listing, SessionError> {
-    let args = ["agents", "--json", "--all"].map(OsString::from);
-    let out = run(claude, &args, "agents --json --all", LIST_WAIT, |_| {})?;
-    let bad = || SessionError::BadList(out.trim().chars().take(200).collect());
-    let list: Vec<Value> = serde_json::from_str(&out).map_err(|_| bad())?;
-    let Some(entry) = list
+/// claude could not run, took too long, failed, or printed no list; the
+/// id is listed in another folder, more than once in this one, or with a
+/// full id that does not fit it.
+pub fn state(claude: &Path, id: &SessionId, worktree: &Path) -> Result<Listing, SessionError> {
+    let entries = list(claude, WAITS.list)?;
+    let same_id: Vec<&Map<String, Value>> = entries
         .iter()
-        .filter_map(Value::as_object)
-        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
-    else {
-        return Ok(Listing::Missing);
+        .filter(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        .collect();
+    let cwd_of = |entry: &Map<String, Value>| {
+        entry
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .ok_or_else(|| bad_list(&Value::Object(entry.clone()).to_string()))
+    };
+    let mut here = Vec::new();
+    let mut elsewhere = None;
+    for entry in same_id {
+        let cwd = cwd_of(entry)?;
+        if same_folder(&cwd, worktree) {
+            here.push((entry, cwd));
+        } else {
+            elsewhere.get_or_insert(cwd);
+        }
+    }
+    let (entry, cwd) = match here.as_slice() {
+        [] => {
+            return match elsewhere {
+                None => Ok(Listing::Missing),
+                Some(listed) => Err(SessionError::Elsewhere {
+                    id: id.clone(),
+                    listed,
+                    worktree: worktree.to_path_buf(),
+                }),
+            };
+        }
+        [one] => one,
+        more => {
+            return Err(SessionError::Ambiguous {
+                id: id.clone(),
+                worktree: worktree.to_path_buf(),
+                count: more.len(),
+            });
+        }
     };
     let transcript_id = entry
         .get("sessionId")
         .and_then(Value::as_str)
-        .filter(|full| is_id(full))
-        .ok_or_else(bad)?;
-    let cwd = entry.get("cwd").and_then(Value::as_str).ok_or_else(bad)?;
+        .filter(|full| is_uuid(full) && full.starts_with(id.as_str()))
+        .ok_or_else(|| bad_list(&Value::Object((*entry).clone()).to_string()))?;
     Ok(Listing::Listed(Listed {
         state: state_of(entry),
         transcript_id: transcript_id.to_owned(),
-        cwd: PathBuf::from(cwd),
+        cwd: cwd.clone(),
     }))
 }
 
-// The waiting fields and the ended states come from Intrada's crew loop spec.
+// The waitingFor strings are those Claude Code 2.1.332 sets; a permission prompt was captured as state blocked.
 fn state_of(entry: &Map<String, Value>) -> SessionState {
     if let Some(on) = entry.get("waitingFor").filter(|on| !on.is_null()) {
         return SessionState::Waiting(match on.as_str() {
@@ -204,7 +398,7 @@ fn state_of(entry: &Map<String, Value>) -> SessionState {
     match entry.get("state").and_then(Value::as_str) {
         Some("working") if has_pid => SessionState::Working,
         Some("working") => SessionState::NoProcess,
-        Some("done" | "blocked" | "stopped") => SessionState::Finished,
+        Some("done" | "stopped") => SessionState::Finished,
         Some("failed") => SessionState::Failed,
         _ => SessionState::Unknown,
     }
@@ -215,28 +409,68 @@ fn state_of(entry: &Map<String, Value>) -> SessionState {
 ///
 /// # Errors
 ///
-/// A file or folder exists but cannot be read.
+/// The folder is not UTF-8, or a file or folder exists but cannot be read.
 pub fn latest_write(
     dirs: &ClaudeDirs,
     listed: &Listed,
 ) -> Result<Option<LatestWrite>, SessionError> {
-    let folder = project_folder(&listed.cwd);
+    let folder = project_folder(&listed.cwd)?;
     let project = dirs.projects.join(&folder);
     let id = &listed.transcript_id;
     let transcript = modified(&project.join(format!("{id}.jsonl")))?;
     let mut subagents = Vec::new();
-    times(&project.join(id).join("subagents"), true, &mut subagents)?;
+    subagent_times(&project.join(id).join("subagents"), &mut subagents)?;
     let mut background = Vec::new();
-    let tasks = dirs.temp.join(&folder).join(id).join("tasks");
-    times(&tasks, false, &mut background)?;
+    task_times(
+        &dirs.temp.join(&folder).join(id).join("tasks"),
+        &mut background,
+    )?;
     Ok(LatestWrite::across(transcript, &subagents, &background))
 }
 
-fn project_folder(cwd: &Path) -> String {
-    cwd.to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
+// Claude Code 2.1.332 replaces each UTF-16 unit that is not an ASCII letter or digit, and past 200 adds a hash.
+fn project_folder(cwd: &Path) -> Result<String, SessionError> {
+    let text = cwd
+        .to_str()
+        .ok_or_else(|| SessionError::NotUtf8(cwd.to_path_buf()))?;
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let name: String = units
+        .iter()
+        .map(|&unit| match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii_alphanumeric() => char::from(byte),
+            _ => '-',
+        })
+        .collect();
+    if name.len() <= FOLDER_LIMIT {
+        return Ok(name);
+    }
+    let kept: String = name.chars().take(FOLDER_LIMIT).collect();
+    Ok(format!(
+        "{kept}-{}",
+        base36(folder_hash(&units).unsigned_abs())
+    ))
+}
+
+fn folder_hash(units: &[u16]) -> i32 {
+    units.iter().fold(0_i32, |hash, &unit| {
+        hash.wrapping_shl(5)
+            .wrapping_sub(hash)
+            .wrapping_add(i32::from(unit))
+    })
+}
+
+fn base36(mut value: u32) -> String {
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::new();
+    loop {
+        let digit = usize::try_from(value % 36).unwrap_or(0);
+        out.push(char::from(digits.get(digit).copied().unwrap_or(b'0')));
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    out.iter().rev().collect()
 }
 
 fn modified(path: &Path) -> Result<Option<i64>, SessionError> {
@@ -253,24 +487,42 @@ fn seconds(at: SystemTime) -> Option<i64> {
         .and_then(|since| i64::try_from(since.as_secs()).ok())
 }
 
-/// Subagents' transcripts are `.jsonl` files at any depth; background
-/// output is every file directly in `tasks`.
-fn times(dir: &Path, subagents: bool, out: &mut Vec<i64>) -> Result<(), SessionError> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(read(dir)(err)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(read(dir))?;
-        let path = entry.path();
-        let kind = entry.file_type().map_err(read(&path))?;
-        if kind.is_dir() && subagents {
-            times(&path, true, out)?;
-        } else if kind.is_file()
-            && (!subagents || path.extension().is_some_and(|ext| ext == "jsonl"))
-        {
+fn entries(dir: &Path) -> Result<Vec<PathBuf>, SessionError> {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.path()).map_err(read(dir)))
+            .collect(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(read(dir)(err)),
+    }
+}
+
+fn subagent_times(dir: &Path, out: &mut Vec<i64>) -> Result<(), SessionError> {
+    for path in entries(dir)? {
+        let kind = fs::symlink_metadata(&path)
+            .map_err(read(&path))?
+            .file_type();
+        if kind.is_dir() {
+            subagent_times(&path, out)?;
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
             out.extend(modified(&path)?);
+        }
+    }
+    Ok(())
+}
+
+fn task_times(dir: &Path, out: &mut Vec<i64>) -> Result<(), SessionError> {
+    for path in entries(dir)? {
+        if path.extension().is_none_or(|ext| ext != "output") {
+            continue;
+        }
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                out.extend(seconds(meta.modified().map_err(read(&path))?));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(read(&path)(err)),
         }
     }
     Ok(())
@@ -281,8 +533,12 @@ fn times(dir: &Path, subagents: bool, out: &mut Vec<i64>) -> Result<(), SessionE
 /// claude could not run, took too long, or failed, as it does for an id it
 /// does not know. Stopping a stopped session succeeds.
 pub fn stop(claude: &Path, id: &SessionId) -> Result<(), SessionError> {
+    stop_within(claude, id, WAITS.stop)
+}
+
+fn stop_within(claude: &Path, id: &SessionId, wait: Duration) -> Result<(), SessionError> {
     let args = [OsString::from("stop"), OsString::from(id.as_str())];
-    run(claude, &args, "stop", STOP_WAIT, |_| {}).map(|_| ())
+    run(claude, &args, "stop", wait, |_| {}).map(|_| ())
 }
 
 fn read(path: &Path) -> impl Fn(io::Error) -> SessionError + '_ {
@@ -349,7 +605,6 @@ fn run(
     Ok(out)
 }
 
-/// A file in the temporary folder, removed when dropped.
 struct Scratch(PathBuf);
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -389,6 +644,12 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    const QUICK: Waits = Waits {
+        start: Duration::from_secs(4),
+        list: Duration::from_secs(4),
+        stop: Duration::from_secs(4),
+    };
+
     fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/session")
@@ -404,10 +665,30 @@ mod tests {
     }
 
     fn fake_claude(dir: &Path, body: &str) -> PathBuf {
-        let path = dir.join("claude");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fake_named(dir, "claude", body)
+    }
+
+    // Another test's fork can hold this file's write handle until it execs, so the first run may meet ETXTBSY.
+    fn fake_named(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\n[ \"$1\" = osti-probe ] && exit 0\n{body}\n"),
+        )
+        .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        for _ in 0..100 {
+            match Command::new(&path).arg("osti-probe").status() {
+                Err(err) if err.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                ran => {
+                    assert!(ran.unwrap().success());
+                    return path;
+                }
+            }
+        }
+        panic!("{} stayed busy", path.display());
     }
 
     fn command(dir: &Path) -> SessionCommand {
@@ -425,18 +706,44 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_id_from_what_bg_prints() {
+    fn a_short_id_is_eight_lowercase_hex_and_a_full_id_a_uuid() {
+        assert!(SessionId::parse("0a1b2c3d").is_some());
+        for bad in [
+            "",
+            "0a1b2c3",
+            "0a1b2c3d4",
+            "0A1B2C3D",
+            "0a1b2c3g",
+            "0a1b-c3d",
+            "../etc/x",
+        ] {
+            assert_eq!(SessionId::parse(bad), None, "{bad}");
+        }
+        assert!(is_uuid("0a1b2c3d-0000-4000-8000-000000000002"));
+        for bad in [
+            "0a1b2c3d",
+            "0a1b2c3d-0000-4000-8000-00000000000",
+            "0a1b2c3d-0000-4000-8000-0000000000020",
+            "0A1B2C3D-0000-4000-8000-000000000002",
+            "0a1b2c3d-0000-4000-8000-000000000002-0",
+            "0a1b2c3d_0000-4000-8000-000000000002",
+        ] {
+            assert!(!is_uuid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_the_id_from_any_line_bg_prints() {
         let printed = fs::read_to_string(fixture("bg-started.txt")).unwrap();
         assert_eq!(parse_started(&printed), Some(id("0a1b2c3d")));
-        assert_eq!(
-            parse_started("backgrounded · 0a1b2c3d\n"),
-            Some(id("0a1b2c3d"))
-        );
+        let printed = fs::read_to_string(fixture("bg-started-unnamed.txt")).unwrap();
+        assert_eq!(parse_started(&printed), Some(id("0a1b2c3d")));
         for printed in [
             "",
             "ok\n",
             "backgrounded · ../etc · x\n",
-            "xbackgrounded · ab · c\n",
+            "xbackgrounded · 0a1b2c3d · c\n",
+            "note\nbackgrounded · 0A1B2C3D\n",
         ] {
             assert_eq!(parse_started(printed), None, "{printed}");
         }
@@ -454,7 +761,7 @@ mod tests {
                 fixture("bg-started.txt").display()
             ),
         );
-        let started = start(&command(&dir), &claude).unwrap();
+        let started = start_within(&command(&dir), &claude, QUICK).unwrap();
         assert_eq!(started, id("0a1b2c3d"));
         let real = fs::canonicalize(&dir).unwrap();
         assert_eq!(
@@ -464,25 +771,124 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_start_keeps_claudes_message() {
-        let dir = scratch("refused");
+    fn start_takes_only_an_absolute_path_to_a_program() {
+        let dir = scratch("program");
+        let script = fake_claude(&dir, "exit 0");
+        let err = start(&command(&dir), &script).unwrap_err();
+        assert!(
+            matches!(&err, SessionError::NotProgram { why, .. } if why.contains("script")),
+            "{err}"
+        );
+        let err = start(&command(&dir), Path::new("claude")).unwrap_err();
+        assert!(
+            matches!(&err, SessionError::NotProgram { why, .. } if why.contains("absolute")),
+            "{err}"
+        );
+        check_program(Path::new("/bin/sh")).unwrap();
+    }
+
+    #[test]
+    fn an_untrusted_folder_is_its_own_error_and_stops_nothing() {
+        let dir = scratch("untrusted");
+        let asked = dir.join("asked");
         let claude = fake_claude(
             &dir,
             &format!(
-                "cat '{}' >&2\nexit 1",
+                "echo \"$1\" >> '{}'\ncat '{}' >&2\nexit 1",
+                asked.display(),
                 fixture("bg-untrusted.txt").display()
             ),
         );
-        let err = start(&command(&dir), &claude).unwrap_err();
+        let err = start_within(&command(&dir), &claude, QUICK).unwrap_err();
         assert!(
-            matches!(&err, SessionError::Failed { said, .. } if said.starts_with("Workspace not trusted")),
+            matches!(&err, SessionError::Untrusted { said, .. } if said.starts_with("Workspace not trusted")),
             "{err}"
         );
-        let silent = fake_claude(&dir, "echo started");
-        assert!(matches!(
-            start(&command(&dir), &silent),
-            Err(SessionError::NoId(printed)) if printed == "started"
-        ));
+        assert_eq!(fs::read_to_string(asked).unwrap(), "--bg\n");
+    }
+
+    fn abandoning_claude(dir: &Path, on_start: &str) -> (PathBuf, PathBuf) {
+        let stops = dir.join("stops");
+        let listing = dir.join("listing.json");
+        let here = dir.display();
+        fs::write(
+            &listing,
+            format!(
+                r#"[
+  {{"pid": 1, "id": "0a1b2c3d", "cwd": "{here}", "kind": "background", "sessionId": "0a1b2c3d-0000-4000-8000-000000000002", "state": "working"}},
+  {{"id": "1b2c3d4e", "cwd": "{here}", "kind": "background", "sessionId": "1b2c3d4e-0000-4000-8000-000000000003", "state": "done"}},
+  {{"pid": 2, "id": "2c3d4e5f", "cwd": "/work/elsewhere", "kind": "background", "sessionId": "2c3d4e5f-0000-4000-8000-000000000004", "state": "working"}},
+  {{"pid": 3, "cwd": "{here}", "kind": "interactive", "sessionId": "00000000-0000-4000-8000-000000000001"}}
+]"#
+            ),
+        )
+        .unwrap();
+        let claude = fake_claude(
+            dir,
+            &format!(
+                "case \"$1\" in\n  agents) cat '{}' ;;\n  stop) echo \"$2\" >> '{}'; echo \"stopped $2\" ;;\n  *) {on_start} ;;\nesac",
+                listing.display(),
+                stops.display()
+            ),
+        );
+        (claude, stops)
+    }
+
+    #[test]
+    fn a_start_that_never_answers_stops_the_live_sessions_in_its_folder() {
+        let dir = scratch("slow");
+        let (claude, stops) = abandoning_claude(&dir, "exec sleep 10");
+        let waits = Waits {
+            start: Duration::from_millis(200),
+            ..QUICK
+        };
+        let began = Instant::now();
+        let err = start_within(&command(&dir), &claude, waits).unwrap_err();
+        assert!(began.elapsed() < Duration::from_secs(5));
+        let SessionError::Abandoned {
+            cause,
+            stopped,
+            problems,
+        } = &err
+        else {
+            panic!("{err}");
+        };
+        assert!(matches!(**cause, SessionError::TimedOut { .. }), "{cause}");
+        assert_eq!(stopped, &[id("0a1b2c3d")]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(fs::read_to_string(stops).unwrap(), "0a1b2c3d\n");
+        let said = err.to_string();
+        assert!(
+            said.contains("killed it") && said.contains("osti stopped 0a1b2c3d"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_start_that_prints_no_id_stops_the_live_sessions_in_its_folder() {
+        let dir = scratch("noid");
+        let (claude, stops) = abandoning_claude(&dir, "echo started");
+        let err = start_within(&command(&dir), &claude, QUICK).unwrap_err();
+        assert!(
+            matches!(&err, SessionError::Abandoned { cause, stopped, .. }
+                if matches!(**cause, SessionError::NoId(ref printed) if printed == "started")
+                    && stopped == &[id("0a1b2c3d")]),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(stops).unwrap(), "0a1b2c3d\n");
+    }
+
+    #[test]
+    fn a_failed_cleanup_keeps_the_cause_and_says_so() {
+        let dir = scratch("nolist");
+        let claude = fake_claude(&dir, "[ \"$1\" = agents ] && exit 4\necho started");
+        let err = start_within(&command(&dir), &claude, QUICK).unwrap_err();
+        assert!(
+            matches!(&err, SessionError::Abandoned { cause, stopped, problems }
+                if matches!(**cause, SessionError::NoId(_)) && stopped.is_empty() && problems.len() == 1),
+            "{err}"
+        );
+        assert!(err.to_string().contains("could not list"), "{err}");
     }
 
     #[test]
@@ -493,52 +899,104 @@ mod tests {
             &format!("cat '{}'\nsleep 5 &", fixture("bg-started.txt").display()),
         );
         let began = Instant::now();
-        let started = start_within(&command(&dir), &claude, Duration::from_secs(4));
+        let started = start_within(&command(&dir), &claude, QUICK);
         assert_eq!(started.unwrap(), id("0a1b2c3d"));
         assert!(began.elapsed() < Duration::from_secs(3));
     }
 
-    #[test]
-    fn a_start_that_never_answers_is_stopped_at_the_deadline() {
-        let dir = scratch("slow");
-        let claude = fake_claude(&dir, "exec sleep 10");
-        let began = Instant::now();
-        let err = start_within(&command(&dir), &claude, Duration::from_millis(200)).unwrap_err();
-        assert!(matches!(err, SessionError::TimedOut { .. }), "{err}");
-        assert!(began.elapsed() < Duration::from_secs(5));
+    fn listing_claude(dir: &Path, json: &str) -> PathBuf {
+        let listing = dir.join("listing.json");
+        fs::write(&listing, json).unwrap();
+        fake_claude(
+            dir,
+            &format!(
+                "[ \"$*\" = 'agents --json --all' ] || exit 9\ncat '{}'",
+                listing.display()
+            ),
+        )
     }
 
     #[test]
     fn reads_each_listed_state_and_tells_missing_apart() {
         let dir = scratch("list");
-        let claude = fake_claude(
-            &dir,
-            &format!(
-                "[ \"$*\" = 'agents --json --all' ] || exit 9\ncat '{}'",
-                fixture("agents.json").display()
-            ),
-        );
-        let listed = |short: &str| match state(&claude, &id(short)).unwrap() {
+        let claude = listing_claude(&dir, &fs::read_to_string(fixture("agents.json")).unwrap());
+        let listed = |short: &str, folder: &str| match state(&claude, &id(short), Path::new(folder))
+            .unwrap()
+        {
             Listing::Listed(listed) => Some(listed),
             Listing::Missing => None,
         };
-        let working = listed("0a1b2c3d").unwrap();
+        let working = listed("0a1b2c3d", "/work/repo-7").unwrap();
         assert_eq!(working.state, SessionState::Working);
         assert_eq!(
             working.transcript_id,
             "0a1b2c3d-0000-4000-8000-000000000002"
         );
         assert_eq!(working.cwd, PathBuf::from("/work/repo-7"));
-        for (short, expected) in [
-            ("1b2c3d4e", SessionState::Finished),
-            ("2c3d4e5f", SessionState::Finished),
-            ("3d4e5f60", SessionState::Failed),
-            ("4e5f6071", SessionState::Finished),
+        for (short, folder, expected) in [
+            ("1b2c3d4e", "/work/repo-8", SessionState::Finished),
+            ("2c3d4e5f", "/work/repo-9", SessionState::Finished),
+            ("3d4e5f60", "/work/repo-10", SessionState::Failed),
+            ("4e5f6071", "/work/repo-11", SessionState::Finished),
+            (
+                "5f607182",
+                "/work/repo-12",
+                SessionState::Waiting(WaitingOn::Permission),
+            ),
         ] {
-            assert_eq!(listed(short).map(|l| l.state), Some(expected), "{short}");
+            assert_eq!(
+                listed(short, folder).map(|l| l.state),
+                Some(expected),
+                "{short}"
+            );
         }
-        assert_eq!(listed("ffffffff"), None);
-        assert_eq!(listed("00000000-0000-4000-8000-000000000001"), None);
+        assert_eq!(listed("ffffffff", "/work/repo-7"), None);
+    }
+
+    #[test]
+    fn a_session_listed_in_another_folder_or_twice_is_an_error() {
+        let dir = scratch("where");
+        let claude = listing_claude(&dir, &fs::read_to_string(fixture("agents.json")).unwrap());
+        let err = state(&claude, &id("0a1b2c3d"), Path::new("/work/repo-8")).unwrap_err();
+        assert!(matches!(err, SessionError::Elsewhere { .. }), "{err}");
+
+        let here = dir.display();
+        let twice = format!(
+            r#"[
+  {{"id": "0a1b2c3d", "cwd": "{here}", "sessionId": "0a1b2c3d-0000-4000-8000-000000000002", "state": "done"}},
+  {{"id": "0a1b2c3d", "cwd": "/work/elsewhere", "sessionId": "0a1b2c3d-0000-4000-8000-000000000009", "state": "done"}},
+  {{"pid": 1, "id": "0a1b2c3d", "cwd": "{here}/", "sessionId": "0a1b2c3d-0000-4000-8000-000000000003", "state": "working"}}
+]"#
+        );
+        let claude = listing_claude(&dir, &twice);
+        let err = state(&claude, &id("0a1b2c3d"), &dir).unwrap_err();
+        assert!(
+            matches!(err, SessionError::Ambiguous { count: 2, .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_worktree_is_matched_through_links() {
+        let dir = scratch("linked");
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+        let claude = listing_claude(
+            &dir,
+            &format!(
+                r#"[{{"pid": 1, "id": "0a1b2c3d", "cwd": "{}", "sessionId": "0a1b2c3d-0000-4000-8000-000000000002", "state": "working"}}]"#,
+                real.display()
+            ),
+        );
+        let found = state(&claude, &id("0a1b2c3d"), &dir.join("link")).unwrap();
+        assert!(matches!(
+            found,
+            Listing::Listed(Listed {
+                state: SessionState::Working,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -560,7 +1018,8 @@ mod tests {
             ("\"a new kind\"", WaitingOn::Unknown),
             ("7", WaitingOn::Unknown),
         ] {
-            let json = format!(r#"{{"pid":1,"state":"working","waitingFor":{on}}}"#);
+            let json =
+                format!(r#"{{"pid":1,"status":"waiting","state":"blocked","waitingFor":{on}}}"#);
             assert_eq!(of(&json), SessionState::Waiting(expected), "{on}");
         }
         assert_eq!(
@@ -572,7 +1031,8 @@ mod tests {
             of(r#"{"pid":null,"state":"working"}"#),
             SessionState::NoProcess
         );
-        assert_eq!(of(r#"{"state":"blocked"}"#), SessionState::Finished);
+        assert_eq!(of(r#"{"state":"blocked"}"#), SessionState::Unknown);
+        assert_eq!(of(r#"{"pid":1,"state":"blocked"}"#), SessionState::Unknown);
         assert_eq!(
             of(r#"{"pid":1,"state":"pondering"}"#),
             SessionState::Unknown
@@ -588,14 +1048,16 @@ mod tests {
             "echo 'not json'",
             r#"echo '[{"id":"0a1b2c3d","cwd":"/w","state":"done"}]'"#,
             r#"echo '[{"id":"0a1b2c3d","sessionId":"../x","cwd":"/w"}]'"#,
+            r#"echo '[{"id":"0a1b2c3d","sessionId":"1b2c3d4e-0000-4000-8000-000000000002","cwd":"/w"}]'"#,
+            r#"echo '[{"id":"0a1b2c3d","sessionId":"0a1b2c3d-0000-4000-8000-000000000002"}]'"#,
         ] {
             let claude = fake_claude(&dir, body);
-            let err = state(&claude, &id("0a1b2c3d")).unwrap_err();
+            let err = state(&claude, &id("0a1b2c3d"), Path::new("/w")).unwrap_err();
             assert!(matches!(err, SessionError::BadList(_)), "{body}: {err}");
         }
         let claude = fake_claude(&dir, "exit 3");
         assert!(matches!(
-            state(&claude, &id("0a1b2c3d")),
+            state(&claude, &id("0a1b2c3d"), Path::new("/w")),
             Err(SessionError::Failed { .. })
         ));
     }
@@ -621,10 +1083,41 @@ mod tests {
 
     #[test]
     fn names_the_project_folder_as_claude_code_does() {
+        let folder = |path: &str| project_folder(Path::new(path)).unwrap();
         assert_eq!(
-            project_folder(Path::new("/Users/a/Dev/Ostinato/.claude/worktrees/x-64i")),
+            folder("/Users/a/Dev/Ostinato/.claude/worktrees/x-64i"),
             "-Users-a-Dev-Ostinato--claude-worktrees-x-64i"
         );
+        assert_eq!(folder("/work/my repo.v2/café"), "-work-my-repo-v2-caf-");
+        assert_eq!(folder("/work/emoji-🎹-x"), "-work-emoji----x");
+        let long = format!("/work/{}", "a".repeat(300));
+        assert_eq!(folder(&long), format!("-work-{}-292i0f", "a".repeat(194)));
+        let wide = format!("/work/{}", "é".repeat(250));
+        assert_eq!(folder(&wide), format!("-work-{}fo3mfj", "-".repeat(195)));
+        assert_eq!(base36(0), "0");
+        assert_eq!(folder_hash(&[]), 0);
+        assert_eq!(i32::MIN.unsigned_abs(), 2_147_483_648);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_utf8_is_an_error() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/work/\xff"));
+        assert!(matches!(
+            project_folder(path),
+            Err(SessionError::NotUtf8(_))
+        ));
+    }
+
+    #[test]
+    fn the_uid_is_the_one_this_process_runs_as() {
+        let printed = Command::new("id").arg("-u").output().unwrap();
+        let expected: u32 = String::from_utf8(printed.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(own_uid().unwrap(), expected);
     }
 
     fn touch(path: &Path, at: i64) {
@@ -675,5 +1168,34 @@ mod tests {
 
         fs::remove_file(project.join("s-1.jsonl")).unwrap();
         assert_eq!(latest(), Some(4_000));
+    }
+
+    #[test]
+    fn task_output_follows_links_to_files_and_counts_only_output_files() {
+        let root = scratch("tasks");
+        let dirs = ClaudeDirs {
+            projects: root.join("projects"),
+            temp: root.join("temp"),
+        };
+        let listed = Listed {
+            state: SessionState::Working,
+            transcript_id: "s-1".to_owned(),
+            cwd: PathBuf::from("/work/repo-7"),
+        };
+        let latest = || {
+            latest_write(&dirs, &listed)
+                .unwrap()
+                .map(LatestWrite::seconds)
+        };
+        let tasks = dirs.temp.join("-work-repo-7/s-1/tasks");
+        fs::create_dir_all(&tasks).unwrap();
+        touch(&root.join("elsewhere/log"), 5_000);
+        touch(&tasks.join("b1.log"), 9_000);
+        fs::create_dir_all(root.join("elsewhere/folder")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/folder"), tasks.join("b2.output")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), tasks.join("b3.output")).unwrap();
+        assert_eq!(latest(), None);
+        std::os::unix::fs::symlink(root.join("elsewhere/log"), tasks.join("b4.output")).unwrap();
+        assert_eq!(latest(), Some(5_000));
     }
 }

@@ -41,7 +41,7 @@ fn session_remove(inherited: impl IntoIterator<Item = OsString>) -> Vec<OsString
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SessionCommand {
-    /// The program, found on the PATH.
+    /// The program's name; `session::start` runs the absolute path it is given.
     pub program: OsString,
     /// Its arguments, in order.
     pub args: Vec<OsString>,
