@@ -268,17 +268,7 @@ fn builder(park_in: &ParkIn<'_>, command: &SessionCommand, mut watch: Watch<'_>)
 
     let mut sessions = vec![id.as_str().to_owned()];
     let outcome = watch.run(&id, &mut sessions);
-    let stopped = session::stop(watch.claude, &id)
-        .err()
-        .map_or_else(String::new, |err| {
-            format!("; osti could not stop session {}: {err}", id.as_str())
-        });
-    let wait = watch.every.min(Duration::from_secs(2));
-    let (priced, unpriced) =
-        price_sessions(&sessions, &worktree.path, &watch.dirs.projects, 3, wait);
-    for why in unpriced {
-        eprintln!("osti loop: {why}; the attempt is left unpriced");
-    }
+    let (stopped, priced) = stop_and_price(&watch, &id, &mut sessions, &worktree.path);
     let left = format!(
         "the worktree {} and the branch {} are left as they are{stopped}",
         worktree.path.display(),
@@ -316,6 +306,53 @@ fn builder(park_in: &ParkIn<'_>, command: &SessionCommand, mut watch: Watch<'_>)
         ),
     };
     Err(said.into())
+}
+
+fn stop_and_price(
+    watch: &Watch<'_>,
+    id: &SessionId,
+    sessions: &mut Vec<String>,
+    worktree: &Path,
+) -> (String, BTreeMap<String, f64>) {
+    let stop = session::stop(watch.claude, id);
+    if sessions.iter().all(|session| session == id.as_str()) {
+        match session::state(watch.claude, id, worktree) {
+            Ok(Listing::Listed(listed)) => *sessions = vec![listed.transcript_id],
+            Ok(Listing::Missing) => unresolved(id, "claude agents does not list it"),
+            Err(err) => unresolved(id, &err.to_string()),
+        }
+    }
+    match stop {
+        Ok(()) => {
+            let wait = watch.every.min(Duration::from_secs(2));
+            let (priced, unpriced) =
+                price_sessions(sessions, worktree, &watch.dirs.projects, 3, wait);
+            for why in unpriced {
+                eprintln!("osti loop: {why}; the attempt is left unpriced");
+            }
+            (String::new(), priced)
+        }
+        Err(err) => {
+            eprintln!(
+                "osti loop: session {} may still be running, so its cost so far is not written \
+                 and the attempt is left unpriced; the spend limit counts as reached for up to \
+                 {SPEND_WINDOW_HOURS} hours",
+                id.as_str()
+            );
+            (
+                format!("; osti could not stop session {}: {err}", id.as_str()),
+                BTreeMap::new(),
+            )
+        }
+    }
+}
+
+fn unresolved(id: &SessionId, why: &str) {
+    eprintln!(
+        "osti loop: could not find session {}'s full id ({why}), so its cost cannot be read and \
+         the spend limit counts as reached for up to {SPEND_WINDOW_HOURS} hours",
+        id.as_str()
+    );
 }
 
 /// The fixed words a public comment uses for the leftovers: names only, no

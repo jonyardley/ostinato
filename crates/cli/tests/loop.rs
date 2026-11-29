@@ -1316,13 +1316,42 @@ fn loop_issue_says_when_it_cannot_act_as_the_agent() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn loop_issue_rides_out_three_missing_looks_then_parks_with_no_process() -> TestResult {
-    let world = world("missing", &session(&["issue-7"]), TOML)?;
+fn missing(name: &str, listed_after_stop: bool) -> Result<(World, Run), Box<dyn Error>> {
+    let world = world(name, &session(&["issue-7"]), TOML)?;
+    let listed = std::fs::read_to_string(world.dir.join("agents-1.json"))?;
     for file in ["agents-1.json", "agents-last.json"] {
         std::fs::write(world.dir.join(file), "[]")?;
     }
+    if listed_after_stop {
+        std::fs::write(world.dir.join("agents-5.json"), listed)?;
+    }
     let run = run_in(&world, &[])?;
+    assert_eq!(
+        run.calls.matches("claude agents").count(),
+        5,
+        "{}",
+        run.calls
+    );
+    assert!(run.calls.contains("claude stop 0a1b2c3d"), "{}", run.calls);
+    Ok((world, run))
+}
+
+#[test]
+fn loop_issue_rides_out_three_missing_looks_then_parks_with_no_process() -> TestResult {
+    let (world, run) = missing("missing", true)?;
+    parked(
+        &world,
+        &run,
+        ParkCode::NoProcess,
+        &as_strs(&ended("no_process", "parked", None)),
+    )?;
+    assert!(!run.stderr.contains("full id"), "{}", run.stderr);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_keeps_the_short_id_and_says_so_when_it_never_finds_the_full_one() -> TestResult {
+    let (world, run) = missing("missing-unresolved", false)?;
     parked(
         &world,
         &run,
@@ -1335,13 +1364,51 @@ fn loop_issue_rides_out_three_missing_looks_then_parks_with_no_process() -> Test
             "run_ended attempts=1",
         ],
     )?;
-    assert_eq!(
-        run.calls.matches("claude agents").count(),
-        4,
+    assert!(
+        run.stderr.contains(
+            "could not find session 0a1b2c3d's full id (claude agents does not list it), so its \
+             cost cannot be read and the spend limit counts as reached for up to 24 hours"
+        ),
         "{}",
-        run.calls
+        run.stderr
     );
-    assert!(run.calls.contains("claude stop 0a1b2c3d"), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_writes_no_cost_for_a_session_it_could_not_stop() -> TestResult {
+    let world = world("stop-fails", &Fakes::default(), TOML)?;
+    transcript(&world)?;
+    script(
+        &world.dir.join("bin/claude.sh"),
+        &std::fs::read_to_string(world.dir.join("bin/claude.sh"))?
+            .replacen("#!/bin/sh\n", "", 1)
+            .replace(
+                "echo \"stopped $2\";;",
+                "echo 'no such session' >&2; exit 3;;",
+            ),
+    )?;
+    let run = run_in(&world, &[])?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("session 0a1b2c3d may still be running, so its cost so far is not written"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("osti could not stop session 0a1b2c3d"),
+        "{}",
+        run.stderr
+    );
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(!record.contains("session_costs"), "{record}");
+    assert!(
+        world.lines()?.contains(&format!(
+            "attempt_ended attempt=1 outcome=failed sessions=[{SESSION}]"
+        )),
+        "{record}"
+    );
     Ok(())
 }
 
