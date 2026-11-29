@@ -9,12 +9,30 @@ use crate::shell::Word;
 /// Whether two label names are the same label to GitHub: spaces around
 /// them aside, and in any case.
 pub fn same(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
+    fold(a.trim()) == fold(b.trim())
+}
+
+/// `text` in lower case, with each character that case folds to an ASCII
+/// letter (the long s, the Kelvin sign) read as that letter. gh and GitHub
+/// may compare names with Go's `EqualFold`, so a name that only folds to
+/// the ready label counts as it; folding more than Go only refuses more.
+pub fn fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let lower: String = c.to_lowercase().collect();
+        let upper = c.to_uppercase().collect::<String>().to_lowercase();
+        if lower.is_ascii() || !upper.is_ascii() {
+            out.push_str(&lower);
+        } else {
+            out.push_str(&upper);
+        }
+    }
+    out
 }
 
 /// Whether a label flag's value names one of `labels`. gh splits a value
 /// on commas, and its CSV reading drops quotes, so `"bug,ready"` names
-/// ready.
+/// ready. A ready label holds no comma, so quoting cannot hide one.
 fn names(value: &str, labels: &[String]) -> bool {
     value.split(',').any(|part| {
         let part = part.trim().trim_matches('"');
@@ -36,6 +54,19 @@ fn unseen(how: &str) -> String {
          it out."
     )
 }
+
+fn outside(how: &str) -> String {
+    format!(
+        "{how} has no value written after it, or a {{}} that find, xargs or \
+         parallel fills in, so the guard cannot tell whether it adds the \
+         project's ready label. Write the label out."
+    )
+}
+
+/// Short flags of `gh issue create` and `gh pr create` that take no value
+/// (draft, editor, fill, web), so may stand before another in a cluster.
+/// The draft rule reads `-d` clusters with the same letters.
+pub const CREATE_BOOLS: &str = "defw";
 
 /// The flags of one gh command that can set a label.
 struct Flags {
@@ -65,7 +96,6 @@ const VALUE_LONG: &[&str] = &[
     "--head",
     "--milestone",
     "--project",
-    "--recover",
     "--remove-assignee",
     "--remove-label",
     "--remove-project",
@@ -83,7 +113,7 @@ fn flags(group: &str, sub: &str) -> Option<Flags> {
         ("issue" | "pr", "create" | "new") => Some(Flags {
             long: &["--label"],
             short: Some('l'),
-            bools: "defw",
+            bools: CREATE_BOOLS,
             values: "abBFHmprRtT",
         }),
         ("issue" | "pr", "edit") => Some(Flags {
@@ -102,6 +132,13 @@ fn flags(group: &str, sub: &str) -> Option<Flags> {
     }
 }
 
+/// Whether gh's words, up to a written `--`, hold `--recover`.
+fn recovers(args: &[Word]) -> bool {
+    args.iter()
+        .take_while(|w| w.text != "--" || w.dynamic)
+        .any(|w| w.text == "--recover" || w.text.starts_with("--recover="))
+}
+
 /// Decides one gh command, `args` being gh's words, for a session whose
 /// marker names `labels`.
 pub fn gh(group: &str, sub: Option<&str>, args: &[Word], labels: &[String]) -> Option<String> {
@@ -111,10 +148,20 @@ pub fn gh(group: &str, sub: Option<&str>, args: &[Word], labels: &[String]) -> O
     if group == "api" {
         return crate::api::adds_label(args, labels);
     }
-    let flags = flags(group, sub?)?;
-    let how = format!("gh {group} {}", sub.unwrap_or_default());
+    let sub = sub?;
+    if matches!(group, "issue" | "pr") && matches!(sub, "create" | "new") && recovers(args) {
+        return Some(format!(
+            "gh {group} {sub} --recover reads the title, body and labels from \
+             a file the guard cannot see, so it could add the project's ready \
+             label. Write the fields out."
+        ));
+    }
+    let flags = flags(group, sub)?;
+    let how = format!("gh {group} {sub}");
     let check = |value: &Word| {
-        if value.dynamic {
+        if value.text.contains("{}") {
+            Some(outside(&format!("a label given to {how}")))
+        } else if value.dynamic {
             Some(unseen(&format!("a label given to {how}")))
         } else if names(&value.text, labels) {
             Some(refusal(&how))
@@ -137,36 +184,44 @@ pub fn gh(group: &str, sub: Option<&str>, args: &[Word], labels: &[String]) -> O
                 return Some(unseen(&format!("the flag {text} of {how}")));
             }
             if flags.long.contains(&name.as_str()) {
-                if value {
+                let reason = if value {
                     let mut rest = word.clone();
                     text.get(name.len() + 1..)
                         .unwrap_or_default()
                         .clone_into(&mut rest.text);
-                    if let Some(reason) = check(&rest) {
-                        return Some(reason);
+                    check(&rest)
+                } else {
+                    match words.next() {
+                        Some(next) => check(next),
+                        None => Some(outside(&format!("the flag {text} of {how}"))),
                     }
-                } else if let Some(reason) = words.next().and_then(check) {
-                    return Some(reason);
+                };
+                if reason.is_some() {
+                    return reason;
                 }
             } else if !value && VALUE_LONG.contains(&text) {
                 words.next();
             }
         } else if let Some(cluster) = text.strip_prefix('-').filter(|c| !c.is_empty()) {
             match short(cluster, &flags) {
-                Short::Label(rest) if rest.is_empty() && !word.dynamic => {
-                    if let Some(reason) = words.next().and_then(check) {
-                        return Some(reason);
+                Short::Label(None) if !word.dynamic => {
+                    let reason = match words.next() {
+                        Some(next) => check(next),
+                        None => Some(outside(&format!("the flag {text} of {how}"))),
+                    };
+                    if reason.is_some() {
+                        return reason;
                     }
                 }
                 Short::Label(rest) => {
                     let mut value = word.clone();
-                    rest.clone_into(&mut value.text);
+                    rest.unwrap_or_default().clone_into(&mut value.text);
                     if let Some(reason) = check(&value) {
                         return Some(reason);
                     }
                 }
                 Short::Value(rest) => {
-                    if rest.is_empty() && !word.dynamic {
+                    if rest.is_none() && !word.dynamic {
                         words.next();
                     }
                 }
@@ -184,26 +239,82 @@ pub fn gh(group: &str, sub: Option<&str>, args: &[Word], labels: &[String]) -> O
 
 /// What a cluster of short flags, `-` removed, holds.
 enum Short<'a> {
-    /// The label flag, with the text after it in the word.
-    Label(&'a str),
-    /// Another flag that takes a value, with the text after it.
-    Value(&'a str),
+    /// The label flag, with its value when the word holds one.
+    Label(Option<&'a str>),
+    /// Another flag that takes a value, with its value when the word holds
+    /// one.
+    Value(Option<&'a str>),
     /// Only flags that take no value, or ones the rule does not know.
     Bools,
+}
+
+/// The value a cluster holds after a flag that takes one, `rest` being
+/// the text after the flag's letter: pflag drops one `=` there, so `-l=x`
+/// gives `x` and `-l=` an empty value.
+pub fn inline(rest: &str) -> Option<&str> {
+    match rest.strip_prefix('=') {
+        Some(value) => Some(value),
+        None if rest.is_empty() => None,
+        None => Some(rest),
+    }
 }
 
 fn short<'a>(cluster: &'a str, flags: &Flags) -> Short<'a> {
     for (at, c) in cluster.char_indices() {
         let rest = cluster.get(at + c.len_utf8()..).unwrap_or_default();
         if Some(c) == flags.short {
-            return Short::Label(rest);
+            return Short::Label(inline(rest));
         }
         if flags.values.contains(c) {
-            return Short::Value(rest);
+            return Short::Value(inline(rest));
         }
         if !flags.bools.contains(c) {
             return Short::Bools;
         }
     }
     Short::Bools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(text: &str) -> Word {
+        let mut w = Word::default();
+        w.text = text.to_owned();
+        w
+    }
+
+    #[test]
+    fn names_that_only_fold_to_the_ready_label_count_as_it() {
+        assert!(same("status ready", "\u{17f}tatus ready"));
+        assert!(same("kanban", "\u{212a}anban"));
+        assert!(same("Queue Me", " queue me "));
+        assert!(!same("status ready", "status-ready"));
+    }
+
+    #[test]
+    fn a_label_flag_with_no_value_or_one_filled_in_from_outside_is_refused() {
+        let labels = vec!["queue me".to_owned()];
+        for args in [
+            &["issue", "edit", "5", "--add-label"][..],
+            &["issue", "edit", "5", "--add-label", "{}"],
+            &["issue", "edit", "5", "--add-label={}"],
+            &["issue", "create", "-t", "x", "-l"],
+            &["issue", "create", "-t", "x", "-l", "a,{}"],
+            &["label", "edit", "bug", "-n"],
+        ] {
+            let words: Vec<Word> = args.iter().map(|t| word(t)).collect();
+            let (group, rest) = (args[0], &words[..]);
+            assert!(
+                gh(group, Some(args[1]), rest, &labels).is_some(),
+                "{args:?}"
+            );
+        }
+        let words: Vec<Word> = ["issue", "edit", "5", "--add-label", "bug"]
+            .iter()
+            .map(|t| word(t))
+            .collect();
+        assert!(gh("issue", Some("edit"), &words, &labels).is_none());
+    }
 }

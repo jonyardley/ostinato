@@ -245,13 +245,17 @@ pub fn adds_label(args: &[Word], labels: &[String]) -> Option<String> {
     for (field, computed) in call.fields.iter().zip(&call.computed) {
         let (key, value) = field.split_once('=').unwrap_or((field, ""));
         let names_labels = key.starts_with("labels");
+        // gh fills {owner}, {repo} and {branch} in a field's value.
         if *computed == Some(true)
-            || (names_labels && (computed.is_some() || value.starts_with('@')))
+            || (names_labels
+                && (computed.is_some() || value.starts_with('@') || value.contains('{')))
         {
             return Some(format!(
                 "a field of this gh api write to {to} is built from a \
-                 variable, a substitution or a file, so the guard cannot tell \
-                 whether it adds the project's ready label. Write it out."
+                 variable, a substitution, a file, a gh placeholder such as \
+                 {{branch}} or a glob pattern (an unquoted [ ] is one), so the \
+                 guard cannot tell whether it adds the project's ready label. \
+                 Write it out, in quotes."
             ));
         }
         if names_labels && labels.iter().any(|label| crate::label::same(label, value)) {
@@ -296,75 +300,64 @@ impl ApiCall {
             .iter()
             .skip_while(|w| !w.text.eq_ignore_ascii_case("api"));
         words.next();
-        let method = |value: &Word| {
-            if value.dynamic {
-                "?".to_owned()
-            } else {
-                value.text.to_ascii_uppercase()
-            }
-        };
         while let Some(word) = words.next() {
             let text = word.text.as_str();
-            match text {
-                "-X" | "--method" => call.method = words.next().map(method),
-                "-f" | "-F" | "--field" | "--raw-field" => {
-                    if let Some(value) = words.next() {
-                        call.fields.push(value.text.to_ascii_lowercase());
-                        call.computed
-                            .push(value.dynamic.then(|| value.name_built()));
-                    }
+            // The option a word names and where its value starts in it,
+            // when it holds one, as gh's flag reader (pflag) reads it.
+            let (option, at) = if let Some(long) = text.strip_prefix("--") {
+                match long.split_once('=') {
+                    Some((name, _)) => (Opt::long(name), Some(name.len() + 3)),
+                    None => (Opt::long(long), None),
                 }
-                "--input" => {
-                    words.next();
-                    call.input = true;
-                }
-                "-H" | "--header" | "-q" | "--jq" | "-t" | "--template" | "--cache" | "-p"
-                | "--preview" | "--hostname" => {
-                    words.next();
-                }
-                _ if text.starts_with("--method=")
-                    || (text.starts_with("-X") && text.len() > 2) =>
-                {
-                    let value = text
-                        .trim_start_matches("--method=")
-                        .trim_start_matches("-X");
-                    call.method = Some(if word.dynamic {
-                        "?".to_owned()
+            } else if let Some(cluster) = text.strip_prefix('-').filter(|c| !c.is_empty()) {
+                Opt::cluster(cluster)
+            } else {
+                (Opt::Positional, None)
+            };
+            if option == Opt::Positional {
+                if word.dynamic && call.loose_dynamic.is_none() {
+                    call.loose_dynamic = Some(if text.is_empty() {
+                        "(a computed word)".to_owned()
                     } else {
-                        value.to_ascii_uppercase()
+                        text.to_owned()
                     });
                 }
-                _ if text.starts_with("--input=") => call.input = true,
-                _ if ["--field=", "--raw-field="]
-                    .iter()
-                    .any(|p| text.starts_with(p)) =>
-                {
-                    let value = text.split_once('=').map_or("", |(_, v)| v);
-                    call.fields.push(value.to_ascii_lowercase());
-                    call.computed.push(word.dynamic.then(|| word.name_built()));
+                if endpoint.is_none() {
+                    endpoint = Some(word);
                 }
-                _ if (text.starts_with("-f") || text.starts_with("-F")) && text.len() > 2 => {
-                    call.fields
-                        .push(text.get(2..).unwrap_or_default().to_ascii_lowercase());
-                    call.computed.push(word.dynamic.then(|| word.name_built()));
+                continue;
+            }
+            if option == Opt::Other {
+                if word.dynamic && call.loose_dynamic.is_none() {
+                    call.loose_dynamic = Some(text.to_owned());
                 }
-                _ if text.starts_with('-') => {
-                    if word.dynamic && call.loose_dynamic.is_none() {
-                        call.loose_dynamic = Some(text.to_owned());
-                    }
+                continue;
+            }
+            // A computed part right after the flag is its value, as in
+            // -f"$X"; otherwise the value is the next word.
+            let value = match at {
+                Some(at) => Some(Part::of(word, at)),
+                None if word.dynamic => Some(Part::of(word, text.len())),
+                None => words.next().map(|next| Part::of(next, 0)),
+            };
+            let Some(value) = value else {
+                continue;
+            };
+            match option {
+                Opt::Method => {
+                    call.method = Some(if value.dynamic {
+                        "?".to_owned()
+                    } else {
+                        value.text.to_ascii_uppercase()
+                    });
                 }
-                _ => {
-                    if word.dynamic && call.loose_dynamic.is_none() {
-                        call.loose_dynamic = Some(if text.is_empty() {
-                            "(a computed word)".to_owned()
-                        } else {
-                            text.to_owned()
-                        });
-                    }
-                    if endpoint.is_none() {
-                        endpoint = Some(word);
-                    }
+                Opt::Field => {
+                    call.fields.push(value.text.to_ascii_lowercase());
+                    call.computed
+                        .push(value.dynamic.then_some(value.name_built));
                 }
+                Opt::Input => call.input = true,
+                Opt::Value | Opt::Positional | Opt::Other => {}
             }
         }
         if let Some(word) = endpoint {
@@ -383,9 +376,91 @@ impl ApiCall {
     }
 }
 
+/// What a `gh api` option word is to the rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opt {
+    Method,
+    Field,
+    Input,
+    /// Another option that takes a value.
+    Value,
+    /// An option that takes none, or one gh does not know (it then fails).
+    Other,
+    /// Not an option: the endpoint or another argument.
+    Positional,
+}
+
+/// `gh api`'s short options that take no value (`gh api --help`, gh 2.x).
+const API_BOOLS: &str = "i";
+
+impl Opt {
+    fn long(name: &str) -> Self {
+        match name {
+            "method" => Self::Method,
+            "field" | "raw-field" => Self::Field,
+            "input" => Self::Input,
+            "header" | "jq" | "template" | "cache" | "preview" | "hostname" => Self::Value,
+            _ => Self::Other,
+        }
+    }
+
+    /// The option a cluster of short flags, `-` removed, ends in, and
+    /// where its value starts in the whole word, when it holds one.
+    fn cluster(cluster: &str) -> (Self, Option<usize>) {
+        for (at, c) in cluster.char_indices() {
+            let option = match c {
+                'X' => Self::Method,
+                'f' | 'F' => Self::Field,
+                'H' | 'p' | 'q' | 't' => Self::Value,
+                _ if API_BOOLS.contains(c) => continue,
+                _ => return (Self::Other, None),
+            };
+            let after = at + c.len_utf8();
+            let rest = cluster.get(after..).unwrap_or_default();
+            let value = crate::label::inline(rest).map(|value| 1 + cluster.len() - value.len());
+            return (option, value);
+        }
+        (Self::Other, None)
+    }
+}
+
+/// An option's value: the text of a word from byte `at` on.
+struct Part {
+    text: String,
+    dynamic: bool,
+    /// Whether a computed part stands before the value's first `=`, or
+    /// there is none, so the field's name is built too.
+    name_built: bool,
+}
+
+impl Part {
+    fn of(word: &Word, at: usize) -> Self {
+        let text = word.text.get(at..).unwrap_or_default().to_owned();
+        let name_built = word.dynamic
+            && text
+                .find('=')
+                .is_none_or(|eq| word.dynamic_from.is_none_or(|from| from <= at + eq));
+        Self {
+            text,
+            dynamic: word.dynamic,
+            name_built,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_clusters_end_in_the_option_that_takes_a_value() {
+        assert_eq!(Opt::cluster("iX"), (Opt::Method, None));
+        assert_eq!(Opt::cluster("iXPUT"), (Opt::Method, Some(3)));
+        assert_eq!(Opt::cluster("f=a=b"), (Opt::Field, Some(3)));
+        assert_eq!(Opt::cluster("iF"), (Opt::Field, None));
+        assert_eq!(Opt::cluster("i"), (Opt::Other, None));
+        assert_eq!(Opt::cluster("z"), (Opt::Other, None));
+    }
 
     #[test]
     fn endpoints_are_read_as_github_reads_them() {

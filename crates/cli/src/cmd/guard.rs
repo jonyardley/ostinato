@@ -226,6 +226,8 @@ fn marker_to_write(
         }
         seeded
     };
+    ostinato_guard::marker_ready_labels(&bytes)
+        .map_err(|_| MarkerError::wrong(&marker, "names a ready label a marker cannot hold"))?;
     // The names were checked before anything else; this cannot fail.
     let mut added = ostinato_guard::add_default_branches(&mut bytes, names)
         .map_err(|_| MarkerError::wrong(&marker, "a --default-branch name is not a branch name"))?;

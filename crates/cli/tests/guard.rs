@@ -3469,6 +3469,13 @@ fn install_writes_the_ready_label_and_the_guard_refuses_adding_it() -> TestResul
         "gh issue create -t x -b y --label 'Queue Me'",
         "gh api repos/o/r/issues/5/labels -f 'labels[]=queue me'",
         "gh api graphql -f query='mutation { addLabelsToLabelable(input: {labelableId: \"I_1\", labelIds: [\"L_1\"]}) { clientMutationId } }'",
+        "gh issue create -t x -b y -l='queue me'",
+        "gh api repos/o/r/issues/5/labels -if 'labels[]=queue me'",
+        "gh api repos/o/r/issues/5/labels -F 'labels[]={branch}'",
+        "gh issue create -t x -b y --recover f.json",
+        "gh issue edit 5 --add-label 'QUEUE ME'",
+        "gh api repos/o/r/pulls/1/merge -iX PUT",
+        "gh pr new -t x -b y",
     ] {
         let out = hook(command, &clone, false)?;
         assert_eq!(code(&out), Some(2), "{command}");
@@ -3569,6 +3576,24 @@ fn a_ready_label_with_a_control_character_is_refused() -> TestResult {
     let out = hook("ls", &clone, false)?;
     assert_eq!(code(&out), Some(2));
     assert!(String::from_utf8(out.stderr)?.contains("ready_label"));
+    // An install with no --ready-label over it fails too, leaving it.
+    let out = install_with(&clone, &["--default-branch", "trunk"], &dir)?;
+    assert_eq!(code(&out), Some(1));
+    assert!(String::from_utf8(out.stderr)?.contains("ready label"));
+    assert_eq!(
+        std::fs::read(clone.join(".claude/ostinato-session"))?,
+        b"ready_label=queue\tme\n"
+    );
+    for bad in [
+        &b"ready_label=queue \xffme\n"[..],
+        b"ready_label=bug,queue me\n",
+    ] {
+        std::fs::write(clone.join(".claude/ostinato-session"), bad)?;
+        let out = hook("ls", &clone, false)?;
+        assert_eq!(code(&out), Some(2), "{bad:?}");
+    }
+    let out = install_with(&clone, &["--ready-label", "bug,queue me"], &dir)?;
+    assert_eq!(code(&out), Some(2));
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

@@ -135,46 +135,57 @@ pub fn add_default_branches(bytes: &mut Vec<u8>, names: &[String]) -> Result<boo
     Ok(added)
 }
 
-/// A ready label a marker line cannot hold: empty or only spaces, or with a
-/// line break or another control character in it.
+/// A ready label a marker line cannot hold: empty or only whitespace, or
+/// with a comma, a line break, another control character or bytes that are
+/// not UTF-8 in it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "{0:?} is not a ready label: it must not be empty or hold a line break or another control character"
+    "{0:?} is not a ready label: it must not be empty or hold a comma, a line break, another control character or text that is not UTF-8"
 )]
 pub struct BadReadyLabel(pub String);
 
 /// Checks that `name` can stand in a `ready_label=<name>` line and be read
 /// back as the same label. Spaces are kept, since GitHub labels hold them.
+/// A comma is refused because gh splits label values on commas.
 ///
 /// # Errors
 ///
 /// [`BadReadyLabel`] when it cannot.
 pub fn check_ready_label(name: &str) -> Result<(), BadReadyLabel> {
-    if name.trim().is_empty() || name.chars().any(char::is_control) {
+    if name.trim().is_empty()
+        || name
+            .chars()
+            .any(|c| c.is_control() || c == ',' || c == char::REPLACEMENT_CHARACTER)
+    {
         return Err(BadReadyLabel(name.to_owned()));
     }
     Ok(())
 }
 
 /// The ready labels a marker's bytes name, in order: each
-/// `ready_label=<name>` line, spaces around the key and the name ignored.
+/// `ready_label=<name>` line, whitespace around the key and the name
+/// ignored, as for a default branch.
 ///
 /// # Errors
 ///
 /// [`BadReadyLabel`] for the first line whose name [`check_ready_label`]
 /// refuses, so a hand-edited marker fails closed rather than dropping the
-/// rule.
+/// rule. A line naming `ready_label` with bytes that are not UTF-8 in it
+/// is refused too.
 pub fn marker_ready_labels(bytes: &[u8]) -> Result<Vec<String>, BadReadyLabel> {
     let text = String::from_utf8_lossy(bytes);
     let mut labels = Vec::new();
     for line in text.lines() {
+        if line.contains(char::REPLACEMENT_CHARACTER) && line.contains(READY_LABEL_KEY) {
+            return Err(BadReadyLabel(line.to_owned()));
+        }
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         if key.trim() != READY_LABEL_KEY {
             continue;
         }
-        let value = value.trim_matches(' ');
+        let value = value.trim();
         check_ready_label(value)?;
         labels.push(value.to_owned());
     }
@@ -846,14 +857,27 @@ mod tests {
             "ready_label=  \n",
             "ready_label=a\tb\n",
             "ready_label=a\rb\n",
+            "ready_label=bug,queue me\n",
+            "ready_label=\"a,b\"\n",
         ] {
             assert!(marker_ready_labels(bad.as_bytes()).is_err(), "{bad:?}");
         }
+        assert!(marker_ready_labels(b"ready_label=queue \xffme\n").is_err());
+        assert!(marker_ready_labels(b"ready_label\xff=queue me\n").is_err());
+        assert_eq!(
+            marker_ready_labels(b"# \xff\nready_label=queue me\t\n").unwrap(),
+            ["queue me"]
+        );
+        assert_eq!(
+            marker_branches(b"default_branch=trunk\t\n"),
+            ["trunk"],
+            "branches and labels drop the same whitespace"
+        );
         let mut bytes = b"default_branch=trunk".to_vec();
         assert!(add_ready_label(&mut bytes, "queue me").unwrap());
         assert!(!add_ready_label(&mut bytes, "Queue Me").unwrap());
         assert_eq!(bytes, b"default_branch=trunk\nready_label=queue me\n");
-        for bad in ["", " ", "a\nb", "a\u{7}b"] {
+        for bad in ["", " ", "a\nb", "a\u{7}b", "a,b", "a\u{fffd}b"] {
             assert_eq!(
                 add_ready_label(&mut bytes, bad),
                 Err(BadReadyLabel(bad.to_owned()))
