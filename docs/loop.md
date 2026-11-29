@@ -129,11 +129,16 @@ pick rules, with Intrada's own parts taken out (hdn#12, decision 2):
   labels too, so its own label never counts.
 - The issue body is from the owner or the agent, and unchanged since the
   label.
-- The plan, the issue body today, has every heading in `[plan] sections`,
-  each with something under it.
+- The plan has every heading in `[plan] sections`, each with something
+  under it.
 - A screen issue (its plan names a path in `[plan] screen_paths`) has a
   Design section with the chosen mockup.
 - No open issue blocks it, and it does not carry the needs-owner label.
+
+Today osti checks only the first three before it briefs the builder: the
+issue is open, the owner's label is newer than the body's last edit, and
+the body's author is trusted. The sections, Design, blocker and
+needs-owner rules are lane 3b's (#65).
 
 An issue that fails a rule gets one comment listing every rule it failed,
 and no more until the plan or the label changes. Comments, plans and
@@ -214,7 +219,8 @@ Set it to the absolute path of the claude program itself. osti refuses a
 relative path, and a file that starts with `#!`, such as a script or a
 shell shim in front of claude (a terminal app's wrapper on PATH, for
 example). A symlink to the real program passes. Unset, osti stops with an
-error that names the variable.
+error that names the variable. A debug build reads `OSTINATO_LOOP_CLAUDE`
+first, for the tests.
 
 osti reads each session's transcript from `$CLAUDE_CONFIG_DIR/projects`,
 else from `$HOME/.claude/projects`, and so does `osti price`. The session
@@ -223,7 +229,10 @@ the session's transcript.
 
 Once a session has started, osti stops it on every outcome: finished,
 parked or interrupted. It then prices the attempt. When the stop fails,
-osti says so and leaves the attempt unpriced. When claude cannot start the
+osti says so and leaves the attempt unpriced; a builder that finished with
+a hand-over note then gets no draft, and the attempt ends `failed` with no
+park. The attempt is also left unpriced when `claude agents` no longer
+lists the session, so osti cannot learn its full id. When claude cannot start the
 session (it fails, takes too long or prints no id), osti returns early
 without that stop; starting the session then stops every live session in
 the folder and says so.
@@ -257,11 +266,14 @@ What osti does at each limit today:
 
 - **Session and silence.** osti stops a session that reaches its wall
   clock or silence limit and parks the issue, with `time_cap` or
-  `silence`. That park writes `attempt_ended` with the outcome `capped` or
-  `stalled`, then `run_ended` with `stopped` set to the same code.
+  `silence`, posting its question as any park does. That park writes
+  `parked`, then `attempt_ended` with the outcome `capped` or `stalled`,
+  then `run_ended` with `stopped` set to the same code.
 - **Spend.** osti checks the spend limit before it starts any session. Past
   it, osti writes `run_started` and then `run_ended` with
   `stopped=spend_cap`, and starts nothing.
+- **Issues per run and the usage limit.** Not enforced yet: `osti loop
+  --issue N` builds one issue, and osti does not detect the usage limit.
 
 ### Park reason codes
 
@@ -281,8 +293,8 @@ The old loop's codes:
 | Working with no process behind it | `no_process` |
 | A turn that ended with no draft and no park note, or a builder that ended with no hand-over note | `no_draft` |
 | The worktree could not be made | `no_worktree` |
-| A question, or a plan choice the owner has not made | `needs_decision` |
-| Findings from the reviewer, QA or CI after the second fix round | `failed_rounds` |
+| A question, or a plan choice the owner has not made; also a main with no required checks | `needs_decision` |
+| Findings from the reviewer, QA or CI after the second fix round; until the fix rounds exist (lane 10, #71), CI failing once | `failed_rounds` |
 
 `waiting` and `session_failed` are not yet in docs/record-format.md's list;
 lane 3a (#64) adds them there. The old loop also parked with `silence`,
@@ -312,8 +324,9 @@ session started with that value answers to the agent. The loop will run
 the probe at the start of each run and stop if it fails. Before each
 session it will run `osti guard sandbox-settings`, and will not start the
 session on a non-zero exit, on empty output, or on output that is not one
-JSON object (#82). Whether it then parks the issue or stops the run, and
-with which code, is open for lane 3a, as under Stopping. docs/guards.md,
+JSON object (#82). Today a failure in `osti guard install`, the probe or
+`osti guard sandbox-settings` ends the attempt `failed`, with no park, and
+removes the worktree. docs/guards.md,
 Starting a session, has both commands and this rule.
 
 ## Known limits
