@@ -19,8 +19,9 @@ pub struct AgentEnv {
 /// sessions act as: the Keychain item from `[agent_token]`, and `agent` as
 /// the commit name with `email`, which the caller supplies, as the commit
 /// email. It removes `OSTINATO_AGENT`, which the install refuses alongside
-/// the others when it is `none`, and `OSTINATO_GUARD_SECURITY`, which would
-/// swap the Keychain program.
+/// the others when it is `none`, `OSTINATO_GUARD_SECURITY`, which would
+/// swap the Keychain program, and the owner's GitHub tokens, host and
+/// repository, which gh would otherwise act on as the owner.
 #[must_use]
 pub fn agent_env(settings: &Settings, email: &str) -> AgentEnv {
     AgentEnv {
@@ -36,7 +37,16 @@ pub fn agent_env(settings: &Settings, email: &str) -> AgentEnv {
             ("OSTINATO_AGENT_NAME", settings.agent.clone()),
             ("OSTINATO_AGENT_EMAIL", email.to_owned()),
         ],
-        remove: vec!["OSTINATO_AGENT", "OSTINATO_GUARD_SECURITY"],
+        remove: vec![
+            "OSTINATO_AGENT",
+            "OSTINATO_GUARD_SECURITY",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GH_HOST",
+            "GH_REPO",
+        ],
     }
 }
 
@@ -82,11 +92,20 @@ mod tests {
     }
 
     #[test]
-    fn removes_the_agent_switch_and_the_keychain_program_from_the_shell() {
+    fn removes_the_agent_switch_the_keychain_program_and_the_owners_gh_from_the_shell() {
         let env = agent_env(&settings(), "a@example.com");
         assert_eq!(
             env.remove,
-            vec!["OSTINATO_AGENT", "OSTINATO_GUARD_SECURITY"]
+            vec![
+                "OSTINATO_AGENT",
+                "OSTINATO_GUARD_SECURITY",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_ENTERPRISE_TOKEN",
+                "GITHUB_ENTERPRISE_TOKEN",
+                "GH_HOST",
+                "GH_REPO",
+            ]
         );
         for (name, _) in &env.set {
             assert!(!env.remove.contains(name), "{name} is both set and removed");

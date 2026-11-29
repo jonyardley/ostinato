@@ -25,6 +25,16 @@ use crate::{LoopAction, LoopArgs};
 const GH_VAR: &str = "OSTINATO_LOOP_GH";
 const OSTI_VAR: &str = "OSTINATO_LOOP_OSTI";
 
+/// The variables that aim git at another repository or index. The project
+/// file's reads in crates/project do not clear them, so `osti loop`
+/// refuses to start while one is set.
+const REPO_VARS: [&str; 4] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+];
+
 /// The step part 2 of #64 builds: every step before it has run.
 #[derive(Debug)]
 pub struct SessionNotBuilt;
@@ -48,6 +58,14 @@ pub fn run(args: &LoopArgs) -> CmdResult {
 
 /// Prepares issue `issue`'s session, in the order docs/loop.md gives.
 fn start(issue: u64) -> CmdResult {
+    if let Some(name) = REPO_VARS
+        .iter()
+        .find(|name| std::env::var_os(name).is_some())
+    {
+        return Err(
+            format!("{name} is set, which would aim git at another repository; unset it").into(),
+        );
+    }
     let gh = program(GH_VAR, || Ok("gh".into()))?;
     let osti = program(OSTI_VAR, || Ok(std::env::current_exe()?.into_os_string()))?;
 
@@ -56,13 +74,18 @@ fn start(issue: u64) -> CmdResult {
         "git rev-parse",
     )?;
     let checkout = PathBuf::from(top);
+    main_checkout(&checkout)?;
     checked(
         git_in(&checkout, &["fetch", "--quiet", "origin"]),
         "git fetch origin",
     )?;
     let project = ostinato_project::load(&CheckOptions::default())?;
     let settings = &project.settings;
+    origin_is(&checkout, &settings.project)?;
 
+    if !is_login(&settings.agent) {
+        return Err(format!("{:?} is not a GitHub login", settings.agent).into());
+    }
     let users = format!("users/{}", settings.agent);
     let id = answer(&gh, &["api", &users, "--jq", ".id"], "the agent's id")?;
     if !id.bytes().all(|b| b.is_ascii_digit()) {
@@ -81,20 +104,14 @@ fn start(issue: u64) -> CmdResult {
         ".defaultBranchRef.name",
     ];
     let branch = answer(&gh, &repo, "the default branch")?;
-    let worktree = Worktree::for_issue(&checkout, &settings.project, issue);
-    worktree
-        .make(OsStr::new("git"), &format!("origin/{branch}"))
-        .map_err(|err| match err {
-            WorktreeError::FolderExists(_) | WorktreeError::BranchExists(_) => format!(
-                "{err}, left by an earlier attempt at #{issue}; remove the worktree {} and the \
-                 branch {} before trying again",
-                worktree.path.display(),
-                worktree.branch
-            ),
-            other => format!("could not make the worktree for #{issue}: {other}"),
-        })?;
-    let sandbox = guard(&osti, &env, &worktree.path, &settings.labels.ready)?;
-
+    if branch != "main" {
+        return Err(format!(
+            "{}'s default branch is {branch:?}, but the project file is read from origin/main; \
+             only main is supported yet",
+            settings.project
+        )
+        .into());
+    }
     let number = issue.to_string();
     let view = [
         "issue",
@@ -108,6 +125,24 @@ fn start(issue: u64) -> CmdResult {
         ".body",
     ];
     let plan = answer(&gh, &view, "the issue's plan text")?;
+
+    let worktree = Worktree::for_issue(&checkout, &settings.project, issue);
+    worktree
+        .make(OsStr::new("git"), "origin/main")
+        .map_err(|err| match err {
+            WorktreeError::FolderExists(_) | WorktreeError::BranchExists(_) => format!(
+                "{err}, left by an earlier attempt at #{issue}; remove the worktree {} and the \
+                 branch {} before trying again",
+                worktree.path.display(),
+                worktree.branch
+            ),
+            other => format!("could not make the worktree for #{issue}: {other}"),
+        })?;
+    let sandbox = match guard(&osti, &env, &worktree.path, &settings.labels.ready) {
+        Ok(sandbox) => sandbox,
+        Err(err) => return Err(format!("{err}; {}", unmake(&worktree)).into()),
+    };
+
     let brief = builder_brief(&BriefInput {
         issue,
         plan: &plan,
@@ -123,7 +158,101 @@ fn start(issue: u64) -> CmdResult {
         command.dir.display(),
         brief.chars().count()
     );
-    Err(SessionNotBuilt.into())
+    Err(format!("{SessionNotBuilt}; {}", unmake(&worktree)).into())
+}
+
+/// Refuses a linked worktree, inside which the issue's worktree would nest.
+fn main_checkout(checkout: &Path) -> Result<(), String> {
+    let dir = |flag: &str| -> Result<PathBuf, String> {
+        let said = checked(git_in(checkout, &["rev-parse", flag]), "git rev-parse")?;
+        checkout
+            .join(said)
+            .canonicalize()
+            .map_err(|err| format!("could not find git's {flag}: {err}"))
+    };
+    if dir("--git-dir")? == dir("--git-common-dir")? {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is a linked worktree; run osti loop from the project's main checkout",
+            checkout.display()
+        ))
+    }
+}
+
+/// Refuses an origin that is not `project` (owner/repo) on github.com.
+fn origin_is(checkout: &Path, project: &str) -> Result<(), String> {
+    let url = checked(
+        git_in(checkout, &["config", "--get", "remote.origin.url"]),
+        "git config remote.origin.url",
+    )?;
+    match github_repo(&url) {
+        Some(found) if found.eq_ignore_ascii_case(project) => Ok(()),
+        _ => Err(format!(
+            "origin is {url}, not github.com/{project}, the project file's repository"
+        )),
+    }
+}
+
+/// The owner/repo of a github.com remote URL, in its https, ssh or scp form.
+fn github_repo(url: &str) -> Option<&str> {
+    let rest = [
+        "https://github.com/",
+        "ssh://git@github.com/",
+        "git@github.com:",
+    ]
+    .iter()
+    .find_map(|prefix| url.strip_prefix(prefix))?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let (owner, repo) = rest.split_once('/')?;
+    (!owner.is_empty() && !repo.is_empty() && !repo.contains('/')).then_some(rest)
+}
+
+/// Whether `name` is a GitHub login: letters, digits and single hyphens,
+/// neither first nor last, at most 39 characters.
+fn is_login(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 39
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.contains("--")
+}
+
+/// Removes the worktree and its branch after a later step stopped, and
+/// says what was removed or what is left.
+fn unmake(worktree: &Worktree) -> String {
+    let path = worktree.path.display();
+    let branch = &worktree.branch;
+    let folder = checked(
+        git_in(
+            &worktree.checkout,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &worktree.path.to_string_lossy(),
+            ],
+        ),
+        "git worktree remove",
+    );
+    let deleted = checked(
+        git_in(&worktree.checkout, &["branch", "-D", branch]),
+        "git branch -D",
+    );
+    match (folder, deleted) {
+        (Ok(_), Ok(_)) => format!("removed the worktree {path} and the branch {branch}"),
+        (Err(why), Ok(_)) => {
+            format!("removed the branch {branch}, but the worktree {path} is left: {why}")
+        }
+        (Ok(_), Err(why)) => {
+            format!("removed the worktree {path}, but the branch {branch} is left: {why}")
+        }
+        (Err(one), Err(two)) => {
+            format!("the worktree {path} and the branch {branch} are left: {one}; {two}")
+        }
+    }
 }
 
 /// Installs the guard in `worktree`, clears a stale hand-over note, probes
@@ -167,13 +296,14 @@ fn program(
 }
 
 /// `osti` with the agent's environment, from which `osti guard` reads who
-/// the session acts as.
+/// the session acts as, and no `GIT_` variable.
 fn guarded(osti: &OsStr, env: &AgentEnv) -> Command {
     let mut command = Command::new(osti);
     command.stdin(Stdio::null());
     for name in &env.remove {
         command.env_remove(name);
     }
+    clear_git_vars(&mut command);
     command.envs(env.set.iter().map(|(name, value)| (name, value)));
     command
 }
@@ -183,17 +313,28 @@ fn guarded(osti: &OsStr, env: &AgentEnv) -> Command {
 fn git_in(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir).args(args).stdin(Stdio::null());
+    clear_git_vars(&mut command);
+    command.output()
+}
+
+fn clear_git_vars(command: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             command.env_remove(key);
         }
     }
-    command.output()
 }
 
 /// What gh printed for `args`, trimmed, refusing a failure or nothing.
+/// The owner's `GH_HOST` and `GH_REPO` are dropped so the answer comes
+/// from github.com for the repo `args` names.
 fn answer(gh: &OsStr, args: &[&str], what: &str) -> Result<String, String> {
-    let output = Command::new(gh).args(args).stdin(Stdio::null()).output();
+    let output = Command::new(gh)
+        .args(args)
+        .env_remove("GH_HOST")
+        .env_remove("GH_REPO")
+        .stdin(Stdio::null())
+        .output();
     let text = checked(output, "gh").map_err(|why| format!("could not read {what}: {why}"))?;
     if text.is_empty() {
         return Err(format!("GitHub gave nothing for {what}"));
@@ -215,4 +356,49 @@ fn checked(output: std::io::Result<Output>, what: &str) -> Result<String, String
     String::from_utf8(output.stdout)
         .map(|text| text.trim().to_owned())
         .map_err(|_| format!("{what} printed something that is not UTF-8 text"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_login_is_letters_digits_and_single_inner_hyphens() {
+        for good in ["ostinato-agent", "a", "A1-b2", &"x".repeat(39)] {
+            assert!(is_login(good), "{good}");
+        }
+        for bad in [
+            "",
+            "-a",
+            "a-",
+            "a--b",
+            "a/b",
+            "a b",
+            "../x",
+            "a?b",
+            &"x".repeat(40),
+        ] {
+            assert!(!is_login(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_owner_and_repo_from_a_github_url() {
+        for url in [
+            "https://github.com/o/r.git",
+            "https://github.com/o/r",
+            "git@github.com:o/r.git",
+            "ssh://git@github.com/o/r",
+        ] {
+            assert_eq!(github_repo(url), Some("o/r"), "{url}");
+        }
+        for url in [
+            "https://gitlab.com/o/r.git",
+            "/local/path",
+            "https://github.com/o",
+            "https://github.com/o/r/x",
+        ] {
+            assert_eq!(github_repo(url), None, "{url}");
+        }
+    }
 }
