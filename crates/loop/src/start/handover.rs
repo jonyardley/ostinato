@@ -45,7 +45,7 @@ pub enum HandoverError {
     /// The note holds more than [`HANDOVER_LIMIT`] bytes.
     #[error("{0} holds more than the {HANDOVER_LIMIT} bytes a hand-over note may hold")]
     TooBig(PathBuf),
-    /// The note changed between the look and the open.
+    /// The note, or `.ostinato`, changed between the look and the open.
     #[error("{0} changed while it was being read")]
     Changed(PathBuf),
     /// The note is not UTF-8 text.
@@ -69,15 +69,26 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> HandoverError + '_ {
     }
 }
 
-/// The `.ostinato` folder's path, `None` when it is not there.
-fn folder(worktree: &Path) -> Result<Option<PathBuf>, HandoverError> {
+/// The `.ostinato` folder's path and what it was when looked at, `None`
+/// when it is not there.
+fn folder(worktree: &Path) -> Result<Option<(PathBuf, Metadata)>, HandoverError> {
     let path = worktree.join(FOLDER);
     match std::fs::symlink_metadata(&path) {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(io(&path)(err)),
-        Ok(meta) if meta.is_dir() => Ok(Some(path)),
+        Ok(meta) if meta.is_dir() => Ok(Some((path, meta))),
         Ok(_) => Err(HandoverError::NotFolder(path)),
     }
+}
+
+/// Refuses when `.ostinato` is no longer the folder `looked` saw, as
+/// crates/record/src/outbox.rs checks its folder after taking the outbox.
+fn same_folder(path: &Path, looked: &Metadata) -> Result<(), HandoverError> {
+    let now = std::fs::symlink_metadata(path).map_err(io(path))?;
+    if !now.is_dir() || (now.dev(), now.ino()) != (looked.dev(), looked.ino()) {
+        return Err(HandoverError::Changed(path.to_path_buf()));
+    }
+    Ok(())
 }
 
 fn plain(meta: &Metadata, path: &Path) -> Result<(), HandoverError> {
@@ -90,7 +101,9 @@ fn plain(meta: &Metadata, path: &Path) -> Result<(), HandoverError> {
     Ok(())
 }
 
-/// The hand-over note in `worktree`, as text.
+/// The hand-over note in `worktree`, as text. The caller must have ended
+/// the session's processes first: the checks narrow a race with one still
+/// running, they do not close it.
 ///
 /// # Errors
 ///
@@ -99,7 +112,7 @@ fn plain(meta: &Metadata, path: &Path) -> Result<(), HandoverError> {
 /// over [`HANDOVER_LIMIT`] or not UTF-8, or when it cannot be read.
 pub fn read_handover(worktree: &Path) -> Result<String, HandoverError> {
     let missing = || HandoverError::Missing(worktree.join(FOLDER).join(NAME));
-    let folder = folder(worktree)?.ok_or_else(missing)?;
+    let (folder, folder_meta) = folder(worktree)?.ok_or_else(missing)?;
     let path = folder.join(NAME);
     let looked = match std::fs::symlink_metadata(&path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Err(missing()),
@@ -112,6 +125,7 @@ pub fn read_handover(worktree: &Path) -> Result<String, HandoverError> {
         .custom_flags(OPEN_FLAGS)
         .open(&path)
         .map_err(io(&path))?;
+    same_folder(&folder, &folder_meta)?;
     let meta = file.metadata().map_err(io(&path))?;
     plain(&meta, &path)?;
     if (meta.dev(), meta.ino()) != (looked.dev(), looked.ino()) {
@@ -129,14 +143,16 @@ pub fn read_handover(worktree: &Path) -> Result<String, HandoverError> {
 
 /// Removes a hand-over note left in `worktree` by an earlier attempt, so
 /// the next session's note is its own. A note that is a symbolic link is
-/// removed as a link; its target is not touched.
+/// removed as a link; its target is not touched. The caller must have
+/// ended the earlier session's processes first: the checks narrow a race
+/// with one still running, they do not close it.
 ///
 /// # Errors
 ///
 /// A [`HandoverError`] when `.ostinato` is a symbolic link or not a folder,
 /// when the note is a folder, or when it cannot be removed.
 pub fn clear_handover(worktree: &Path) -> Result<(), HandoverError> {
-    let Some(folder) = folder(worktree)? else {
+    let Some((folder, folder_meta)) = folder(worktree)? else {
         return Ok(());
     };
     let path = folder.join(NAME);
@@ -146,6 +162,7 @@ pub fn clear_handover(worktree: &Path) -> Result<(), HandoverError> {
         Ok(meta) if meta.is_dir() => return Err(HandoverError::NotPlain(path)),
         Ok(_) => {}
     }
+    same_folder(&folder, &folder_meta)?;
     match std::fs::remove_file(&path) {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         other => other.map_err(io(&path)),
@@ -240,6 +257,27 @@ mod tests {
             Err(HandoverError::NotFolder(_))
         ));
         assert!(dir.join("elsewhere").join(NAME).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_swapped_after_the_look_is_refused() {
+        let dir = worktree("swapped");
+        let path = dir.join(FOLDER);
+        let looked = std::fs::symlink_metadata(&path).unwrap();
+        same_folder(&path, &looked).unwrap();
+        std::fs::rename(&path, dir.join("old")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            same_folder(&path, &looked),
+            Err(HandoverError::Changed(_))
+        ));
+        std::fs::remove_dir(&path).unwrap();
+        symlink(dir.join("old"), &path).unwrap();
+        assert!(matches!(
+            same_folder(&path, &looked),
+            Err(HandoverError::Changed(_))
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

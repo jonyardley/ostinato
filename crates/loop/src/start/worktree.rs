@@ -113,12 +113,18 @@ impl Worktree {
         let mut command = Command::new(git);
         command.arg("-C").arg(&self.checkout);
         for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("GIT_") {
+            if is_git_variable(&key) {
                 command.env_remove(key);
             }
         }
         command
     }
+}
+
+/// Whether `name` is one of git's own variables, which can aim git at
+/// another repository or index.
+pub(super) fn is_git_variable(name: &OsStr) -> bool {
+    name.to_string_lossy().starts_with("GIT_")
 }
 
 fn failed(output: &std::process::Output) -> WorktreeError {

@@ -5,11 +5,13 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::sandbox::SandboxValue;
+use super::worktree::is_git_variable;
 
 /// The variables a builder session must not inherit from the owner's
-/// shell: the agent settings the install reads, the Keychain program, and
-/// the owner's GitHub tokens, which gh would otherwise use.
-const SESSION_REMOVE: [&str; 10] = [
+/// shell: the agent settings the install reads, the Keychain program, the
+/// owner's GitHub tokens, which gh would otherwise use, and gh's choice of
+/// repository and host. Every `GIT_` variable is removed as well.
+const SESSION_REMOVE: [&str; 12] = [
     "OSTINATO_AGENT",
     "OSTINATO_AGENT_KEYCHAIN_SERVICE",
     "OSTINATO_AGENT_KEYCHAIN_ACCOUNT",
@@ -20,7 +22,20 @@ const SESSION_REMOVE: [&str; 10] = [
     "GITHUB_TOKEN",
     "GH_ENTERPRISE_TOKEN",
     "GITHUB_ENTERPRISE_TOKEN",
+    "GH_REPO",
+    "GH_HOST",
 ];
+
+/// [`SESSION_REMOVE`], then every `GIT_` variable in `inherited`, so a
+/// `GIT_DIR` or `GIT_INDEX_FILE` in the owner's shell cannot aim the
+/// builder's commits at another repository.
+fn session_remove(inherited: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    SESSION_REMOVE
+        .iter()
+        .map(OsString::from)
+        .chain(inherited.into_iter().filter(|name| is_git_variable(name)))
+        .collect()
+}
 
 /// A program, its arguments, its environment and the folder it runs in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +56,8 @@ pub struct SessionCommand {
 /// `claude --bg --settings <value> --setting-sources project,local
 /// --permission-mode auto <brief>`, run in `worktree` with `OSTINATO_RUN`
 /// set to `run` (docs/guards.md, "Which signal to rely on") and the
-/// owner's agent settings and GitHub tokens removed.
+/// owner's agent settings, GitHub tokens, gh repository and host, and git
+/// variables removed.
 #[must_use]
 pub fn builder_command(
     sandbox: &SandboxValue,
@@ -67,7 +83,7 @@ pub fn builder_command(
         args,
         dir: worktree.to_path_buf(),
         env: vec![(OsString::from("OSTINATO_RUN"), OsString::from(run))],
-        env_remove: SESSION_REMOVE.iter().map(OsString::from).collect(),
+        env_remove: session_remove(std::env::vars_os().map(|(name, _)| name)),
     }
 }
 
@@ -123,5 +139,35 @@ mod tests {
             );
         }
         assert!(!command.env_remove.contains(&OsString::from("OSTINATO_RUN")));
+    }
+
+    #[test]
+    fn removes_every_git_variable_and_ghs_repository_and_host() {
+        let inherited = [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "HOME",
+            "PATH",
+        ]
+        .map(OsString::from);
+        let removed = session_remove(inherited);
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GH_REPO",
+            "GH_HOST",
+            "GH_TOKEN",
+        ] {
+            assert!(
+                removed.contains(&OsString::from(name)),
+                "{name} is not removed"
+            );
+        }
+        assert!(!removed.contains(&OsString::from("HOME")));
+        assert!(!removed.contains(&OsString::from("PATH")));
     }
 }
