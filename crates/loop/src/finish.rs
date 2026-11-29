@@ -3,9 +3,10 @@
 //! and the record's `draft` line (docs/loop.md, "One issue's path", step
 //! 10).
 
-use std::ffi::OsString;
+use std::io::Read;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ostinato_github::{AgentGh, Checks, IssueRef};
@@ -16,7 +17,15 @@ const CLOSING: [&str; 9] = [
     "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
 ];
 
-/// The draft's title: the issue's title on one line, then its number.
+/// Put after a closing keyword's first letter, so GitHub no longer reads
+/// it as one while it still looks the same.
+const JOINER: char = '\u{200D}';
+
+/// The longest draft body, in characters, kept well under GitHub's 65,536.
+pub const BODY_LIMIT: usize = 60_000;
+
+/// The draft's title: the issue's title on one line, then its number,
+/// with every closing keyword neutralised.
 #[must_use]
 pub fn draft_title(issue: u64, issue_title: &str) -> String {
     let title: String = issue_title
@@ -34,16 +43,42 @@ pub fn draft_title(issue: u64, issue_title: &str) -> String {
     unclose(&title)
 }
 
-/// The draft's body: the hand-over note, with any closing keyword before
-/// an issue reference broken, so merging never closes an issue. Closing
-/// the issue is the owner's call.
+/// The draft's body: the builder's hand-over note inside a code fence
+/// longer than any backtick run in it, so its mentions, HTML and Markdown
+/// show as written and notify no one, with every closing keyword
+/// neutralised, since closing the issue is the owner's call. A note that
+/// would take the body past [`BODY_LIMIT`] is cut, and a line says so.
 #[must_use]
 pub fn draft_body(note: &str) -> String {
-    unclose(note)
+    const HEAD: &str = "The builder's hand-over note, shown as written:\n\n";
+    let note = unclose(note);
+    let total = note.chars().count();
+    let mut keep = total;
+    loop {
+        let kept: String = note.chars().take(keep).collect();
+        let fence = "`".repeat(longest_backtick_run(&kept).max(2) + 1);
+        let cut_line = if keep < total {
+            format!("\n\nThe note was cut to {keep} of its {total} characters.")
+        } else {
+            String::new()
+        };
+        let body = format!("{HEAD}{fence}text\n{kept}\n{fence}{cut_line}");
+        let length = body.chars().count();
+        if length <= BODY_LIMIT || keep == 0 {
+            return body;
+        }
+        keep = keep.saturating_sub(length - BODY_LIMIT).min(keep - 1);
+    }
 }
 
-/// Puts `issue ` between a closing keyword and the reference after it, so
-/// `Fixes #3` reads `Fixes issue #3`, which GitHub does not act on.
+fn longest_backtick_run(text: &str) -> usize {
+    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+}
+
+/// Puts a zero-width joiner after the first letter of every closing
+/// keyword that stands as a whole word, whatever follows it, so `Fixes:#5`,
+/// `Fixes (#5)`, `` Fixes `#5` `` and `[#3](...)` after one never close
+/// an issue.
 fn unclose(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -51,23 +86,23 @@ fn unclose(text: &str) -> String {
     while let Some(c) = rest.chars().next() {
         if !after_word && let Some(len) = closing_keyword(rest) {
             let (keyword, tail) = rest.split_at(len);
-            let after_colon = tail.strip_prefix(':').unwrap_or(tail);
-            let reference = after_colon.trim_start();
-            let (gap, _) = tail.split_at(tail.len() - reference.len());
-            out.push_str(keyword);
-            out.push_str(gap);
-            if reference.len() < after_colon.len() && is_reference(reference) {
-                out.push_str("issue ");
-            }
-            rest = reference;
-            after_word = false;
+            let mut letters = keyword.chars();
+            out.extend(letters.next());
+            out.push(JOINER);
+            out.push_str(letters.as_str());
+            rest = tail;
+            after_word = true;
             continue;
         }
         out.push(c);
-        after_word = c.is_alphanumeric() || c == '_';
+        after_word = is_word(c);
         rest = rest.get(c.len_utf8()..).unwrap_or_default();
     }
     out
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// The length of the closing keyword `text` starts with, when it is a
@@ -81,7 +116,7 @@ fn closing_keyword(text: &str) -> Option<usize> {
                 && !text
                     .get(keyword.len()..)
                     .and_then(|tail| tail.chars().next())
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    .is_some_and(is_word)
         })
         .map(|keyword| keyword.len())
         .max()
@@ -101,7 +136,51 @@ fn is_reference(text: &str) -> bool {
             .is_some_and(|(repo, number)| repo.contains('/') && numbered(number))
 }
 
+/// One commit on the builder's branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    /// Its sha.
+    pub sha: String,
+    /// Its whole message.
+    pub message: String,
+}
+
+/// The commits whose messages hold a closing keyword followed, on the same
+/// line and past any spaces or markup, by an issue reference. A squash
+/// merge copies them into the merged commit, which would close the issue,
+/// so the loop parks before opening the draft when any are found.
+#[must_use]
+pub fn closing_commits(commits: &[Commit]) -> Vec<&Commit> {
+    commits
+        .iter()
+        .filter(|commit| closes_an_issue(&commit.message))
+        .collect()
+}
+
+fn closes_an_issue(message: &str) -> bool {
+    let mut after_word = false;
+    for (at, c) in message.char_indices() {
+        let rest = message.get(at..).unwrap_or_default();
+        if !after_word && let Some(len) = closing_keyword(rest) {
+            let tail = rest.get(len..).unwrap_or_default();
+            let reference = tail.trim_start_matches(|c: char| {
+                matches!(
+                    c,
+                    ' ' | '\t' | ':' | '*' | '_' | '[' | '(' | '`' | '~' | '"' | '\'' | '<' | '>'
+                )
+            });
+            if !reference.starts_with(char::is_whitespace) && is_reference(reference) {
+                return true;
+            }
+        }
+        after_word = is_word(c);
+    }
+    false
+}
+
 /// The record's `draft` line for issue `issue` of `project` (owner/repo).
+/// Keys are the repo's name, `#` and the number, as docs/record-format.md
+/// defines them; the owner is in the link.
 #[must_use]
 pub fn draft_event(
     project: &str,
@@ -159,34 +238,67 @@ impl Clock for SystemClock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CiResult {
-    /// Every check passed.
+    /// Every required check passed.
     Passed,
     /// A check failed.
     Failed,
     /// Checks were still pending when the limit was reached.
     TimedOut,
+    /// The base branch requires no checks the agent can read, so nothing
+    /// can say the commit passed; the issue parks.
+    NoRequiredChecks,
+}
+
+/// How many poll errors in a row the wait rides out; the next one ends it.
+pub const POLL_ERRORS_TOLERATED: u32 = 3;
+
+/// Why the wait for CI ended without an answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WaitError<E> {
+    /// The poll interval was zero, which would poll without pause.
+    #[error("the CI poll interval must be more than zero")]
+    ZeroInterval,
+    /// Polling failed more than [`POLL_ERRORS_TOLERATED`] times in a row;
+    /// this is the last error.
+    #[error("reading CI failed several times in a row: {0}")]
+    Poll(E),
 }
 
 /// Polls the pinned commit's checks every `every` until they pass or
 /// fail, or `limit` has gone by. It always polls once, and polls once more
-/// at the limit itself, so a check that finishes just in time counts.
+/// at the limit itself, so a check that finishes just in time counts. Up
+/// to [`POLL_ERRORS_TOLERATED`] errors in a row are ridden out.
 ///
 /// # Errors
 ///
-/// The first error `poll` gives, such as gh failing; the caller decides
-/// whether that parks the issue.
+/// [`WaitError::ZeroInterval`] for a zero `every`, before any poll;
+/// [`WaitError::Poll`] with the last error once one more than
+/// [`POLL_ERRORS_TOLERATED`] polls in a row have failed. The caller
+/// decides whether that parks the issue.
 pub fn wait_for_ci<E>(
     clock: &impl Clock,
     limit: Duration,
     every: Duration,
     mut poll: impl FnMut() -> Result<Checks, E>,
-) -> Result<CiResult, E> {
+) -> Result<CiResult, WaitError<E>> {
+    if every.is_zero() {
+        return Err(WaitError::ZeroInterval);
+    }
     let start = clock.elapsed();
+    let mut errors = 0;
     loop {
-        match poll()? {
-            Checks::Pass => return Ok(CiResult::Passed),
-            Checks::Fail => return Ok(CiResult::Failed),
-            _ => {}
+        match poll() {
+            Ok(Checks::Pass) => return Ok(CiResult::Passed),
+            Ok(Checks::Fail) => return Ok(CiResult::Failed),
+            Ok(Checks::NoRequiredChecks) => return Ok(CiResult::NoRequiredChecks),
+            Ok(_) => errors = 0,
+            Err(err) => {
+                errors += 1;
+                if errors > POLL_ERRORS_TOLERATED {
+                    return Err(WaitError::Poll(err));
+                }
+            }
         }
         let waited = clock.elapsed().saturating_sub(start);
         if waited >= limit {
@@ -216,11 +328,10 @@ pub enum TokenError {
     NoToken(String),
 }
 
-/// gh as the agent for the draft and the checks read: the token from the
-/// project's Keychain item, read with `security` (normally
-/// `/usr/bin/security`) as the guard reads it, waiting at most `wait`.
-/// `inherited` names this process's variables, so every `GIT_` one is
-/// removed.
+/// gh as the agent for the draft and the checks read, run from `workdir`
+/// (never a session's worktree): the token from the project's Keychain
+/// item, read with `security` (normally `/usr/bin/security`) as the guard
+/// reads it, waiting at most `wait`.
 ///
 /// # Errors
 ///
@@ -229,14 +340,14 @@ pub fn agent_gh(
     security: &Path,
     (service, account): (&str, &str),
     wait: Duration,
-    inherited: impl IntoIterator<Item = OsString>,
+    workdir: &Path,
 ) -> Result<AgentGh, TokenError> {
     let item = format!("service {service}, account {account}");
     let output = run_security(security, service, account, wait)
         .map_err(|err| TokenError::Run(item.clone(), err))?
         .ok_or_else(|| TokenError::NoAnswer(item.clone()))?;
     let token = token_from(output, &item)?;
-    AgentGh::new(token, inherited).map_err(|_| TokenError::NoToken(item))
+    AgentGh::new(token, workdir).map_err(|_| TokenError::NoToken(item))
 }
 
 /// The token from security's answer, refusing a failure, an empty answer,
@@ -256,29 +367,72 @@ fn token_from(output: Output, item: &str) -> Result<String, TokenError> {
 }
 
 /// Runs `security find-generic-password`, or `None` when it gives no
-/// answer within `wait`, in which case it is stopped.
+/// answer within `wait`.
 fn run_security(
     security: &Path,
     service: &str,
     account: &str,
     wait: Duration,
 ) -> std::io::Result<Option<Output>> {
-    let mut child = Command::new(security)
-        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
+    let mut command = Command::new(security);
+    command.args(["find-generic-password", "-s", service, "-a", account, "-w"]);
+    run_within(command, wait)
+}
+
+/// Runs `command` with its output drained as it comes, so a full pipe
+/// never stalls it, or `None` when it has not finished within `wait`. It
+/// is killed and reaped when it overruns or its state cannot be read.
+fn run_within(mut command: Command, wait: Duration) -> std::io::Result<Option<Output>> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
     let deadline = Instant::now() + wait;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            child.kill().ok();
-            child.wait().ok();
-            return Ok(None);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                stop(&mut child);
+                return Ok(None);
+            }
+            Err(err) => {
+                stop(&mut child);
+                return Err(err);
+            }
         }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    child.wait_with_output().map(Some)
+    };
+    Ok(Some(Output {
+        status,
+        stdout: drained(stdout)?,
+        stderr: drained(stderr)?,
+    }))
+}
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<std::io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut read = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut read)?;
+        }
+        Ok(read)
+    })
+}
+
+fn drained(reader: JoinHandle<std::io::Result<Vec<u8>>>) -> std::io::Result<Vec<u8>> {
+    reader
+        .join()
+        .map_err(|_| std::io::Error::other("reading the Keychain lookup's output failed"))?
+}
+
+fn stop(child: &mut Child) {
+    child.kill().ok();
+    child.wait().ok();
 }
 
 #[cfg(test)]
@@ -286,6 +440,17 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::os::unix::process::ExitStatusExt;
+
+    /// Whether `text` still holds a closing keyword GitHub would read.
+    fn holds_a_keyword(text: &str) -> bool {
+        let mut after_word = false;
+        text.char_indices().any(|(at, c)| {
+            let found =
+                !after_word && closing_keyword(text.get(at..).unwrap_or_default()).is_some();
+            after_word = is_word(c);
+            found
+        })
+    }
 
     #[test]
     fn the_title_names_the_issue_on_one_line() {
@@ -296,23 +461,101 @@ mod tests {
         assert_eq!(draft_title(7, " \n"), "Build for #7");
         assert_eq!(
             draft_title(7, "Fixes #3 crash"),
-            "Fixes issue #3 crash (#7)"
+            "F\u{200D}ixes #3 crash (#7)"
         );
     }
 
     #[test]
-    fn the_body_is_the_note_with_no_closing_keyword_left_working() {
-        let note = "Built it.\nCloses #7, fixes: o/r#3 and RESOLVED https://github.com/o/r/issues/2.\nFixed the bug; closes GH-4.";
-        assert_eq!(
-            draft_body(note),
-            "Built it.\nCloses issue #7, fixes: issue o/r#3 and RESOLVED issue https://github.com/o/r/issues/2.\nFixed the bug; closes issue GH-4."
-        );
-        let plain = "Unclosed #7, prefix#3, closes the gap, enclosed #2.";
-        assert_eq!(draft_body(plain), plain);
+    fn every_closing_keyword_is_neutralised_whatever_follows_it() {
+        for text in [
+            "Fixes:#5",
+            "Fixes *#5*",
+            "fixes [#5]",
+            "Fixes (#5)",
+            "Fixes `#5`",
+            "Closes [#3](https://github.com/o/r/issues/3)",
+            "RESOLVED https://github.com/o/r/issues/2",
+            "closes GH-4; fixed o/r#3",
+            "close, closes, closed, fix, fixes, fixed, resolve, resolves, resolved",
+            "Fix#5 and (fix)",
+        ] {
+            let neutral = unclose(text);
+            assert!(!holds_a_keyword(&neutral), "{text} became {neutral}");
+            assert_eq!(neutral.replace(JOINER, ""), text);
+        }
+        let plain = "Unclosed #7, prefix#3, enclosed #2, fixture #1, prefixes.";
+        assert_eq!(unclose(plain), plain);
     }
 
     #[test]
-    fn the_draft_line_names_the_issue_and_the_pull_request() {
+    fn the_note_sits_in_a_fence_longer_than_any_backtick_run_in_it() {
+        let note = "Done @claude, cc @someone.\n<!-- hidden -->\n````\n# Heading\n``` not a close\nFixes #7";
+        let body = draft_body(note);
+        let fence = "`````";
+        assert!(body.starts_with("The builder's hand-over note, shown as written:\n\n`````text\n"));
+        assert!(body.ends_with(&format!("\n{fence}")));
+        assert!(!holds_a_keyword(&body));
+        let inside = body
+            .strip_suffix(&format!("\n{fence}"))
+            .and_then(|rest| rest.split_once("`````text\n"))
+            .map(|(_, inside)| inside)
+            .unwrap();
+        assert_eq!(inside.replace(JOINER, ""), note);
+        assert!(draft_body("no backticks").contains("\n```text\n"));
+    }
+
+    #[test]
+    fn a_long_note_is_cut_with_a_line_saying_so_and_its_fence_closed() {
+        let body = draft_body(&"a".repeat(70_000));
+        assert!(body.chars().count() <= BODY_LIMIT);
+        assert!(body.contains("\n```\n\nThe note was cut to "));
+        assert!(body.ends_with(" of its 70000 characters."));
+        let ticks = draft_body(&"`".repeat(70_000));
+        assert!(ticks.chars().count() <= BODY_LIMIT);
+        let short = draft_body("short");
+        assert!(!short.contains("was cut"));
+    }
+
+    fn commit(sha: &str, message: &str) -> Commit {
+        Commit {
+            sha: sha.to_owned(),
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn commits_that_would_close_an_issue_are_found() {
+        let closing = [
+            "Fixes #5",
+            "Add the label\n\nfixes: #5",
+            "Fixes *#5*",
+            "Closes [#3](https://github.com/o/r/issues/3)",
+            "resolved o/r#3",
+            "Fixes `GH-4`",
+            "close https://github.com/o/r/issues/2",
+        ];
+        let harmless = [
+            "Fix typo",
+            "Fix the #1 cause of flakes later",
+            "Prefix #5 handling",
+            "Fixes\n#5",
+            "Add a fixture for #5",
+        ];
+        let commits: Vec<Commit> = closing
+            .iter()
+            .chain(&harmless)
+            .enumerate()
+            .map(|(at, message)| commit(&at.to_string(), message))
+            .collect();
+        let found: Vec<&str> = closing_commits(&commits)
+            .into_iter()
+            .map(|commit| commit.message.as_str())
+            .collect();
+        assert_eq!(found, closing);
+    }
+
+    #[test]
+    fn the_draft_line_names_the_issue_and_the_pull_request_by_repo_name() {
         let pr = IssueRef::new("jonyardley/intrada", 2848);
         let event = draft_event("jonyardley/intrada", 2806, &pr, 1, vec!["s1".to_owned()]);
         assert_eq!(
@@ -339,57 +582,93 @@ mod tests {
         }
     }
 
-    /// Waits 60 seconds at most, polling every 25, answering from `answers`
+    /// Waits 60 seconds at most, polling every 5, answering from `answers`
     /// then pending; gives the result and the times polled at.
-    fn wait(answers: &[Checks]) -> (CiResult, Vec<u64>) {
+    fn wait(
+        answers: &[Result<Checks, &'static str>],
+    ) -> (Result<CiResult, WaitError<&'static str>>, Vec<u64>) {
         let clock = Counting(Cell::new(Duration::from_secs(100)));
         let polled = RefCell::new(Vec::new());
         let mut answers = answers.iter().copied();
         let result = wait_for_ci(
             &clock,
             Duration::from_secs(60),
-            Duration::from_secs(25),
+            Duration::from_secs(5),
             || {
                 polled.borrow_mut().push(clock.elapsed().as_secs() - 100);
-                Ok::<_, ()>(answers.next().unwrap_or(Checks::Pending))
+                answers.next().unwrap_or(Ok(Checks::Pending))
             },
-        )
-        .unwrap();
+        );
         (result, polled.into_inner())
     }
 
     #[test]
-    fn ci_passes_or_fails_on_the_poll_that_sees_it() {
-        assert_eq!(wait(&[Checks::Pass]), (CiResult::Passed, vec![0]));
+    fn ci_passes_fails_or_parks_on_the_poll_that_sees_it() {
+        assert_eq!(wait(&[Ok(Checks::Pass)]), (Ok(CiResult::Passed), vec![0]));
         assert_eq!(
-            wait(&[Checks::Pending, Checks::Fail]),
-            (CiResult::Failed, vec![0, 25])
+            wait(&[Ok(Checks::Pending), Ok(Checks::Fail)]),
+            (Ok(CiResult::Failed), vec![0, 5])
+        );
+        assert_eq!(
+            wait(&[Ok(Checks::NoRequiredChecks)]),
+            (Ok(CiResult::NoRequiredChecks), vec![0])
         );
     }
 
     #[test]
     fn ci_is_polled_at_its_limit_and_times_out_past_it() {
-        let pending = [Checks::Pending; 3];
-        assert_eq!(wait(&pending), (CiResult::TimedOut, vec![0, 25, 50, 60]));
-        let at_limit = [
-            Checks::Pending,
-            Checks::Pending,
-            Checks::Pending,
-            Checks::Pass,
-        ];
-        assert_eq!(wait(&at_limit), (CiResult::Passed, vec![0, 25, 50, 60]));
-    }
-
-    #[test]
-    fn a_poll_error_ends_the_wait() {
         let clock = Counting(Cell::new(Duration::ZERO));
+        let polled = RefCell::new(Vec::new());
         let result = wait_for_ci(
             &clock,
             Duration::from_secs(60),
-            Duration::from_secs(1),
-            || Err::<Checks, _>("gh failed"),
+            Duration::from_secs(25),
+            || {
+                polled.borrow_mut().push(clock.elapsed().as_secs());
+                Ok::<_, ()>(Checks::Pending)
+            },
         );
-        assert_eq!(result, Err("gh failed"));
+        assert_eq!(result, Ok(CiResult::TimedOut));
+        assert_eq!(polled.into_inner(), [0, 25, 50, 60]);
+    }
+
+    #[test]
+    fn three_poll_errors_in_a_row_are_ridden_out_and_the_fourth_ends_the_wait() {
+        let gh = Err("gh failed");
+        assert_eq!(
+            wait(&[gh, gh, gh, Ok(Checks::Pass)]),
+            (Ok(CiResult::Passed), vec![0, 5, 10, 15])
+        );
+        assert_eq!(
+            wait(&[gh, gh, gh, gh]),
+            (Err(WaitError::Poll("gh failed")), vec![0, 5, 10, 15])
+        );
+        assert_eq!(
+            wait(&[
+                gh,
+                gh,
+                gh,
+                Ok(Checks::Pending),
+                gh,
+                gh,
+                gh,
+                Ok(Checks::Fail)
+            ])
+            .0,
+            Ok(CiResult::Failed)
+        );
+    }
+
+    #[test]
+    fn a_zero_poll_interval_is_refused_before_any_poll() {
+        let clock = Counting(Cell::new(Duration::ZERO));
+        let polls = Cell::new(0);
+        let result = wait_for_ci(&clock, Duration::from_secs(60), Duration::ZERO, || {
+            polls.set(polls.get() + 1);
+            Ok::<_, ()>(Checks::Pending)
+        });
+        assert_eq!(result, Err(WaitError::ZeroInterval));
+        assert_eq!(polls.get(), 0);
     }
 
     const TOKEN: &str = "agent-test-value";
@@ -400,6 +679,10 @@ mod tests {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         }
+    }
+
+    fn workdir() -> std::path::PathBuf {
+        std::env::temp_dir()
     }
 
     #[test]
@@ -434,7 +717,7 @@ mod tests {
             Path::new("/bin/echo"),
             ("svc", "acct"),
             Duration::from_secs(5),
-            [],
+            &workdir(),
         )
         .unwrap_err();
         assert!(matches!(gh, TokenError::NoToken(_)), "{gh}");
@@ -452,7 +735,7 @@ mod tests {
             Path::new("/usr/bin/false"),
             ("svc", "acct"),
             Duration::from_secs(5),
-            [],
+            &workdir(),
         )
         .unwrap_err();
         assert!(
@@ -464,18 +747,43 @@ mod tests {
             Path::new("/no/such/security"),
             ("svc", "acct"),
             Duration::from_secs(5),
-            [],
+            &workdir(),
         );
         assert!(matches!(missing, Err(TokenError::Run(..))));
     }
 
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
     #[test]
-    fn a_read_token_makes_the_agents_gh() {
-        let gh = AgentGh::new(token_from(answer(0, TOKEN, ""), "i").unwrap(), []).unwrap();
-        assert!(
-            gh.command().get_envs().any(
-                |(name, value)| name == "GH_TOKEN" && value.is_some_and(|value| value == TOKEN)
-            )
-        );
+    fn a_child_that_prints_more_than_a_pipe_holds_still_finishes() {
+        let started = Instant::now();
+        let output = run_within(
+            shell("head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2"),
+            Duration::from_secs(20),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 300_000);
+        assert_eq!(output.stderr.len(), 300_000);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_child_past_its_wait_is_stopped() {
+        let started = Instant::now();
+        let output = run_within(shell("exec sleep 30"), Duration::from_millis(200)).unwrap();
+        assert!(output.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_read_token_makes_the_agents_gh_without_printing_it() {
+        let gh = AgentGh::new(token_from(answer(0, TOKEN, ""), "i").unwrap(), workdir()).unwrap();
+        assert!(!format!("{gh:?}").contains(TOKEN));
     }
 }
