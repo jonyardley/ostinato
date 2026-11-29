@@ -3440,28 +3440,160 @@ fn a_session_cannot_probe_or_print_launch_settings() -> TestResult {
     Ok(())
 }
 
-/// Lane 15 (#56) replaces this with its real tests.
+/// Runs `osti guard install` on `worktree` with `extra` flags.
+fn install_with(worktree: &Path, extra: &[&str], dir: &Path) -> Result<Output, Box<dyn Error>> {
+    let worktree = worktree.to_string_lossy().into_owned();
+    let mut args = vec!["guard", "install", "--worktree", worktree.as_str()];
+    args.extend_from_slice(extra);
+    osti(&args, "", dir, &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))])
+}
+
 #[test]
-fn install_ready_label_is_not_built_yet() -> TestResult {
+fn install_writes_the_ready_label_and_the_guard_refuses_adding_it() -> TestResult {
     let dir = scratch("ready-label")?;
-    let worktree = dir.to_string_lossy().into_owned();
-    let out = osti(
-        &[
-            "guard",
-            "install",
-            "--worktree",
-            &worktree,
-            "--ready-label",
-            "ready",
-        ],
-        "",
-        &dir,
-        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+    let (clone, _remote) = remote_and_clone(&dir)?;
+    let marker = clone.join(".claude/ostinato-session");
+    for _ in 0..2 {
+        let out = install_with(&clone, &["--ready-label", "queue me"], &dir)?;
+        assert_eq!(
+            code(&out),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&marker)?, "ready_label=queue me\n");
+    // Marked by the file alone, no variable.
+    for command in [
+        "gh issue edit 5 --add-label 'queue me'",
+        "gh issue create -t x -b y --label 'Queue Me'",
+        "gh api repos/o/r/issues/5/labels -f 'labels[]=queue me'",
+        "gh api graphql -f query='mutation { addLabelsToLabelable(input: {labelableId: \"I_1\", labelIds: [\"L_1\"]}) { clientMutationId } }'",
+        "gh issue create -t x -b y -l='queue me'",
+        "gh api repos/o/r/issues/5/labels -if 'labels[]=queue me'",
+        "gh api repos/o/r/issues/5/labels -F 'labels[]={branch}'",
+        "gh issue create -t x -b y --recover f.json",
+        "gh issue edit 5 --add-label 'QUEUE ME'",
+        "gh api repos/o/r/pulls/1/merge -iX PUT",
+        "gh pr new -t x -b y",
+    ] {
+        let out = hook(command, &clone, false)?;
+        assert_eq!(code(&out), Some(2), "{command}");
+    }
+    let out = hook("gh issue edit 5 --add-label 'queue me'", &clone, false)?;
+    assert!(String::from_utf8(out.stderr)?.contains("ready label"));
+    for command in [
+        "gh issue edit 5 --add-label bug",
+        "gh issue list --label 'queue me'",
+        "gh issue comment 5 --body 'queue me'",
+    ] {
+        let out = hook(command, &clone, false)?;
+        assert_eq!(
+            code(&out),
+            Some(0),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_carries_the_ready_label_from_a_marker_above() -> TestResult {
+    let dir = scratch("ready-label-above")?;
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    std::fs::write(
+        dir.join(".claude/ostinato-session"),
+        "ready_label=queue me\n",
     )?;
-    let stderr = String::from_utf8(out.stderr)?;
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("not built yet"), "{stderr}");
-    assert!(!dir.join(".claude").exists(), "the install wrote something");
+    let worktree = dir.join("w");
+    std::fs::create_dir_all(&worktree)?;
+    let out = install_with(&worktree, &["--ready-label", "ready"], &dir)?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join(".claude/ostinato-session"))?,
+        "ready_label=queue me\nready_label=ready\n"
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn without_a_ready_label_adding_labels_is_left_alone() -> TestResult {
+    let dir = scratch("no-ready-label")?;
+    let (clone, _remote) = remote_and_clone(&dir)?;
+    let out = install_with(&clone, &[], &dir)?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let marker = std::fs::read_to_string(clone.join(".claude/ostinato-session"))?;
+    assert!(!marker.contains("ready_label"), "{marker}");
+    let out = hook("gh issue edit 5 --add-label ready", &clone, false)?;
+    assert_eq!(
+        code(&out),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_ready_label_with_a_control_character_is_refused() -> TestResult {
+    let dir = scratch("bad-ready-label")?;
+    let (clone, _remote) = remote_and_clone(&dir)?;
+    for bad in [
+        "",
+        " ",
+        "queue\nme",
+        "queue\rme",
+        "queue\tme",
+        "queue\u{7}me",
+    ] {
+        let out = install_with(&clone, &["--ready-label", bad], &dir)?;
+        assert_eq!(code(&out), Some(2), "{bad:?}");
+        assert!(
+            !clone.join(".claude").exists(),
+            "{bad:?}: the install wrote something"
+        );
+    }
+    // A hand-edited marker with one refuses every command, failing closed.
+    std::fs::create_dir_all(clone.join(".claude"))?;
+    std::fs::write(
+        clone.join(".claude/ostinato-session"),
+        "ready_label=queue\tme\n",
+    )?;
+    let out = hook("ls", &clone, false)?;
+    assert_eq!(code(&out), Some(2));
+    assert!(String::from_utf8(out.stderr)?.contains("ready_label"));
+    // An install with no --ready-label over it fails too, leaving it.
+    let out = install_with(&clone, &["--default-branch", "trunk"], &dir)?;
+    assert_eq!(code(&out), Some(1));
+    assert!(String::from_utf8(out.stderr)?.contains("ready label"));
+    assert_eq!(
+        std::fs::read(clone.join(".claude/ostinato-session"))?,
+        b"ready_label=queue\tme\n"
+    );
+    for bad in [
+        &b"ready_label=queue \xffme\n"[..],
+        b"ready_label=bug,queue me\n",
+    ] {
+        std::fs::write(clone.join(".claude/ostinato-session"), bad)?;
+        let out = hook("ls", &clone, false)?;
+        assert_eq!(code(&out), Some(2), "{bad:?}");
+    }
+    let out = install_with(&clone, &["--ready-label", "bug,queue me"], &dir)?;
+    assert_eq!(code(&out), Some(2));
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

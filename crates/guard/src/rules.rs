@@ -487,8 +487,15 @@ fn arithmetic(command: &str, parsed: &shell::Parsed) -> Option<String> {
 
 /// Decides one Bash command run in `cwd` (the event's working directory,
 /// when it gave one). `branches` are default branches named by the marker,
-/// protected on top of main, master and each remote's own.
-pub fn check(command: &str, cwd: Option<&Path>, branches: &[String], repo: &dyn Repo) -> Verdict {
+/// protected on top of main, master and each remote's own; `labels` are
+/// the ready labels it names, which the session may not add.
+pub fn check(
+    command: &str,
+    cwd: Option<&Path>,
+    branches: &[String],
+    labels: &[String],
+    repo: &dyn Repo,
+) -> Verdict {
     if command.len() > MAX_COMMAND {
         return Some(format!(
             "the command is longer than {} KiB, more than the guard reads. \
@@ -500,7 +507,7 @@ pub fn check(command: &str, cwd: Option<&Path>, branches: &[String], repo: &dyn 
         Ok(parsed) => parsed,
         Err(err) => return Some(format!("could not read the command: {err}.")),
     };
-    let mentions = Mentions::of(command);
+    let mentions = Mentions::of(command, labels);
     if mentions.strict()
         && let Some(what) = parsed.indirect.first()
     {
@@ -551,6 +558,7 @@ pub fn check(command: &str, cwd: Option<&Path>, branches: &[String], repo: &dyn 
         mentions,
         repo,
         branches,
+        labels,
         raw_lower: command.to_ascii_lowercase(),
         depth: 0,
     };
@@ -585,9 +593,13 @@ struct Mentions {
 }
 
 impl Mentions {
-    fn of(command: &str) -> Self {
+    fn of(command: &str, labels: &[String]) -> Self {
         let plain = plain(command);
-        let ready_or_merge = plain.contains("ready") || plain.contains("merge");
+        let ready_or_merge = plain.contains("ready")
+            || plain.contains("merge")
+            || labels
+                .iter()
+                .any(|label| mentions_label(command, &plain, label));
         Self {
             gh_ready_or_merge: has_word(&plain, "gh") && ready_or_merge,
             git_push: has_word(&plain, "git") && plain.contains("push"),
@@ -600,11 +612,20 @@ impl Mentions {
 
     fn topic(self) -> &'static str {
         match (self.gh_ready_or_merge, self.git_push) {
-            (true, true) => "gh with ready or merge, and git push",
-            (true, false) => "gh with ready or merge",
+            (true, true) => "gh with ready, merge or the ready label, and git push",
+            (true, false) => "gh with ready, merge or the ready label",
             _ => "git push",
         }
     }
+}
+
+/// Whether `command` names `label`, as it stands or with quotes and
+/// escapes removed from both, in any case as [`crate::label::same`]
+/// compares names.
+fn mentions_label(command: &str, plain_command: &str, label: &str) -> bool {
+    use crate::label::fold;
+    let label = label.trim();
+    fold(command).contains(&fold(label)) || fold(plain_command).contains(&fold(&plain(label)))
 }
 
 /// Whether `name` stands as a word of its own in `text`: not inside a
@@ -655,6 +676,7 @@ struct Walk<'a> {
     mentions: Mentions,
     repo: &'a dyn Repo,
     branches: &'a [String],
+    labels: &'a [String],
     raw_lower: String,
     /// How many commands run by other commands the walk is inside.
     depth: usize,
@@ -1238,8 +1260,9 @@ impl Walk<'_> {
             {
                 return Some(format!(
                     "gh has the flag {text} before its subcommand, in a command \
-                     that mentions ready or merge, so the guard cannot tell which \
-                     subcommand runs. Put flags after the subcommand."
+                     that mentions {}, so the guard cannot tell which \
+                     subcommand runs. Put flags after the subcommand.",
+                    self.mentions.topic()
                 ));
             }
         }
@@ -1260,6 +1283,9 @@ impl Walk<'_> {
                  or an extension, which can run anything out of the guard's \
                  sight. Spell the gh command out."
             ));
+        }
+        if let Some(reason) = crate::label::gh(&group, sub.as_deref(), args, self.labels) {
+            return Some(reason);
         }
         let mentions_ready_or_merge = || {
             args.iter().any(|w| {
@@ -3029,11 +3055,10 @@ fn setting(flag: &str, word: &Word, setting: &str) -> Result<String, String> {
 /// draft, and `gh config set` may not name a program for gh to run.
 fn gh_more(group: &str, sub: Option<&str>, args: &[Word]) -> Verdict {
     match (group, sub) {
-        ("pr", Some("create")) if !draft(args) => Some(
-            "gh pr create without --draft opens a pull request ready for \
+        ("pr", Some(sub @ ("create" | "new"))) if !draft(args) => Some(format!(
+            "gh pr {sub} without --draft opens a pull request ready for \
              review, which is the owner's call. Add --draft."
-                .to_owned(),
-        ),
+        )),
         ("config", Some("set"))
             if args.iter().any(|w| {
                 matches!(
@@ -3067,7 +3092,9 @@ fn draft(args: &[Word]) -> bool {
             || w.text.strip_prefix('-').is_some_and(|flags| {
                 !flags.starts_with('-')
                     && flags.contains('d')
-                    && flags.chars().all(|c| "dfw".contains(c))
+                    && flags
+                        .chars()
+                        .all(|c| crate::label::CREATE_BOOLS.contains(c))
             })
     });
     on && !off
@@ -3390,7 +3417,7 @@ mod tests {
 
     /// The rules with no branches named by the marker.
     fn check(command: &str, cwd: Option<&Path>, repo: &dyn Repo) -> Verdict {
-        super::check(command, cwd, &[], repo)
+        super::check(command, cwd, &[], &[], repo)
     }
 
     impl Repo for Fake {
@@ -4552,11 +4579,166 @@ mod tests {
             "git push origin feature:trunk",
             "git push origin HEAD:Trunk",
         ] {
-            assert!(super::check(command, Some(&tmp()), &branches, &fake).is_some());
-            assert!(super::check(command, Some(&tmp()), &[], &fake).is_none());
+            assert!(super::check(command, Some(&tmp()), &branches, &[], &fake).is_some());
+            assert!(super::check(command, Some(&tmp()), &[], &[], &fake).is_none());
         }
         let on_trunk = Fake::on("trunk");
-        assert!(super::check("git push", Some(&tmp()), &branches, &on_trunk).is_some());
+        assert!(super::check("git push", Some(&tmp()), &branches, &[], &on_trunk).is_some());
+    }
+
+    #[test]
+    fn the_marker_names_a_ready_label_the_session_may_not_add() {
+        let fake = Fake::on("feature");
+        let labels = vec!["Queue me".to_owned()];
+        let refused =
+            |command: &str| super::check(command, Some(&tmp()), &[], &labels, &fake).is_some();
+        for command in [
+            "gh issue edit 5 --add-label 'queue me'",
+            "gh issue edit 5 --add-label='QUEUE ME'",
+            "gh pr edit 5 --add-label 'bug, queue me'",
+            "gh issue edit 5 --add-label \"$L\"",
+            "gh issue edit \"$N\" --add-label bug",
+            "gh issue edit 5 --\"$F\"=bug",
+            "gh issue edit 5 --add-label\"$X\" --remove-label old",
+            "gh issue edit 5 --\"$X\" 'queue me'",
+            "gh api repos/o/r/issues/1/labels -f\"$X\" -f a=b",
+            "gh api repos/o/r/issues/1/labels --field\"$X\" a=b",
+            "gh issue create -t x -b y --label 'queue me'",
+            "gh issue create -t x -b y --label=bug --label='queue me'",
+            "gh issue new -t x -b y -l 'queue me'",
+            "gh issue create -t x -b y -l'queue me'",
+            "gh issue create -t x -b y -wl 'queue me'",
+            "gh issue create -t x -b y -l\"$L\"",
+            "gh pr create --draft --label 'queue me'",
+            "gh pr create -dl 'queue me'",
+            "gh -R o/r issue edit 5 --add-label 'queue me'",
+            "gh label edit bug --name 'queue me'",
+            "gh label edit bug -n 'queue me'",
+            "gh api repos/o/r/issues/1/labels -f 'labels[]=queue me'",
+            "gh api -X PUT repos/o/r/issues/1/labels -F 'labels[]=Queue Me'",
+            "gh api repos/o/r/issues/1/labels -f 'labels[][name]=queue me'",
+            "gh api repos/o/r/issues/1/labels --field='labels[]=queue me'",
+            "gh api repos/o/r/issues -f title=x -f 'labels[]=queue me'",
+            "gh api -X PATCH repos/o/r/issues/1 -f 'labels[]=queue me'",
+            "gh api repos/o/r/issues/1/labels --input labels.json",
+            "gh api repos/o/r/issues/1/labels -F 'labels[]=@labels.txt'",
+            "gh api repos/o/r/issues/1/labels -f \"labels[]=$L\"",
+            "gh api repos/o/r/issues/1/labels -f \"$K=bug\"",
+            "gh api graphql -f query='mutation { addLabelsToLabelable(input: {labelableId: \"I_1\", labelIds: [\"L_1\"]}) { clientMutationId } }'",
+            "bash -c 'gh issue edit 5 --add-label \"queue me\"'",
+            "eval \"gh issue edit 5 --add-label 'queue me'\"",
+            "X='queue me'; gh issue edit 5 --add-label \"$X\"",
+            // Found by the reviews of #100.
+            "gh issue create -t x -b y -l='queue me'",
+            "gh pr create -d -l='queue me'",
+            "gh issue create -t x -b y -wl='queue me'",
+            "gh label edit bug -n='queue me'",
+            "gh api repos/o/r/issues/1/labels -f='labels[]=queue me'",
+            "gh api repos/o/r/issues/1/labels -F='labels[]=queue me'",
+            "gh api repos/o/r/issues/1/labels --field=\"$X\"",
+            "gh api repos/o/r/issues/1/labels --raw-field=\"$X\"",
+            "gh api repos/o/r/issues/1/labels -f=\"$X\"",
+            "gh api repos/o/r/issues/1/labels -F=\"$X\"",
+            "gh api repos/o/r/issues/1/labels -if 'labels[]=queue me'",
+            "gh api repos/o/r/issues/1 -iX PATCH -f 'labels[]=queue me'",
+            "gh api repos/o/r/issues/1/labels -f {}",
+            "gh api repos/o/r/issues/1/labels -F '{}=queue me'",
+            "gh api repos/o/r/issues/1/labels -f '{x}=queue me'",
+            "gh api repos/o/r/issues/5/labels -F 'labels[]={branch}'",
+            "gh issue edit 5 --add-label",
+            "gh issue edit 5 --add-label {}",
+            "gh issue create -t x -b y --recover f.json",
+            "gh pr new -d --recover=f.json",
+        ] {
+            assert!(refused(command), "{command}");
+        }
+        for command in [
+            "gh issue edit 5 --add-label bug",
+            "gh issue create -t x -b y -l=bug",
+            "gh api repos/o/r/issues/1/labels -if 'labels[]=bug'",
+            "gh issue edit 5 --remove-label 'queue me'",
+            "gh issue edit 5 --body 'add queue me later' --add-label bug",
+            "gh issue list --label 'queue me'",
+            "gh pr list -l 'queue me'",
+            "gh issue create -t x -b \"$BODY\" --label 'queue me later'",
+            "gh issue comment 5 --body 'queue me'",
+            "gh label create 'queue me'",
+            "gh api repos/o/r/issues/1/labels -f 'labels[]=bug'",
+            "gh api -X DELETE 'repos/o/r/issues/1/labels/queue%20me'",
+            "gh api repos/o/r/issues/1/comments -f 'body=queue me'",
+            "gh api repos/o/r/issues -f 'title=queue me' -f body=y",
+            "gh api repos/o/r/issues/1/labels",
+        ] {
+            assert!(!refused(command), "{command}");
+        }
+        assert!(
+            check(
+                "gh issue edit 5 --add-label 'queue me'",
+                Some(&tmp()),
+                &fake
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_label_that_only_case_folds_to_the_ready_label_is_refused() {
+        let fake = Fake::on("feature");
+        let folds = vec!["status".to_owned(), "kanban".to_owned()];
+        for command in [
+            "gh issue edit 5 --add-label '\u{17f}tatus'",
+            "gh issue edit 5 --add-label '\u{212a}anban'",
+            "gh api repos/o/r/issues/1/labels -f 'labels[]=\u{212a}ANBAN'",
+        ] {
+            assert!(
+                super::check(command, Some(&tmp()), &[], &folds, &fake).is_some(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ready_label_turns_strict_reading_on_however_it_is_written() {
+        for (command, label) in [
+            ("gh issue edit 5 --add-label \"don't\"", "don't"),
+            ("gh issue edit 5 --add-label 'it'\\''s'", "it's"),
+            ("gh issue edit 5 --add-label '\u{17f}tatus'", "Status"),
+            ("gh issue edit 5 --add-label '\u{c4}rger'", "\u{e4}rger"),
+        ] {
+            assert!(
+                Mentions::of(command, &[label.to_owned()]).strict(),
+                "{command}"
+            );
+        }
+        assert!(!Mentions::of("gh issue edit 5 --add-label bug", &["status".to_owned()]).strict());
+    }
+
+    #[test]
+    fn gh_api_short_clusters_and_pr_new_are_read_as_gh_reads_them() {
+        let fake = Fake::on("feature");
+        for command in [
+            "gh api repos/o/r/pulls/1/merge -iX PUT",
+            "gh api repos/o/r/pulls/1/merge -iXPUT",
+            "gh api repos/o/r/pulls/1/merge -X=PUT",
+            "gh api graphql -iF query=@m.gql",
+            "gh api graphql -F=query=@m.gql",
+            "gh pr new -t x -b y",
+        ] {
+            assert!(check(command, Some(&tmp()), &fake).is_some(), "{command}");
+            let labels = ["queue me".to_owned()];
+            assert!(
+                super::check(command, Some(&tmp()), &[], &labels, &fake).is_some(),
+                "{command}"
+            );
+        }
+        for command in [
+            "gh pr new -d -t x -b y",
+            "gh pr new -de -t x -b y",
+            "gh api repos/o/r/pulls/1 -i",
+            "gh api graphql -iF query='query { viewer { login } }'",
+        ] {
+            assert!(check(command, Some(&tmp()), &fake).is_none(), "{command}");
+        }
     }
 
     #[test]

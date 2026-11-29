@@ -33,9 +33,6 @@ pub fn run(args: &GuardArgs) -> CmdResult {
             force,
             ready_label,
         }) => {
-            if ready_label.is_some() {
-                return Err("osti guard install --ready-label is not built yet".into());
-            }
             for name in default_branches {
                 ostinato_guard::check_branch_name(name)
                     .map_err(|err| format!("--default-branch {err}"))?;
@@ -48,7 +45,7 @@ pub fn run(args: &GuardArgs) -> CmdResult {
             // The marker is read and its new text built before anything is
             // written, so a marker that cannot be read fails the install
             // with the hook still unwritten.
-            let marker = marker_to_write(worktree, default_branches)?;
+            let marker = marker_to_write(worktree, default_branches, ready_label.as_deref())?;
             let written = ostinato_guard::install(worktree, &osti, &agent)?;
             if let Some((path, bytes)) = marker {
                 write_marker(&path, &bytes)?;
@@ -193,6 +190,7 @@ const PARTIAL: &str = ".ostinato-session.osti-partial";
 fn marker_to_write(
     worktree: &Path,
     names: &[String],
+    label: Option<&str>,
 ) -> Result<Option<(PathBuf, Vec<u8>)>, MarkerError> {
     // Walked from its full path, as the guard walks the session's folder,
     // so a relative or roundabout path finds the same folders above.
@@ -206,7 +204,8 @@ fn marker_to_write(
     let mut bytes = if let Some(bytes) = own {
         bytes
     } else {
-        // Only the branch lines of the marker above are carried over.
+        // Only the branch and ready label lines of the marker above are
+        // carried over.
         let mut seeded = Vec::new();
         if let Some(above) = marker_above(&worktree)? {
             let seed = read_plain(&above, "could not read the marker above")?.unwrap_or_default();
@@ -220,12 +219,22 @@ fn marker_to_write(
                     "names a default branch a new marker line could not hold",
                 )
             })?;
+            let bad = |_| MarkerError::wrong(&above, "names a ready label a marker cannot hold");
+            for above_label in ostinato_guard::marker_ready_labels(&seed).map_err(bad)? {
+                ostinato_guard::add_ready_label(&mut seeded, &above_label).map_err(bad)?;
+            }
         }
         seeded
     };
+    ostinato_guard::marker_ready_labels(&bytes)
+        .map_err(|_| MarkerError::wrong(&marker, "names a ready label a marker cannot hold"))?;
     // The names were checked before anything else; this cannot fail.
-    let added = ostinato_guard::add_default_branches(&mut bytes, names)
+    let mut added = ostinato_guard::add_default_branches(&mut bytes, names)
         .map_err(|_| MarkerError::wrong(&marker, "a --default-branch name is not a branch name"))?;
+    if let Some(label) = label {
+        added |= ostinato_guard::add_ready_label(&mut bytes, label)
+            .map_err(|_| MarkerError::wrong(&marker, "names a ready label a marker cannot hold"))?;
+    }
     if has_own && !added {
         return Ok(None);
     }

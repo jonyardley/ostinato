@@ -9,6 +9,7 @@ mod git;
 mod identity;
 mod install;
 mod json;
+mod label;
 mod launch;
 mod programs;
 mod protect;
@@ -56,12 +57,17 @@ pub const RUN_VAR: &str = "OSTINATO_RUN";
 /// The loop writes it; the guard looks for it in the session's folder and
 /// every folder above, stopping below `$HOME`. It may be empty, or hold
 /// lines of `default_branch=<name>`, each naming one more branch the guard
-/// treats as a default branch.
+/// treats as a default branch, and of `ready_label=<name>`, each naming a
+/// label the session may not add.
 pub const MARKER: &str = ".claude/ostinato-session";
 
 /// The key of the marker line that names one more default branch, as in
 /// `default_branch=trunk`.
 pub const DEFAULT_BRANCH_KEY: &str = "default_branch";
+
+/// The key of the marker line that names the project's ready label, as in
+/// `ready_label=ready`.
+pub const READY_LABEL_KEY: &str = "ready_label";
 
 /// The default branches a marker's bytes name, in order, as the guard
 /// reads them: each `default_branch=<name>` line, spaces around the key and
@@ -129,6 +135,86 @@ pub fn add_default_branches(bytes: &mut Vec<u8>, names: &[String]) -> Result<boo
     Ok(added)
 }
 
+/// A ready label a marker line cannot hold: empty or only whitespace, or
+/// with a comma, a line break, another control character or bytes that are
+/// not UTF-8 in it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{0:?} is not a ready label: it must not be empty or hold a comma, a line break, another control character or text that is not UTF-8"
+)]
+pub struct BadReadyLabel(pub String);
+
+/// Checks that `name` can stand in a `ready_label=<name>` line and be read
+/// back as the same label. Spaces are kept, since GitHub labels hold them.
+/// A comma is refused because gh splits label values on commas.
+///
+/// # Errors
+///
+/// [`BadReadyLabel`] when it cannot.
+pub fn check_ready_label(name: &str) -> Result<(), BadReadyLabel> {
+    if name.trim().is_empty()
+        || name
+            .chars()
+            .any(|c| c.is_control() || c == ',' || c == char::REPLACEMENT_CHARACTER)
+    {
+        return Err(BadReadyLabel(name.to_owned()));
+    }
+    Ok(())
+}
+
+/// The ready labels a marker's bytes name, in order: each
+/// `ready_label=<name>` line, whitespace around the key and the name
+/// ignored, as for a default branch.
+///
+/// # Errors
+///
+/// [`BadReadyLabel`] for the first line whose name [`check_ready_label`]
+/// refuses, so a hand-edited marker fails closed rather than dropping the
+/// rule. A line naming `ready_label` with bytes that are not UTF-8 in it
+/// is refused too.
+pub fn marker_ready_labels(bytes: &[u8]) -> Result<Vec<String>, BadReadyLabel> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut labels = Vec::new();
+    for line in text.lines() {
+        if line.contains(char::REPLACEMENT_CHARACTER) && line.contains(READY_LABEL_KEY) {
+            return Err(BadReadyLabel(line.to_owned()));
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != READY_LABEL_KEY {
+            continue;
+        }
+        let value = value.trim();
+        check_ready_label(value)?;
+        labels.push(value.to_owned());
+    }
+    Ok(labels)
+}
+
+/// Adds a `ready_label=<name>` line to a marker's bytes unless it already
+/// names that label, keeping every byte already there. Returns whether
+/// anything was added.
+///
+/// # Errors
+///
+/// [`BadReadyLabel`] when `name`, or a label the marker already names,
+/// cannot stand in a marker line; `bytes` is then left as it was.
+pub fn add_ready_label(bytes: &mut Vec<u8>, name: &str) -> Result<bool, BadReadyLabel> {
+    check_ready_label(name)?;
+    if marker_ready_labels(bytes)?
+        .iter()
+        .any(|have| label::same(have, name))
+    {
+        return Ok(false);
+    }
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(format!("{READY_LABEL_KEY}={name}\n").as_bytes());
+    Ok(true)
+}
+
 /// The home folder the marker search stops below: `HOME`, when it is set
 /// and not empty.
 #[must_use]
@@ -163,6 +249,12 @@ pub enum GuardError {
     Marker {
         path: PathBuf,
         source: std::io::Error,
+    },
+    /// The marker names a ready label it cannot hold.
+    #[error("the Ostinato marker at {path} has a bad ready_label line: {source}")]
+    MarkerLabel {
+        path: PathBuf,
+        source: BadReadyLabel,
     },
     /// The worktree or its settings file could not be read or written.
     #[error("{path} {why}")]
@@ -242,11 +334,22 @@ fn project_dir() -> Option<PathBuf> {
 }
 
 /// What the session search found: the session, and the default branches
-/// the markers name.
+/// and ready labels the markers name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
     session: Session,
     branches: Vec<String>,
+    labels: Vec<String>,
+}
+
+impl Found {
+    fn other() -> Self {
+        Self {
+            session: Session::Other,
+            branches: Vec::new(),
+            labels: Vec::new(),
+        }
+    }
 }
 
 /// Looks for the marker from each of `dirs` upwards, and reads the branches
@@ -260,13 +363,20 @@ fn detect(run: Option<OsString>, dirs: &[&Path], home: Option<&Path>) -> Result<
             Session::Other
         },
         branches: Vec::new(),
+        labels: Vec::new(),
     };
     for dir in dirs {
         if let Some(marker) = find_marker(dir, home)? {
             found.session = Session::Ostinato;
-            for branch in read_marker(&marker)? {
+            let (branches, labels) = read_marker(&marker)?;
+            for branch in branches {
                 if !found.branches.contains(&branch) {
                     found.branches.push(branch);
+                }
+            }
+            for label in labels {
+                if !found.labels.contains(&label) {
+                    found.labels.push(label);
                 }
             }
         }
@@ -305,15 +415,20 @@ fn find_marker(dir: &Path, home: Option<&Path>) -> Result<Option<PathBuf>, Guard
     Ok(None)
 }
 
-/// The default branches a marker names. An empty marker, or one with
-/// lines the guard does not know, still marks a session; one it cannot
-/// read refuses, since it may name a branch to protect.
-fn read_marker(path: &Path) -> Result<Vec<String>, GuardError> {
+/// The default branches and ready labels a marker names. An empty marker,
+/// or one with lines the guard does not know, still marks a session; one
+/// it cannot read, or with a ready label it cannot hold, refuses, since it
+/// may name a branch or label to protect.
+fn read_marker(path: &Path) -> Result<(Vec<String>, Vec<String>), GuardError> {
     let bytes = std::fs::read(path).map_err(|source| GuardError::Marker {
         path: path.to_path_buf(),
         source,
     })?;
-    Ok(marker_branches(&bytes))
+    let labels = marker_ready_labels(&bytes).map_err(|source| GuardError::MarkerLabel {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok((marker_branches(&bytes), labels))
 }
 
 /// The Claude Code tools that run a shell command given as
@@ -398,17 +513,23 @@ impl Event {
 /// [`GuardError::BadEvent`] when the input is not a `PreToolUse` event.
 pub fn evaluate(hook_input: &str, session: Session) -> Result<Decision, GuardError> {
     let event = Event::parse(hook_input)?;
-    Ok(decide(&event, session, &[], &git::Git))
+    Ok(decide(&event, session, &Found::other(), &git::Git))
 }
 
-fn decide(event: &Event, session: Session, branches: &[String], repo: &dyn git::Repo) -> Decision {
+fn decide(event: &Event, session: Session, found: &Found, repo: &dyn git::Repo) -> Decision {
     if session != Session::Ostinato {
         return Decision::Allow;
     }
     let Some(command) = &event.command else {
         return Decision::Allow;
     };
-    match rules::check(command, event.cwd.as_deref(), branches, repo) {
+    match rules::check(
+        command,
+        event.cwd.as_deref(),
+        &found.branches,
+        &found.labels,
+        repo,
+    ) {
         None => Decision::Allow,
         Some(reason) => Decision::Refuse(reason),
     }
@@ -441,7 +562,7 @@ pub fn run_hook(hook_input: &str, process_cwd: &Path) -> Result<Decision, GuardE
         dirs.push(cwd);
     }
     let found = detect(std::env::var_os(RUN_VAR), &dirs, home_folder().as_deref())?;
-    Ok(decide(&event, found.session, &found.branches, &git::Git))
+    Ok(decide(&event, found.session, &found, &git::Git))
 }
 
 /// Whether the hook input is a `SessionStart` event: a JSON object whose
@@ -722,6 +843,57 @@ mod tests {
             "\"a b\" is not a branch name: it must be one word, with no spaces or \
              line breaks"
         );
+    }
+
+    #[test]
+    fn ready_label_lines_are_read_and_added_as_the_guard_reads_them() {
+        assert_eq!(
+            marker_ready_labels(b"default_branch=trunk\n ready_label = queue me \nother=x\n")
+                .unwrap(),
+            ["queue me"]
+        );
+        for bad in [
+            "ready_label=\n",
+            "ready_label=  \n",
+            "ready_label=a\tb\n",
+            "ready_label=a\rb\n",
+            "ready_label=bug,queue me\n",
+            "ready_label=\"a,b\"\n",
+        ] {
+            assert!(marker_ready_labels(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+        assert!(marker_ready_labels(b"ready_label=queue \xffme\n").is_err());
+        assert!(marker_ready_labels(b"ready_label\xff=queue me\n").is_err());
+        assert_eq!(
+            marker_ready_labels(b"# \xff\nready_label=queue me\t\n").unwrap(),
+            ["queue me"]
+        );
+        assert_eq!(
+            marker_branches(b"default_branch=trunk\t\n"),
+            ["trunk"],
+            "branches and labels drop the same whitespace"
+        );
+        let mut bytes = b"default_branch=trunk".to_vec();
+        assert!(add_ready_label(&mut bytes, "queue me").unwrap());
+        assert!(!add_ready_label(&mut bytes, "Queue Me").unwrap());
+        assert_eq!(bytes, b"default_branch=trunk\nready_label=queue me\n");
+        for bad in ["", " ", "a\nb", "a\u{7}b", "a,b", "a\u{fffd}b"] {
+            assert_eq!(
+                add_ready_label(&mut bytes, bad),
+                Err(BadReadyLabel(bad.to_owned()))
+            );
+        }
+        assert_eq!(bytes, b"default_branch=trunk\nready_label=queue me\n");
+        let root = std::env::temp_dir().join(format!("osti-guard-label-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(root.join(MARKER), "ready_label=queue me\n").unwrap();
+        assert_eq!(detect(None, &[&root], None).unwrap().labels, ["queue me"]);
+        std::fs::write(root.join(MARKER), "ready_label=queue\u{7}me\n").unwrap();
+        assert!(matches!(
+            detect(None, &[&root], None),
+            Err(GuardError::MarkerLabel { .. })
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
