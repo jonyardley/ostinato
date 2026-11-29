@@ -3,3 +3,4 @@
 //! in; docs/loop.md is the design.
 
 pub mod start;
+pub mod trust;

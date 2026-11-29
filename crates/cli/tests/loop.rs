@@ -76,7 +76,7 @@ const ORIGIN: &str = "https://github.com/jonyardley/handwritten-daily-notes.git"
 struct Fakes {
     id: &'static str,
     branch: &'static str,
-    plan: &'static str,
+    plan: String,
     install: &'static str,
     probe: &'static str,
     settings: &'static str,
@@ -87,12 +87,33 @@ impl Default for Fakes {
         Self {
             id: "echo 4242",
             branch: "echo main",
-            plan: "echo PLAN-TEXT-NEVER-PRINTED",
+            plan: issue(PLAN, "jonyardley", "10:00", "jonyardley"),
             install: "exit 0",
             probe: "exit 0",
             settings: r#"printf '%s' '{"sandbox":{}}'"#,
         }
     }
+}
+
+/// A stand-in line printing GitHub's answer for issue 7: written by an
+/// outsider, last edited by `editor` at `edited`, and labelled ready by
+/// `labeller` at 12:00, all on 27 Nov 2026.
+fn issue(body: &str, editor: &str, edited: &str, labeller: &str) -> String {
+    let ready = serde_json::json!({ "name": "ready-to-build" });
+    let answer = serde_json::json!({ "data": { "repository": { "issue": {
+        "body": body,
+        "createdAt": "2026-11-27T09:00:00Z",
+        "lastEditedAt": format!("2026-11-27T{edited}:00Z"),
+        "author": { "login": "outsider" },
+        "editor": { "login": editor },
+        "labels": { "nodes": [ready] },
+        "timelineItems": { "nodes": [{
+            "createdAt": "2026-11-27T12:00:00Z",
+            "actor": { "login": labeller },
+            "label": ready,
+        }] },
+    } } } });
+    format!("printf '%s' '{answer}'")
 }
 
 fn git(dir: &Path, args: &[&str]) -> TestResult {
@@ -155,7 +176,7 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
         &format!(
             "echo \"gh $*\" >> '{d}/calls'\nenv > '{d}/gh-env'\ncase \"$1 $2\" in\n\
              'api users/ostinato-agent') {};;\n'repo view') {};;\n\
-             'issue view') {};;\n*) exit 9;;\nesac",
+             'api graphql') {};;\n*) exit 9;;\nesac",
             fakes.id, fakes.branch, fakes.plan
         ),
     )?;
@@ -319,12 +340,22 @@ fn loop_issue_prepares_the_session_then_stops_at_the_start() -> TestResult {
     let expected = format!(
         "gh api users/ostinato-agent --jq .id\n\
          gh repo view jonyardley/handwritten-daily-notes --json defaultBranchRef --jq .defaultBranchRef.name\n\
-         gh issue view 7 --repo jonyardley/handwritten-daily-notes --json body --jq .body\n\
+         gh api graphql -f query=QUERY -f owner=jonyardley -f name=handwritten-daily-notes -F number=7\n\
          osti guard install --worktree {w} --ready-label ready-to-build\n\
          osti guard probe --worktree {w}\n\
          osti guard sandbox-settings --worktree {w}\n"
     );
-    assert_eq!(run.calls, expected);
+    let calls: Vec<String> = run
+        .calls
+        .lines()
+        .map(|line| match line.split_once(" -f owner=") {
+            Some((query, rest)) if query.starts_with("gh api graphql -f query=query(") => {
+                format!("gh api graphql -f query=QUERY -f owner={rest}\n")
+            }
+            _ => format!("{line}\n"),
+        })
+        .collect();
+    assert_eq!(calls.concat(), expected);
 
     for child in ["install", "probe", "sandbox-settings"] {
         let env = std::fs::read_to_string(world.dir.join(format!("{child}-env")))?;
@@ -591,14 +622,14 @@ fn loop_issue_after_a_failed_probe_leaves_nothing_and_can_run_again() -> TestRes
 #[test]
 fn loop_issue_refuses_an_issue_it_cannot_read_or_with_no_plan() -> TestResult {
     let unread = Fakes {
-        plan: "echo 'not found' >&2; exit 1",
+        plan: "echo 'not found' >&2; exit 1".into(),
         ..Fakes::default()
     };
     let (_w1, run1) = run("issue-unread", &unread)?;
     refused(&run1, "could not read the issue's plan text", "osti guard");
     assert!(!run1.worktree.exists());
     let empty = Fakes {
-        plan: "echo",
+        plan: issue("  ", "jonyardley", "10:00", "jonyardley"),
         ..Fakes::default()
     };
     let (_w2, run2) = run("issue-empty", &empty)?;
@@ -608,5 +639,53 @@ fn loop_issue_refuses_an_issue_it_cannot_read_or_with_no_plan() -> TestResult {
         "osti guard",
     );
     assert!(!run2.worktree.exists());
+    let missing = Fakes {
+        plan: r#"echo '{"data":{"repository":{"issue":null}}}'"#.into(),
+        ..Fakes::default()
+    };
+    let (_w3, run3) = run("issue-missing", &missing)?;
+    refused(&run3, "GitHub's answer has no", "osti guard");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_text_the_owner_has_not_approved() -> TestResult {
+    for (name, editor, edited, labeller, said) in [
+        (
+            "by-outsider",
+            "outsider",
+            "10:00",
+            "jonyardley",
+            "last written by outsider",
+        ),
+        (
+            "after-label",
+            "jonyardley",
+            "13:00",
+            "jonyardley",
+            "edited after the ready-to-build label",
+        ),
+        (
+            "agent-label",
+            "ostinato-agent",
+            "10:00",
+            "ostinato-agent",
+            "last added by ostinato-agent",
+        ),
+    ] {
+        let fakes = Fakes {
+            plan: issue(PLAN, editor, edited, labeller),
+            ..Fakes::default()
+        };
+        let (_world, run) = run(name, &fakes)?;
+        refused(
+            &run,
+            "#7 is not trusted to brief the builder: ",
+            "osti guard",
+        );
+        assert!(run.stderr.contains(said), "{name}: {}", run.stderr);
+        assert!(!run.stderr.contains(PLAN), "{name}: {}", run.stderr);
+        assert!(!run.worktree.exists(), "{name}");
+    }
     Ok(())
 }

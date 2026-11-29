@@ -15,7 +15,9 @@ use ostinato_loop::start::{
     AgentEnv, BriefInput, SandboxValue, Worktree, WorktreeError, agent_env, builder_brief,
     builder_command, clear_handover, sandbox_value,
 };
+use ostinato_loop::trust::{self, Act, IssueFacts};
 use ostinato_project::CheckOptions;
+use serde_json::Value;
 
 use super::CmdResult;
 use crate::{LoopAction, LoopArgs};
@@ -34,6 +36,11 @@ const REPO_VARS: [&str; 4] = [
     "GIT_INDEX_FILE",
     "GIT_COMMON_DIR",
 ];
+
+/// The issue's body, who wrote and last edited it, its labels and the
+/// newest times a label was added, read in one answer so the text checked
+/// is the text briefed.
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body createdAt lastEditedAt author { login } editor { login } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } } } } }";
 
 /// The step part 2 of #64 builds: every step before it has run.
 #[derive(Debug)]
@@ -112,19 +119,7 @@ fn start(issue: u64) -> CmdResult {
         )
         .into());
     }
-    let number = issue.to_string();
-    let view = [
-        "issue",
-        "view",
-        &number,
-        "--repo",
-        &settings.project,
-        "--json",
-        "body",
-        "--jq",
-        ".body",
-    ];
-    let plan = answer(&gh, &view, "the issue's plan text")?;
+    let plan = trusted_plan(&gh, settings, issue)?;
 
     let worktree = Worktree::for_issue(&checkout, &settings.project, issue);
     worktree
@@ -159,6 +154,95 @@ fn start(issue: u64) -> CmdResult {
         brief.chars().count()
     );
     Err(format!("{SessionNotBuilt}; {}", unmake(&worktree)).into())
+}
+
+/// Issue `issue`'s trimmed body, refused unless docs/loop.md's trust
+/// rules hold for it.
+fn trusted_plan(
+    gh: &OsStr,
+    settings: &ostinato_project::Settings,
+    issue: u64,
+) -> Result<String, String> {
+    let (owner, name) = settings
+        .project
+        .split_once('/')
+        .ok_or_else(|| format!("{:?} is not owner/repo", settings.project))?;
+    let read = [
+        "api".to_owned(),
+        "graphql".to_owned(),
+        "-f".to_owned(),
+        format!("query={ISSUE_QUERY}"),
+        "-f".to_owned(),
+        format!("owner={owner}"),
+        "-f".to_owned(),
+        format!("name={name}"),
+        "-F".to_owned(),
+        format!("number={issue}"),
+    ];
+    let read: Vec<&str> = read.iter().map(String::as_str).collect();
+    let json = answer(gh, &read, "the issue's plan text")?;
+    let (plan, facts) =
+        issue_facts(&json).map_err(|why| format!("could not read the issue's plan text: {why}"))?;
+    trust::check(
+        &facts,
+        &settings.owner,
+        &settings.agent,
+        &settings.labels.ready,
+    )
+    .map_err(|why| format!("#{issue} is not trusted to brief the builder: {why}"))?;
+    if plan.is_empty() {
+        return Err("GitHub gave nothing for the issue's plan text".into());
+    }
+    Ok(plan)
+}
+
+/// The trimmed body and the trust facts from GitHub's answer to
+/// `ISSUE_QUERY`, refusing anything missing.
+fn issue_facts(json: &str) -> Result<(String, IssueFacts), String> {
+    let all: Value = serde_json::from_str(json).map_err(|err| err.to_string())?;
+    let issue = all
+        .pointer("/data/repository/issue")
+        .filter(|issue| issue.is_object())
+        .ok_or("GitHub's answer has no issue")?;
+    let text = |v: &Value, path: &str| -> Result<String, String> {
+        v.pointer(path)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("GitHub's answer has no {path}"))
+    };
+    let login = |v: &Value, path: &str| text(v, path).ok();
+    let act = |v: &Value, by: &str| -> Result<Act, String> {
+        Ok(Act {
+            by: login(v, by),
+            at: text(v, "/createdAt")?,
+        })
+    };
+    let nodes = |path: &str| {
+        issue
+            .pointer(path)
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("GitHub's answer has no {path}"))
+    };
+    let edited = match issue.pointer("/lastEditedAt") {
+        Some(Value::Null) => None,
+        _ => Some(Act {
+            by: login(issue, "/editor/login"),
+            at: text(issue, "/lastEditedAt")?,
+        }),
+    };
+    let facts = IssueFacts {
+        written: act(issue, "/author/login")?,
+        edited,
+        labels: nodes("/labels/nodes")?
+            .iter()
+            .map(|n| text(n, "/name"))
+            .collect::<Result<_, _>>()?,
+        labelled: nodes("/timelineItems/nodes")?
+            .iter()
+            .map(|n| Ok((text(n, "/label/name")?, act(n, "/actor/login")?)))
+            .collect::<Result<_, String>>()?,
+    };
+    Ok((text(issue, "/body")?.trim().to_owned(), facts))
 }
 
 /// Refuses a linked worktree, inside which the issue's worktree would nest.
