@@ -6,7 +6,7 @@
 //! The loop's draft pull request and its checks read go through
 //! [`AgentGh`], gh acting as the agent. Errors are returned, never panics.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
@@ -631,19 +631,19 @@ pub fn commit_checks(
 /// The checks on commit `sha` in `repo` through `runner`. The required
 /// check names come from `base`'s rulesets
 /// (`repos/OWNER/REPO/rules/branches/BASE`) and its classic protection,
-/// each with the app it is pinned to; the results from the commit's check
-/// runs and its commit statuses, both pinned to `sha`, so a later push
-/// never changes the answer. A classic protection read that fails, other
-/// than GitHub saying the branch is not protected, is an error, since the
-/// required checks are then unknown.
+/// read from the branch (`repos/OWNER/REPO/branches/BASE`), each with the
+/// app it is pinned to; the results from the commit's check runs and its
+/// commit statuses, both pinned to `sha`, so a later push never changes
+/// the answer. Any read that fails leaves the required checks unknown and
+/// is an error.
 ///
 /// # Errors
 ///
 /// [`GithubError::Invalid`] for a repo that is not owner/repo, a base
 /// that is not a plain branch name, or a sha that is not 40 hex digits;
 /// [`GithubError::Run`] or [`GithubError::Failed`] as for [`comment_with`];
-/// [`GithubError::Answer`] when an answer cannot be read, or holds more
-/// than one page.
+/// [`GithubError::Answer`] when an answer cannot be read, may hold more
+/// than one page, or holds a ruleset rule not judged here.
 pub fn commit_checks_with(
     runner: &impl Runner,
     repo: &str,
@@ -671,21 +671,11 @@ pub fn commit_checks_with(
         &run_for_output(runner, "gh api", &["api", "--method=GET", &rules], "")?,
         &mut required,
     )?;
-    let classic = format!("repos/{repo}/branches/{base}/protection/required_status_checks");
-    let ran = runner
-        .run(&["api", "--method=GET", &classic], "")
-        .map_err(GithubError::Run)?;
-    match ran.failure {
-        None => classic_checks(&ran.stdout, &mut required)?,
-        Some(_) if not_protected(&ran.stdout) => {}
-        Some(status) => {
-            return Err(GithubError::Failed {
-                command: "gh api (the base branch's required checks)".to_owned(),
-                status,
-                stderr: ran.stderr.trim().to_owned(),
-            });
-        }
-    }
+    let branch = format!("repos/{repo}/branches/{base}");
+    classic_checks(
+        &run_for_output(runner, "gh api", &["api", "--method=GET", &branch], "")?,
+        &mut required,
+    )?;
     if required.is_empty() {
         return Ok(Checks::NoRequiredChecks);
     }
@@ -696,37 +686,58 @@ pub fn commit_checks_with(
     judge(&required, &runs, &statuses)
 }
 
-/// Each required check's name, and the apps it is pinned to; none means
-/// any source may report it.
-type Required = BTreeMap<String, BTreeSet<u64>>;
+/// Each required check: its name, and the app it is pinned to, if any. A
+/// name pinned by two sources is two requirements, each met on its own.
+type Required = BTreeSet<(String, Option<u64>)>;
 
 fn require(required: &mut Required, name: &str, app: Option<&Value>) {
-    let apps = required.entry(name.to_owned()).or_default();
-    if let Some(app) = app.and_then(Value::as_u64).filter(|app| *app > 0) {
-        apps.insert(app);
-    }
-}
-
-/// Whether gh's error answer for the classic protection read is GitHub's
-/// 404 saying the branch has no protection. Any other failure, a 403 or a
-/// plain not found included, leaves the required checks unknown.
-fn not_protected(printed: &str) -> bool {
-    serde_json::from_str::<Value>(printed).is_ok_and(|answer| {
-        answer.get("status").and_then(Value::as_str) == Some("404")
-            && answer.get("message").and_then(Value::as_str) == Some("Branch not protected")
-    })
+    let app = app.and_then(Value::as_u64).filter(|app| *app > 0);
+    required.insert((name.to_owned(), app));
 }
 
 fn unreadable(what: &str) -> GithubError {
     GithubError::Answer(format!("the {what} were not in the answer"))
 }
 
+/// Ruleset rules that never hold back a commit whose checks are done.
+const RULES_WITHOUT_CHECKS: [&str; 13] = [
+    "creation",
+    "update",
+    "deletion",
+    "non_fast_forward",
+    "required_linear_history",
+    "required_signatures",
+    "pull_request",
+    "merge_queue",
+    "commit_message_pattern",
+    "commit_author_email_pattern",
+    "committer_email_pattern",
+    "branch_name_pattern",
+    "tag_name_pattern",
+];
+
+/// The rules read asks for 100 a page and its answer has no count, so a
+/// full page may have more behind it. A rule of a kind not judged here,
+/// required workflows among them, leaves the required checks unknown.
 fn ruleset_checks(printed: &str, required: &mut Required) -> Result<(), GithubError> {
     let bad = || unreadable("branch rules");
     let rules: Value = serde_json::from_str(printed).map_err(|_| bad())?;
-    for rule in rules.as_array().ok_or_else(bad)? {
-        if rule.get("type").and_then(Value::as_str) != Some("required_status_checks") {
+    let rules = rules.as_array().ok_or_else(bad)?;
+    if rules.len() >= 100 {
+        return Err(GithubError::Answer(format!(
+            "{} branch rules may be only the first page",
+            rules.len()
+        )));
+    }
+    for rule in rules {
+        let kind = rule.get("type").and_then(Value::as_str).ok_or_else(bad)?;
+        if RULES_WITHOUT_CHECKS.contains(&kind) {
             continue;
+        }
+        if kind != "required_status_checks" {
+            return Err(GithubError::Answer(format!(
+                "the base branch has a {kind} rule, which the checks are not judged against"
+            )));
         }
         let checks = rule
             .pointer("/parameters/required_status_checks")
@@ -743,9 +754,23 @@ fn ruleset_checks(printed: &str, required: &mut Required) -> Result<(), GithubEr
     Ok(())
 }
 
+/// The classic protection's required checks, from the branch read, which
+/// any repo reader may make. A protected branch whose required checks are
+/// missing from the answer leaves them unknown.
 fn classic_checks(printed: &str, required: &mut Required) -> Result<(), GithubError> {
     let bad = || unreadable("required status checks");
-    let answer: Value = serde_json::from_str(printed).map_err(|_| bad())?;
+    let branch: Value = serde_json::from_str(printed).map_err(|_| bad())?;
+    if !branch
+        .get("protected")
+        .and_then(Value::as_bool)
+        .ok_or_else(bad)?
+    {
+        return Ok(());
+    }
+    let answer = branch
+        .pointer("/protection/required_status_checks")
+        .ok_or_else(bad)?;
+    let mut pinned = BTreeSet::new();
     for check in answer
         .get("checks")
         .and_then(Value::as_array)
@@ -757,6 +782,7 @@ fn classic_checks(printed: &str, required: &mut Required) -> Result<(), GithubEr
             .and_then(Value::as_str)
             .ok_or_else(bad)?;
         require(required, name, check.get("app_id"));
+        pinned.insert(name);
     }
     for name in answer
         .get("contexts")
@@ -764,7 +790,7 @@ fn classic_checks(printed: &str, required: &mut Required) -> Result<(), GithubEr
         .ok_or_else(bad)?
     {
         let name = name.as_str().ok_or_else(bad)?;
-        if !required.contains_key(name) {
+        if !pinned.contains(name) {
             require(required, name, None);
         }
     }
@@ -854,13 +880,10 @@ fn judge(required: &Required, runs: &str, statuses: &str) -> Result<Checks, Gith
         return Ok(Checks::Fail);
     }
     let mut pending = false;
-    for (name, apps) in required {
+    for (name, app) in required {
         let results: Vec<Seen> = reports
             .iter()
-            .filter(|report| {
-                report.name == name
-                    && (apps.is_empty() || report.app.is_some_and(|app| apps.contains(&app)))
-            })
+            .filter(|report| report.name == name && (app.is_none() || report.app == *app))
             .map(|report| report.seen)
             .collect();
         if results.is_empty() || results.contains(&Seen::Pending) {
@@ -1183,7 +1206,7 @@ mod tests {
     ) -> Checks {
         let required = required
             .iter()
-            .map(|name| ((*name).to_owned(), BTreeSet::new()))
+            .map(|name| ((*name).to_owned(), None))
             .collect();
         judge(&required, &runs(check_runs), &statuses(commit_statuses)).unwrap()
     }
@@ -1275,7 +1298,15 @@ mod tests {
     }
 
     const RULES: &str = "repos/o/r/rules/branches/main?per_page=100";
-    const CLASSIC: &str = "repos/o/r/branches/main/protection/required_status_checks";
+    const CLASSIC: &str = "repos/o/r/branches/main";
+
+    fn protected(required_status_checks: &str) -> String {
+        format!(
+            r#"{{"name":"main","protected":true,"protection":{{"enabled":true,"required_status_checks":{required_status_checks}}}}}"#
+        )
+    }
+
+    const NOT_PROTECTED: &str = r#"{"name":"main","protected":false}"#;
 
     fn endpoints(gh: &Fake) -> Vec<String> {
         gh.calls()
@@ -1294,11 +1325,12 @@ mod tests {
     }
 
     #[test]
-    fn a_classic_protection_read_that_is_not_not_protected_leaves_the_checks_unknown() {
+    fn a_branch_read_that_fails_leaves_the_checks_unknown() {
         for (status, message) in [
             ("403", "Resource not accessible by integration"),
             ("404", "Not Found"),
             ("404", "Branch not found"),
+            ("404", "Branch not protected"),
             ("500", "Server Error"),
         ] {
             let gh = Fake::answering(move |last| {
@@ -1335,15 +1367,17 @@ mod tests {
         )
         .unwrap();
         classic_checks(
-            r#"{"contexts":["check","pr-body"],"checks":[{"context":"check","app_id":15368},{"context":"pr-body","app_id":null}]}"#,
+            &protected(
+                r#"{"contexts":["check","pr-body"],"checks":[{"context":"check","app_id":15368},{"context":"pr-body","app_id":null}]}"#,
+            ),
             &mut required,
         )
         .unwrap();
         assert_eq!(
             required,
             [
-                ("check".to_owned(), [15368].into()),
-                ("pr-body".to_owned(), BTreeSet::new()),
+                ("check".to_owned(), Some(15368)),
+                ("pr-body".to_owned(), None),
             ]
             .into()
         );
@@ -1374,24 +1408,118 @@ mod tests {
     }
 
     #[test]
+    fn a_name_pinned_to_two_apps_needs_a_success_from_each() {
+        let mut required = Required::new();
+        ruleset_checks(
+            r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"check","integration_id":15368}]}},{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"check","integration_id":777}]}}]"#,
+            &mut required,
+        )
+        .unwrap();
+        classic_checks(
+            &protected(r#"{"contexts":["check"],"checks":[{"context":"check","app_id":999}]}"#),
+            &mut required,
+        )
+        .unwrap();
+        assert_eq!(required.len(), 3);
+        let none = statuses(&[]);
+        let judged = |runs: &str| judge(&required, runs, &none).unwrap();
+        for one in [15368, 777, 999] {
+            assert_eq!(
+                judged(&pinned_runs(&[("check", one)])),
+                Checks::Pending,
+                "{one}"
+            );
+        }
+        assert_eq!(
+            judged(&pinned_runs(&[("check", 15368), ("check", 999)])),
+            Checks::Pending
+        );
+        assert_eq!(
+            judged(&pinned_runs(&[
+                ("check", 15368),
+                ("check", 777),
+                ("check", 999)
+            ])),
+            Checks::Pass
+        );
+    }
+
+    #[test]
+    fn a_ruleset_rule_not_judged_here_or_a_full_page_leaves_the_checks_unknown() {
+        for kind in [
+            "workflows",
+            "code_scanning",
+            "required_deployments",
+            "file_path_restriction",
+        ] {
+            let printed =
+                format!(r#"[{{"type":"deletion"}},{{"type":"{kind}","parameters":{{}}}}]"#);
+            let err = ruleset_checks(&printed, &mut Required::new()).unwrap_err();
+            assert!(matches!(err, GithubError::Answer(_)), "{kind} {err}");
+        }
+        let full =
+            serde_json::json!(vec![serde_json::json!({"type": "deletion"}); 100]).to_string();
+        let err = ruleset_checks(&full, &mut Required::new()).unwrap_err();
+        assert!(matches!(err, GithubError::Answer(_)), "{err}");
+        let short =
+            serde_json::json!(vec![serde_json::json!({"type": "deletion"}); 99]).to_string();
+        ruleset_checks(&short, &mut Required::new()).unwrap();
+        let gh = Fake::answering(|last| {
+            Ok(Ran::printed(if last == RULES {
+                r#"[{"type":"workflows","parameters":{"workflows":[]}}]"#.to_owned()
+            } else {
+                NOT_PROTECTED.to_owned()
+            }))
+        });
+        let err = commit_checks_with(&gh, "o/r", "main", SHA).unwrap_err();
+        assert!(matches!(err, GithubError::Answer(_)), "{err}");
+        assert_eq!(endpoints(&gh), [RULES]);
+    }
+
+    #[test]
+    fn a_protected_branch_without_its_required_checks_in_the_answer_is_an_error() {
+        for printed in [
+            r#"{"name":"main","protected":true}"#,
+            r#"{"name":"main","protected":true,"protection":{"enabled":true}}"#,
+            r#"{"name":"main","protection":{"enabled":false}}"#,
+            &protected(r#"{"enforcement_level":"non_admins","checks":[]}"#),
+        ] {
+            let err = classic_checks(printed, &mut Required::new()).unwrap_err();
+            assert!(matches!(err, GithubError::Answer(_)), "{printed} {err}");
+        }
+    }
+
+    #[test]
     fn no_required_checks_is_its_own_answer_and_reads_no_further() {
         let gh = Fake::answering(|last| {
-            Ok(if last == RULES {
-                Ran::printed("[]")
+            Ok(Ran::printed(if last == RULES {
+                "[]".to_owned()
             } else {
-                gh_error("404", "Branch not protected")
-            })
+                NOT_PROTECTED.to_owned()
+            }))
         });
         assert_eq!(
             commit_checks_with(&gh, "o/r", "main", SHA).unwrap(),
             Checks::NoRequiredChecks
         );
         assert_eq!(endpoints(&gh), [RULES, CLASSIC]);
+        let no_checks = Fake::answering(|last| {
+            Ok(Ran::printed(if last == RULES {
+                "[]".to_owned()
+            } else {
+                protected(r#"{"enforcement_level":"off","contexts":[],"checks":[]}"#)
+            }))
+        });
+        assert_eq!(
+            commit_checks_with(&no_checks, "o/r", "main", SHA).unwrap(),
+            Checks::NoRequiredChecks
+        );
+        assert_eq!(endpoints(&no_checks), [RULES, CLASSIC]);
         let skipped = Fake::answering(|last| {
             Ok(if last == RULES {
                 Ran::printed(rules(&[]))
             } else if last == CLASSIC {
-                gh_error("404", "Branch not protected")
+                Ran::printed(NOT_PROTECTED)
             } else {
                 Ran::printed(runs(&[("check", "completed", Some("skipped"))]))
             })
@@ -1408,7 +1536,9 @@ mod tests {
             Ok(Ran::printed(if last == RULES {
                 rules(&["check"])
             } else if last == CLASSIC {
-                r#"{"strict":false,"contexts":["pr-body"],"checks":[{"context":"pr-body","app_id":null}]}"#.to_owned()
+                protected(
+                    r#"{"enforcement_level":"non_admins","contexts":["pr-body"],"checks":[{"context":"pr-body","app_id":null}]}"#,
+                )
             } else if last.ends_with("/check-runs?per_page=100") {
                 runs(&[("check", "completed", Some("success"))])
             } else {
@@ -1431,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn a_classic_protection_read_that_fails_otherwise_is_an_error() {
+    fn a_branch_read_that_gh_cannot_make_is_an_error() {
         let gh = Fake::answering(|last| {
             Ok(if last == RULES {
                 Ran::printed("[]")
@@ -1468,7 +1598,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_or_partial_answer_is_an_error() {
-        let required: Required = [("check".to_owned(), BTreeSet::new())].into();
+        let required: Required = [("check".to_owned(), None)].into();
         let none = statuses(&[]);
         for printed in [
             "",
