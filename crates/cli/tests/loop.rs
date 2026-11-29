@@ -628,17 +628,25 @@ fn loop_issue_refuses_an_issue_it_cannot_read_or_with_no_plan() -> TestResult {
     let (_w1, run1) = run("issue-unread", &unread)?;
     refused(&run1, "could not read the issue's plan text", "osti guard");
     assert!(!run1.worktree.exists());
-    let empty = Fakes {
-        plan: issue("  ", "jonyardley", "10:00", "jonyardley"),
-        ..Fakes::default()
-    };
-    let (_w2, run2) = run("issue-empty", &empty)?;
-    refused(
-        &run2,
-        "GitHub gave nothing for the issue's plan text",
-        "osti guard",
-    );
-    assert!(!run2.worktree.exists());
+    for (name, plan) in [
+        ("issue-empty", "echo".to_owned()),
+        (
+            "issue-blank",
+            issue("  ", "jonyardley", "10:00", "jonyardley"),
+        ),
+    ] {
+        let empty = Fakes {
+            plan,
+            ..Fakes::default()
+        };
+        let (_w2, run2) = run(name, &empty)?;
+        refused(
+            &run2,
+            "GitHub gave nothing for the issue's plan text",
+            "osti guard",
+        );
+        assert!(!run2.worktree.exists(), "{name}");
+    }
     let missing = Fakes {
         plan: r#"echo '{"data":{"repository":{"issue":null}}}'"#.into(),
         ..Fakes::default()
