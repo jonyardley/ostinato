@@ -118,10 +118,12 @@ pub fn spend_since(lines: &[Line], since: i64) -> Spend {
 /// The spend in the `hours` before `now`, in seconds since 1970, from the
 /// record at `path`, as [`spend_since`] sums it. No record yet is no spend.
 /// A torn last line, which may be a write still under way, is skipped, as
-/// is a line of an event this version does not know. A malformed line, a
-/// line of a newer version or a torn line before the last is skipped and
-/// listed, and makes the spend [`Spend::Unread`] unless it is a JSON object
-/// whose `at` is before the window.
+/// is a line of an event this version does not know. A torn line before the
+/// last is skipped and listed: a write killed part way, which `append`
+/// leaves in the record for good, so it cannot hold the limit. A malformed
+/// line or a line of a newer version is skipped and listed, and makes the
+/// spend [`Spend::Unread`] unless it is a JSON object whose `at` is before
+/// the window.
 ///
 /// # Errors
 ///
@@ -151,7 +153,8 @@ pub fn read_spend(path: &Path, now: i64, hours: u32) -> Result<SpendRead, Record
             }
             Scanned::Skipped { why, text } if newer(&text) => (why, Some(text)),
             Scanned::Torn if number < last => {
-                ("torn, a write that did not finish".to_owned(), None)
+                unread.push((number, "torn, a write that did not finish".to_owned()));
+                continue;
             }
             Scanned::Skipped { .. } | Scanned::Torn => continue,
             Scanned::Invalid { why, text } => (why, text),
@@ -356,13 +359,13 @@ mod tests {
     }
 
     #[test]
-    fn a_torn_line_before_the_last_holds_the_limit_and_is_listed() {
+    fn a_torn_line_before_the_last_is_listed() {
         let torn = format!(
             r#"{{"v":1,"at":"{}","run":"r","event":"attempt_ended","cost_"#,
             format_utc(NOW)
         );
         let read = unread("midtorn", &[torn, costs(1, &[("s1", 2.0)])]);
-        assert!(matches!(read.spend, Spend::Unread { .. }));
+        assert_eq!(read.spend, Spend::Usd(2.0));
         assert_eq!(read.unread.len(), 1);
         assert_eq!(read.unread[0].0, 1);
     }
