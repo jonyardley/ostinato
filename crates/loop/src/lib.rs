@@ -6,6 +6,7 @@ pub mod finish;
 pub mod limits;
 pub mod lines;
 pub mod park;
+pub mod session;
 pub mod spend;
 pub mod start;
 pub mod trust;
