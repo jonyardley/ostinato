@@ -1,4 +1,4 @@
-//! The spend limit, checked before each session: only a priced figure under the limit lets one start.
+//! The spend limit, checked before each session.
 
 use ostinato_record::{RecordError, Spend, SpendRead};
 
@@ -12,6 +12,10 @@ pub enum SpendRefusal {
     Unpriced { item: String, at: String },
     #[error("{what}, and it may hold a cost, so the spend limit counts as reached")]
     Unread { what: String },
+    #[error(
+        "the spend figure is not a number, so osti cannot read it and the spend limit counts as reached"
+    )]
+    NotANumber,
     #[error("osti does not know this kind of spend, so the spend limit counts as reached")]
     Unknown,
     #[error("the run record could not be read ({0}), so the spend limit counts as reached")]
@@ -20,9 +24,10 @@ pub enum SpendRefusal {
 
 /// # Errors
 ///
-/// Why no session may start: the figure is at or past `limit`, or is not a priced figure.
+/// Why no session may start.
 pub fn check_spend(spend: &Spend, limit: f64) -> Result<f64, SpendRefusal> {
     match spend {
+        Spend::Usd(usd) if usd.is_nan() => Err(SpendRefusal::NotANumber),
         Spend::Usd(usd) if *usd < limit => Ok(*usd),
         Spend::Usd(usd) => Err(SpendRefusal::Reached { usd: *usd, limit }),
         Spend::Unpriced { item, at } => Err(SpendRefusal::Unpriced {
@@ -34,11 +39,9 @@ pub fn check_spend(spend: &Spend, limit: f64) -> Result<f64, SpendRefusal> {
     }
 }
 
-/// The gate over what `read_spend` gave; its skipped lines are the caller's to warn of.
-///
 /// # Errors
 ///
-/// As [`check_spend`], or [`SpendRefusal::Record`] when the record could not be read.
+/// As [`check_spend`], or when the record could not be read.
 pub fn spend_gate(read: &Result<SpendRead, RecordError>, limit: f64) -> Result<f64, SpendRefusal> {
     match read {
         Ok(read) => check_spend(&read.spend, limit),
@@ -71,11 +74,10 @@ mod tests {
     }
 
     #[test]
-    fn a_figure_that_is_not_a_number_refuses() {
-        assert!(matches!(
-            check_spend(&Spend::Usd(f64::NAN), 150.0),
-            Err(SpendRefusal::Reached { .. })
-        ));
+    fn a_figure_that_is_not_a_number_refuses_as_unreadable() {
+        let refusal = check_spend(&Spend::Usd(f64::NAN), 150.0).unwrap_err();
+        assert_eq!(refusal, SpendRefusal::NotANumber);
+        assert!(refusal.to_string().contains("cannot read"));
     }
 
     #[test]
@@ -126,6 +128,7 @@ mod tests {
             SpendRefusal::Unread {
                 what: "w".to_owned(),
             },
+            SpendRefusal::NotANumber,
             SpendRefusal::Unknown,
             SpendRefusal::Record("r".to_owned()),
         ] {

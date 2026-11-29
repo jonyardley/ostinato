@@ -1,4 +1,4 @@
-//! The run's limits from `[limits]`, with docs/loop.md's defaults, "Stopping".
+//! The run's limits from `[limits]`, with docs/loop.md's defaults.
 
 use ostinato_project::Limits as Settings;
 
@@ -17,10 +17,19 @@ pub struct Limits {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("limits.{key} is {value}, which is not a positive limit")]
+#[error("limits.{key} is {value}, which is {problem}")]
 pub struct LimitsError {
     pub key: &'static str,
     pub value: String,
+    pub problem: LimitProblem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LimitProblem {
+    #[error("not a positive limit")]
+    NotPositive,
+    #[error("too large")]
+    TooLarge,
 }
 
 impl Default for Limits {
@@ -37,20 +46,25 @@ impl Default for Limits {
 fn whole(key: &'static str, value: Option<i64>, default: u32) -> Result<u32, LimitsError> {
     match value {
         None => Ok(default),
-        Some(given) => u32::try_from(given)
-            .ok()
-            .filter(|limit| *limit > 0)
-            .ok_or_else(|| LimitsError {
+        Some(given) => {
+            let problem = match u32::try_from(given) {
+                Ok(limit) if limit > 0 => return Ok(limit),
+                Err(_) if given > 0 => LimitProblem::TooLarge,
+                Ok(_) | Err(_) => LimitProblem::NotPositive,
+            };
+            Err(LimitsError {
                 key,
                 value: given.to_string(),
-            }),
+                problem,
+            })
+        }
     }
 }
 
 impl Limits {
     /// # Errors
     ///
-    /// The first limit that is not positive, or too large to hold.
+    /// The first limit that is not positive, or too large.
     pub fn from_settings(settings: &Settings) -> Result<Self, LimitsError> {
         let spend_24h_usd = match settings.spend_24h_usd {
             None => DEFAULT_SPEND_24H_USD,
@@ -59,6 +73,11 @@ impl Limits {
                 return Err(LimitsError {
                     key: "spend_24h_usd",
                     value: usd.to_string(),
+                    problem: if usd.is_infinite() && usd > 0.0 {
+                        LimitProblem::TooLarge
+                    } else {
+                        LimitProblem::NotPositive
+                    },
                 });
             }
         };
@@ -97,7 +116,7 @@ impl Limits {
         attempts_started < self.issues_per_run
     }
 
-    /// The `caps` of `run_started`, whose keys differ from `[limits]`: docs/record-format.md.
+    /// The `caps` of `run_started`, whose keys differ from `[limits]`.
     #[must_use]
     pub fn caps(&self) -> Vec<(String, f64)> {
         vec![
@@ -167,6 +186,37 @@ mod tests {
         ] {
             assert_eq!(Limits::from_settings(&given).unwrap_err().key, key);
         }
+    }
+
+    #[test]
+    fn a_limit_too_large_to_hold_says_so() {
+        for (given, key, value) in [
+            (
+                settings(None, None, None, Some(i64::MAX)),
+                "issues_per_run",
+                i64::MAX.to_string(),
+            ),
+            (
+                settings(None, Some(i64::from(u32::MAX) + 1), None, None),
+                "session_hours",
+                (i64::from(u32::MAX) + 1).to_string(),
+            ),
+            (
+                settings(Some(f64::INFINITY), None, None, None),
+                "spend_24h_usd",
+                "inf".to_owned(),
+            ),
+        ] {
+            let error = Limits::from_settings(&given).unwrap_err();
+            assert_eq!(error.problem, LimitProblem::TooLarge, "{key}");
+            assert_eq!(
+                error.to_string(),
+                format!("limits.{key} is {value}, which is too large")
+            );
+        }
+        let negative = Limits::from_settings(&settings(None, None, Some(-5), None)).unwrap_err();
+        assert_eq!(negative.problem, LimitProblem::NotPositive);
+        assert!(negative.to_string().ends_with("not a positive limit"));
     }
 
     #[test]

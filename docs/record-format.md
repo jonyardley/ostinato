@@ -173,18 +173,27 @@ use:
 | `no_process` | the item shows as being worked on, but no process is behind it |
 | `no_worktree` | the worktree for the attempt could not be made |
 | `failed_rounds` | a second review, QA or CI round failed |
-| `usage_limit` | a session hit the plan's usage limit, for a loop that parks the item there. Intrada's loop ends the run instead (see below) |
+| `usage_limit` | a session hit the plan's usage limit, for a loop that parks the item there. Intrada's loop ends the run instead (see below). osti's loop does not yet watch for it |
 | `input_needed` | a session is waiting for input |
 | `sandbox_request` | a session is waiting on a request to go outside its sandbox |
 | `worker_request` | a session is waiting on a request from one of its workers |
 | `dialog_open` | a session is waiting on a dialog left open |
 | `waiting` | a session is waiting on nothing named, or on something the loop does not know |
-| `session_failed` | a session failed with an error |
+| `session_failed` | a session failed with an error, or the clock read earlier than its start |
+| `issues_cap` | the run reached its issues per run limit. Only on `run_ended`, never on `parked` |
 
 A loop that ends the run at a cap or a limit, rather than parking, writes
 no `parked` line for it. It may say why on `run_ended` with an extra field,
 such as `--field stopped=usage_limit`, using the same codes; `reason` itself
 is a field the format names, so `osti write` refuses it there.
+
+osti's loop does both for a session that reaches its silence or wall clock
+limit: it writes `parked` with `silence` or `time_cap`, then
+`attempt_ended` with outcome `stalled` or `capped`, then `run_ended` with
+`stopped=silence` or `stopped=time_cap`. At the spend limit it starts no
+session and writes `run_ended` with `stopped=spend_cap` and no `parked`
+line, and at the issues per run limit `run_ended` with
+`stopped=issues_cap`.
 
 ### attempt_ended
 
