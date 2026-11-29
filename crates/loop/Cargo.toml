@@ -7,6 +7,9 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+ostinato-project.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
