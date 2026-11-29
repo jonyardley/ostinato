@@ -2,6 +2,8 @@
 //! issue, its plan and the project's own part. Lane 3c (#93) replaces it
 //! with the full brief.
 
+use super::worktree::branch_for;
+
 const TEMPLATE: &str = include_str!("builder-brief.md");
 
 /// Where, in the worktree, the builder writes its hand-over note. The
@@ -28,12 +30,14 @@ pub struct BriefInput<'a> {
 #[must_use]
 pub fn builder_brief(input: &BriefInput<'_>) -> String {
     let issue = input.issue.to_string();
+    let branch = branch_for(input.issue);
     let values = [
         ("issue", issue.as_str()),
         ("title", input.title),
         ("plan", input.plan),
         ("brief", input.project_brief),
         ("checks", input.checks),
+        ("branch", branch.as_str()),
         ("handover", HANDOVER_FILE),
     ];
     let mut filled = String::with_capacity(TEMPLATE.len() + input.plan.len());
@@ -81,6 +85,7 @@ mod tests {
             "## Done looks like\n\n- The notes show.",
             "Run just setup first.",
             "`just pre-review`",
+            "`git push origin loop/12`",
             HANDOVER_FILE,
         ] {
             assert!(brief.contains(part), "{part:?} missing from:\n{brief}");

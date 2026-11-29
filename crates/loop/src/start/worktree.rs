@@ -23,6 +23,12 @@ pub enum WorktreeError {
     },
 }
 
+/// The branch issue `issue` is built on.
+#[must_use]
+pub fn branch_for(issue: u64) -> String {
+    format!("loop/{issue}")
+}
+
 /// One issue's worktree, named but not yet made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -47,7 +53,7 @@ impl Worktree {
                 .join(".claude")
                 .join("worktrees")
                 .join(format!("{repo}-{issue}")),
-            branch: format!("loop/{issue}"),
+            branch: branch_for(issue),
         }
     }
 
@@ -101,7 +107,8 @@ mod tests {
             }
         }
         let out = command.output().unwrap();
-        assert!(out.status.success(), "git {args:?}: {out:?}");
+        let none_found = args.first() == Some(&"config") && out.status.code() == Some(1);
+        assert!(out.status.success() || none_found, "git {args:?}: {out:?}");
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
@@ -130,6 +137,10 @@ mod tests {
                 "-m",
                 "start",
             ],
+        );
+        git(
+            &dir,
+            &["remote", "add", "origin", "https://example.com/o/repo.git"],
         );
         git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         dir
@@ -172,13 +183,10 @@ mod tests {
         worktree.make(OsStr::new("git")).unwrap();
         assert_eq!(git(&worktree.path, &["rev-parse", "HEAD"]), main);
         assert_eq!(git(&worktree.path, &["branch", "--show-current"]), "loop/7");
-        let upstream = Command::new("git")
-            .arg("-C")
-            .arg(&worktree.path)
-            .args(["rev-parse", "--abbrev-ref", "loop/7@{upstream}"])
-            .output()
-            .unwrap();
-        assert!(!upstream.status.success(), "loop/7 should track nothing");
+        assert_eq!(
+            git(&worktree.path, &["config", "--get-regexp", "^branch\\."]),
+            ""
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

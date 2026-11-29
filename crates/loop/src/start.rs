@@ -13,4 +13,4 @@ pub use agent::agent_env;
 pub use brief::{BriefInput, HANDOVER_FILE, builder_brief};
 pub use command::{SessionCommand, builder_command};
 pub use sandbox::{SandboxError, sandbox_value};
-pub use worktree::{Worktree, WorktreeError};
+pub use worktree::{Worktree, WorktreeError, branch_for};
