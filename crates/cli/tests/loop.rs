@@ -1,8 +1,15 @@
 //! `osti loop` and `osti loop stop`, through the built osti. Owned by loop
 //! lanes 3a and 3b. Until a lane builds a command, its test here checks it
 //! says it is not built yet; that lane replaces the test with its real ones.
+//!
+//! `osti loop --issue N` runs in a fresh git repo under the system's
+//! temporary folder, with stand-in gh and osti scripts that log each call
+//! to one file and save their environment. Its origin is the project's
+//! GitHub URL, which git rewrites to the repo itself. Every `GIT_` variable
+//! is cleared, and the folder is removed when the test ends.
 
 use std::error::Error;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -36,7 +43,570 @@ fn loop_stop_is_not_built_yet() -> TestResult {
     not_built(&["loop", "stop"])
 }
 
+const TOML: &str = r#"osti = "0.1"
+project = "jonyardley/handwritten-daily-notes"
+owner = "jonyardley"
+agent = "ostinato-agent"
+
+[labels]
+ready = "ready-to-build"
+needs_owner = "needs-owner"
+in_flight = "in-flight"
+
+[plan]
+sections = ["Done looks like"]
+screen_paths = []
+
+[commands]
+checks = "just pre-review"
+
+[agent_token]
+keychain_service = "ostinato-hdn-loop"
+keychain_account = "ostinato-agent"
+"#;
+
+const RISK: &str = "# Risk policy\n\n## Waits for the owner\n\n- secrets\n\n## Large\n\n\
+                    - over 400 lines\n\n## Unsure means wait\n\n- wait\n";
+
+const PLAN: &str = "PLAN-TEXT-NEVER-PRINTED";
+
+const ORIGIN: &str = "https://github.com/jonyardley/handwritten-daily-notes.git";
+
+/// What each stand-in does, as a line of shell.
+struct Fakes {
+    id: &'static str,
+    branch: &'static str,
+    plan: &'static str,
+    install: &'static str,
+    probe: &'static str,
+    settings: &'static str,
+}
+
+impl Default for Fakes {
+    fn default() -> Self {
+        Self {
+            id: "echo 4242",
+            branch: "echo main",
+            plan: "echo PLAN-TEXT-NEVER-PRINTED",
+            install: "exit 0",
+            probe: "exit 0",
+            settings: r#"printf '%s' '{"sandbox":{}}'"#,
+        }
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> TestResult {
+    let mut command = Command::new("git");
+    command.args(args).current_dir(dir).stdin(Stdio::null());
+    clear_git_vars(&mut command);
+    let out = command.output()?;
+    if !out.status.success() {
+        return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
+    }
+    Ok(())
+}
+
+fn has_branch(checkout: &Path) -> bool {
+    git(
+        checkout,
+        &["rev-parse", "--verify", "--quiet", "refs/heads/loop/7"],
+    )
+    .is_ok()
+}
+
+fn clear_git_vars(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+}
+
+fn script(path: &Path, body: &str) -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n"))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// A scratch folder, removed when dropped.
+struct World {
+    dir: PathBuf,
+}
+
+impl World {
+    fn checkout(&self) -> PathBuf {
+        self.dir.join("checkout")
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Writes the stand-ins under `bin`, each logging its call and saving its
+/// environment.
+fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
+    let d = dir.display();
+    script(
+        &dir.join("bin/gh"),
+        &format!(
+            "echo \"gh $*\" >> '{d}/calls'\nenv > '{d}/gh-env'\ncase \"$1 $2\" in\n\
+             'api users/ostinato-agent') {};;\n'repo view') {};;\n\
+             'issue view') {};;\n*) exit 9;;\nesac",
+            fakes.id, fakes.branch, fakes.plan
+        ),
+    )?;
+    script(
+        &dir.join("bin/osti"),
+        &format!(
+            "echo \"osti $*\" >> '{d}/calls'\nenv > '{d}'/\"$2\"-env\ncase \"$2\" in\n\
+             install) {};;\nprobe) {};;\n\
+             sandbox-settings) {};;\n*) exit 9;;\nesac",
+            fakes.install, fakes.probe, fakes.settings
+        ),
+    )
+}
+
+/// A scratch folder holding `checkout`, a repo with `toml` as its project
+/// file whose origin is the project's GitHub URL rewritten to itself, and
+/// the stand-ins under `bin`.
+fn world(name: &str, fakes: &Fakes, toml: &str) -> Result<World, Box<dyn Error>> {
+    let dir = std::env::temp_dir().join(format!("osti-loop-test-{}-{name}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    let checkout = dir.join("checkout");
+    std::fs::create_dir_all(checkout.join("ostinato"))?;
+    std::fs::create_dir_all(dir.join("bin"))?;
+    let world = World {
+        dir: dir.canonicalize()?,
+    };
+    let checkout = world.checkout();
+    for (file, text) in [
+        ("project.toml", toml),
+        ("brief.md", "Be brief.\n"),
+        ("risk.md", RISK),
+    ] {
+        std::fs::write(checkout.join("ostinato").join(file), text)?;
+    }
+    let path = checkout.to_string_lossy().into_owned();
+    git(&checkout, &["init", "--quiet", "-b", "main"])?;
+    git(&checkout, &["add", "--all"])?;
+    git(
+        &checkout,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--quiet",
+            "-m",
+            "test",
+        ],
+    )?;
+    git(&checkout, &["remote", "add", "origin", ORIGIN])?;
+    git(
+        &checkout,
+        &["config", &format!("url.{path}.insteadOf"), ORIGIN],
+    )?;
+    stand_ins(&world.dir, fakes)?;
+    Ok(world)
+}
+
+/// What one `osti loop --issue 7` did.
+struct Run {
+    code: Option<i32>,
+    stderr: String,
+    calls: String,
+    worktree: PathBuf,
+}
+
+/// Runs `osti loop --issue 7` in `cwd` with `world`'s stand-ins and `env`.
+fn run_at(world: &World, cwd: &Path, env: &[(&str, &str)]) -> Result<Run, Box<dyn Error>> {
+    let dir = &world.dir;
+    let _ = std::fs::remove_file(dir.join("calls"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_osti"));
+    clear_git_vars(&mut command);
+    command
+        .args(["loop", "--issue", "7"])
+        .current_dir(cwd)
+        .env("OSTINATO_LOOP_GH", dir.join("bin/gh"))
+        .env("OSTINATO_LOOP_OSTI", dir.join("bin/osti"))
+        .env_remove("OSTINATO_PROJECT")
+        .env_remove("OSTINATO_RUN")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null());
+    let out = command.output()?;
+    Ok(Run {
+        code: out.status.code(),
+        stderr: String::from_utf8(out.stderr)?,
+        calls: std::fs::read_to_string(dir.join("calls")).unwrap_or_default(),
+        worktree: world
+            .checkout()
+            .join(".claude/worktrees/handwritten-daily-notes-7"),
+    })
+}
+
+fn run_in(world: &World, env: &[(&str, &str)]) -> Result<Run, Box<dyn Error>> {
+    run_at(world, &world.checkout(), env)
+}
+
+/// A fresh world for `fakes`, kept so its folder outlives the checks, and
+/// one run in it.
+fn run(name: &str, fakes: &Fakes) -> Result<(World, Run), Box<dyn Error>> {
+    let world = world(name, fakes, TOML)?;
+    let run = run_in(&world, &[])?;
+    Ok((world, run))
+}
+
+/// Checks the run refused with `said` on standard error and never made
+/// the call `never`.
+fn refused(run: &Run, said: &str, never: &str) {
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains(said), "{}", run.stderr);
+    assert!(!run.stderr.contains("ready to start"), "{}", run.stderr);
+    assert!(!run.calls.contains(never), "{}", run.calls);
+}
+
+/// Checks the run reached the stop before the session and removed the
+/// worktree and branch again.
+fn stopped(world: &World, run: &Run) {
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains("not built yet"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("#7 is ready to start: claude in "),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("removed the worktree"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.worktree.exists(), "{}", run.stderr);
+    assert!(!has_branch(&world.checkout()), "{}", run.stderr);
+}
+
+const OWNER_ENV: [(&str, &str); 8] = [
+    ("OSTINATO_AGENT", "none"),
+    ("OSTINATO_GUARD_SECURITY", "/bin/false"),
+    ("GH_TOKEN", "owner-token"),
+    ("GITHUB_TOKEN", "owner-token"),
+    ("GH_ENTERPRISE_TOKEN", "owner-token"),
+    ("GH_HOST", "ghe.example.com"),
+    ("GH_REPO", "someone/else"),
+    ("GIT_AUTHOR_NAME", "Owner"),
+];
+
 #[test]
-fn loop_issue_is_not_built_yet() -> TestResult {
-    not_built(&["loop", "--issue", "64"])
+fn loop_issue_prepares_the_session_then_stops_at_the_start() -> TestResult {
+    let world = world("happy", &Fakes::default(), TOML)?;
+    let run = run_in(&world, &OWNER_ENV)?;
+    stopped(&world, &run);
+    assert!(run.stderr.contains("with a brief of "), "{}", run.stderr);
+    assert!(!run.stderr.contains(PLAN), "{}", run.stderr);
+    assert!(!run.stderr.contains("sandbox"), "{}", run.stderr);
+
+    let w = run.worktree.display();
+    let expected = format!(
+        "gh api users/ostinato-agent --jq .id\n\
+         gh repo view jonyardley/handwritten-daily-notes --json defaultBranchRef --jq .defaultBranchRef.name\n\
+         gh issue view 7 --repo jonyardley/handwritten-daily-notes --json body --jq .body\n\
+         osti guard install --worktree {w} --ready-label ready-to-build\n\
+         osti guard probe --worktree {w}\n\
+         osti guard sandbox-settings --worktree {w}\n"
+    );
+    assert_eq!(run.calls, expected);
+
+    for child in ["install", "probe", "sandbox-settings"] {
+        let env = std::fs::read_to_string(world.dir.join(format!("{child}-env")))?;
+        for line in [
+            "OSTINATO_AGENT_EMAIL=4242+ostinato-agent@users.noreply.github.com",
+            "OSTINATO_AGENT_NAME=ostinato-agent",
+            "OSTINATO_AGENT_KEYCHAIN_SERVICE=ostinato-hdn-loop",
+            "OSTINATO_AGENT_KEYCHAIN_ACCOUNT=ostinato-agent",
+        ] {
+            assert!(env.lines().any(|l| l == line), "{child}: {line} missing");
+        }
+        for name in [
+            "OSTINATO_AGENT=",
+            "OSTINATO_GUARD_SECURITY=",
+            "GH_TOKEN=",
+            "GITHUB_TOKEN=",
+            "GH_ENTERPRISE_TOKEN=",
+            "GH_HOST=",
+            "GH_REPO=",
+            "GIT_",
+        ] {
+            assert!(
+                !env.lines().any(|l| l.starts_with(name)),
+                "{child} has {name}"
+            );
+        }
+    }
+    let gh = std::fs::read_to_string(world.dir.join("gh-env"))?;
+    for name in ["GH_HOST=", "GH_REPO="] {
+        assert!(!gh.lines().any(|l| l.starts_with(name)), "gh has {name}");
+    }
+
+    let again = run_in(&world, &[])?;
+    stopped(&world, &again);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_a_repository_variable_in_its_environment() -> TestResult {
+    let world = world("git-dir", &Fakes::default(), TOML)?;
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        let run = run_in(&world, &[(name, "/elsewhere")])?;
+        refused(&run, &format!("{name} is set"), "gh");
+        assert!(run.calls.is_empty(), "{name}: {}", run.calls);
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_a_linked_worktree() -> TestResult {
+    let world = world("linked", &Fakes::default(), TOML)?;
+    let linked = world.dir.join("linked");
+    git(
+        &world.checkout(),
+        &["worktree", "add", "--quiet", &linked.to_string_lossy()],
+    )?;
+    let run = run_at(&world, &linked, &[])?;
+    refused(&run, "is a linked worktree", "gh");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_an_origin_that_is_not_the_project() -> TestResult {
+    let world = world("origin", &Fakes::default(), TOML)?;
+    git(
+        &world.checkout(),
+        &[
+            "config",
+            "remote.origin.url",
+            "https://github.com/someone/else.git",
+        ],
+    )?;
+    git(
+        &world.checkout(),
+        &[
+            "config",
+            &format!("url.{}.insteadOf", world.checkout().display()),
+            "https://github.com/someone/else.git",
+        ],
+    )?;
+    let run = run_in(&world, &[])?;
+    refused(
+        &run,
+        "not github.com/jonyardley/handwritten-daily-notes",
+        "gh",
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_an_agent_that_is_not_a_login() -> TestResult {
+    let toml = TOML.replace("agent = \"ostinato-agent\"", "agent = \"../repos/x/hooks\"");
+    let world = world("bad-agent", &Fakes::default(), &toml)?;
+    let run = run_in(&world, &[])?;
+    refused(&run, "is not a GitHub login", "gh");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_a_project_that_fails_its_check() -> TestResult {
+    let world = world("bad-project", &Fakes::default(), "osti = \"0.1\"\n")?;
+    let run = run_in(&world, &[])?;
+    refused(&run, "ostinato/project.toml", "gh");
+    assert!(!run.worktree.exists());
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_when_the_agent_id_lookup_fails() -> TestResult {
+    for (name, id, said) in [
+        ("id-fails", "echo 'HTTP 404' >&2; exit 1", "HTTP 404"),
+        ("id-null", "echo null", "\"null\" as the id"),
+        ("id-empty", "true", "GitHub gave nothing for the agent's id"),
+    ] {
+        let (_world, run) = run(
+            name,
+            &Fakes {
+                id,
+                ..Fakes::default()
+            },
+        )?;
+        refused(&run, said, "osti guard");
+        assert!(!run.worktree.exists(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_a_default_branch_other_than_main() -> TestResult {
+    let (_world, run) = run(
+        "trunk",
+        &Fakes {
+            branch: "echo trunk",
+            ..Fakes::default()
+        },
+    )?;
+    refused(&run, "default branch is \"trunk\"", "osti guard");
+    assert!(!run.worktree.exists());
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_when_the_worktree_or_branch_is_there() -> TestResult {
+    let world1 = world("folder-there", &Fakes::default(), TOML)?;
+    std::fs::create_dir_all(
+        world1
+            .checkout()
+            .join(".claude/worktrees/handwritten-daily-notes-7"),
+    )?;
+    refused(
+        &run_in(&world1, &[])?,
+        "left by an earlier attempt at #7",
+        "osti guard",
+    );
+
+    let world2 = world("branch-there", &Fakes::default(), TOML)?;
+    git(&world2.checkout(), &["branch", "loop/7"])?;
+    let run = run_in(&world2, &[])?;
+    refused(&run, "left by an earlier attempt at #7", "osti guard");
+    assert!(run.stderr.contains("remove the worktree"), "{}", run.stderr);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_when_a_guard_step_fails() -> TestResult {
+    let fail = "echo 'it broke' >&2; exit 1";
+    let cases = [
+        (
+            "install",
+            Fakes {
+                install: fail,
+                ..Fakes::default()
+            },
+            "osti guard install failed",
+            "guard probe",
+        ),
+        (
+            "probe",
+            Fakes {
+                probe: fail,
+                ..Fakes::default()
+            },
+            "osti guard probe failed",
+            "sandbox-settings",
+        ),
+        (
+            "settings-fail",
+            Fakes {
+                settings: fail,
+                ..Fakes::default()
+            },
+            "sandbox-settings failed",
+            "gh pr",
+        ),
+        (
+            "settings-empty",
+            Fakes {
+                settings: "true",
+                ..Fakes::default()
+            },
+            "printed nothing",
+            "gh pr",
+        ),
+        (
+            "settings-array",
+            Fakes {
+                settings: "echo '[]'",
+                ..Fakes::default()
+            },
+            "JSON array",
+            "gh pr",
+        ),
+        (
+            "settings-scalar",
+            Fakes {
+                settings: "echo '\"x\"'",
+                ..Fakes::default()
+            },
+            "single JSON value",
+            "gh pr",
+        ),
+    ];
+    for (name, fakes, said, never) in cases {
+        let world = world(name, &fakes, TOML)?;
+        let run = run_in(&world, &[])?;
+        refused(&run, said, never);
+        assert!(
+            run.stderr.contains("removed the worktree"),
+            "{name}: {}",
+            run.stderr
+        );
+        assert!(!run.worktree.exists(), "{name}");
+        assert!(!has_branch(&world.checkout()), "{name}");
+        if name == "install" || name == "probe" {
+            assert!(run.stderr.contains("it broke"), "{name}: {}", run.stderr);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_after_a_failed_probe_leaves_nothing_and_can_run_again() -> TestResult {
+    let fakes = Fakes {
+        probe: "exit 1",
+        ..Fakes::default()
+    };
+    let world = world("probe-again", &fakes, TOML)?;
+    let run = run_in(&world, &[])?;
+    refused(&run, "osti guard probe failed", "sandbox-settings");
+    assert!(!run.worktree.exists());
+    assert!(!has_branch(&world.checkout()));
+
+    stand_ins(&world.dir, &Fakes::default())?;
+    let again = run_in(&world, &[])?;
+    stopped(&world, &again);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_an_issue_it_cannot_read_or_with_no_plan() -> TestResult {
+    let unread = Fakes {
+        plan: "echo 'not found' >&2; exit 1",
+        ..Fakes::default()
+    };
+    let (_w1, run1) = run("issue-unread", &unread)?;
+    refused(&run1, "could not read the issue's plan text", "osti guard");
+    assert!(!run1.worktree.exists());
+    let empty = Fakes {
+        plan: "echo",
+        ..Fakes::default()
+    };
+    let (_w2, run2) = run("issue-empty", &empty)?;
+    refused(
+        &run2,
+        "GitHub gave nothing for the issue's plan text",
+        "osti guard",
+    );
+    assert!(!run2.worktree.exists());
+    Ok(())
 }
