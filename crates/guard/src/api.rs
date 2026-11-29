@@ -204,12 +204,65 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Decides one `gh api` call for a session whose marker names `labels`:
+/// a write that sets an issue's labels, or a pull request's through its
+/// issue, may not name one, nor hide which it names (docs/guards.md, "The
+/// ready label").
+pub fn adds_label(args: &[Word], labels: &[String]) -> Option<String> {
+    let call = ApiCall::read(args);
+    if !call.writes() {
+        return None;
+    }
+    let path = normalise(&call.endpoint);
+    let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+    let issue_write = match segments.as_slice() {
+        ["repos", _, _, "issues"] | ["repos", _, _, "issues", _, "labels"] => true,
+        ["repos", _, _, "issues", number] => *number != "comments",
+        _ => false,
+    };
+    if !issue_write {
+        return None;
+    }
+    let to = path.join("/");
+    if call.input {
+        return Some(format!(
+            "this gh api write to {to} reads its body from a file or standard \
+             input, so the guard cannot tell whether it adds the project's \
+             ready label. Pass the fields with -f."
+        ));
+    }
+    for (field, computed) in call.fields.iter().zip(&call.computed) {
+        let (key, value) = field.split_once('=').unwrap_or((field, ""));
+        let names_labels = key.starts_with("labels");
+        if *computed == Some(true)
+            || (names_labels && (computed.is_some() || value.starts_with('@')))
+        {
+            return Some(format!(
+                "a field of this gh api write to {to} is built from a \
+                 variable, a substitution or a file, so the guard cannot tell \
+                 whether it adds the project's ready label. Write it out."
+            ));
+        }
+        if names_labels && labels.iter().any(|label| crate::label::same(label, value)) {
+            return Some(format!(
+                "this gh api write to {to} would add the project's ready \
+                 label, which queues work for the loop, and that is the \
+                 owner's call. Leave the label to the owner."
+            ));
+        }
+    }
+    None
+}
+
 /// The parts of a `gh api` call the rules look at.
 struct ApiCall {
     endpoint: String,
     /// The method in upper case; `?` when it is built from a variable.
     method: Option<String>,
     fields: Vec<String>,
+    /// For each field, whether a computed part stands in it: `None` for
+    /// none, `Some(true)` when its name is built too.
+    computed: Vec<Option<bool>>,
     input: bool,
     /// A word built from a variable that is not the value of a field or
     /// another option: the endpoint, or a word that could split into
@@ -223,6 +276,7 @@ impl ApiCall {
             endpoint: String::new(),
             method: None,
             fields: Vec::new(),
+            computed: Vec::new(),
             input: false,
             loose_dynamic: None,
         };
@@ -245,6 +299,8 @@ impl ApiCall {
                 "-f" | "-F" | "--field" | "--raw-field" => {
                     if let Some(value) = words.next() {
                         call.fields.push(value.text.to_ascii_lowercase());
+                        call.computed
+                            .push(value.dynamic.then(|| value.name_built()));
                     }
                 }
                 "--input" => {
@@ -274,10 +330,12 @@ impl ApiCall {
                 {
                     let value = text.split_once('=').map_or("", |(_, v)| v);
                     call.fields.push(value.to_ascii_lowercase());
+                    call.computed.push(word.dynamic.then(|| word.name_built()));
                 }
                 _ if (text.starts_with("-f") || text.starts_with("-F")) && text.len() > 2 => {
                     call.fields
                         .push(text.get(2..).unwrap_or_default().to_ascii_lowercase());
+                    call.computed.push(word.dynamic.then(|| word.name_built()));
                 }
                 _ if text.starts_with('-') => {
                     if word.dynamic && call.loose_dynamic.is_none() {

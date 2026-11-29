@@ -410,11 +410,12 @@ fn parse_field(text: &str) -> Result<(String, String), String> {
     Ok((key.to_owned(), value.to_owned()))
 }
 
-/// Reads `--ready-label`: any text but none.
+/// Reads `--ready-label`: text a marker line can hold, spaces allowed.
 fn parse_ready_label(text: &str) -> Result<String, String> {
     if text.is_empty() {
         return Err("the ready label is empty".to_owned());
     }
+    ostinato_guard::check_ready_label(text).map_err(|err| err.to_string())?;
     Ok(text.to_owned())
 }
 

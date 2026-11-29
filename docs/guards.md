@@ -201,8 +201,11 @@ In order:
    names one more branch the push rule protects, on top of `main`,
    `master` and each remote's own. This is for a project whose default is
    not main, so its protection does not rest only on the remote's record
-   in the worktree. Lines the guard does not know are ignored; a marker it
-   cannot read refuses every command.
+   in the worktree. It may also hold `ready_label=<name>` lines, each a
+   label the session may not add (below, "The ready label"). Lines the
+   guard does not know are ignored; a marker it cannot read, or with a
+   `ready_label` line that is empty or holds a control character,
+   refuses every command.
 4. Outside an Ostinato session, every well formed event is allowed, and
    the command is not read at all.
 5. In one, other tools are allowed, and a Bash command is read by a small
@@ -719,6 +722,44 @@ install`, `make -C "$D" install`, and, on a line that does not mention
 the rules, `[[ -n "$X" ]]` and `for ((i=0; i<3; i++))`.
 crates/guard/src/rules.rs has the full lists as tests.
 
+### The ready label
+
+The project's ready label tells the loop to take an issue, so a session
+that could add it could queue work for itself. With a `ready_label` line
+in the marker, these are refused when they name that label, compared as
+GitHub compares labels (any case, spaces around it aside, each name of a
+comma list):
+
+- `gh issue edit` and `gh pr edit` with `--add-label NAME` or
+  `--add-label=NAME`.
+- `gh issue create` (or `new`) and `gh pr create` with `--label`,
+  `--label=`, `-l NAME`, `-lNAME`, or `-l` after flags that take no value
+  in one word, such as `-wl NAME`.
+- `gh label edit OTHER --name NAME` or `-n NAME`, which would rename a
+  label onto it.
+- `gh api` writes to `issues`, `issues/<n>` or `issues/<n>/labels` with a
+  `labels...` field naming it (`labels[]=NAME`, `labels[][name]=NAME`),
+  with any of `-f`, `-F`, `--field`, `--raw-field`.
+- GraphQL label mutations, such as `addLabelsToLabelable`, since every
+  mutation is refused already.
+
+Where the guard cannot see the name, it refuses: a label value, a flag
+or a loose word of those gh commands built from a variable or a
+substitution (so `gh issue edit "$N"` is refused there too; write the
+number out), and a `gh api` write to those endpoints with `--input`, a
+`labels` field read from a file with `-F labels[]=@file`, or a field
+built from a variable. A command that mentions gh and the label's name
+is read as strictly as one that mentions gh with ready or merge, so
+`eval`, `bash -c`, substitutions and the rest are refused on it.
+
+Allowed: other labels, `--remove-label NAME`, `gh issue list --label
+NAME`, a body or title holding the name, `gh label create NAME`, and a
+DELETE of `issues/<n>/labels/NAME`. Not covered: `gh issue create
+--template` or `--recover`, whose template or saved input may carry
+labels the guard cannot see, and an issue form or workflow in the
+repository that adds the label, which runs on GitHub, out of the
+guard's sight.
+
 ## Installing it
 
     osti guard install --worktree PATH
@@ -840,6 +881,16 @@ A project that runs Ostinato sessions should ignore both too. The install
 also adds `.ostinato/` and `.claude/ostinato-session` to the repository's
 git exclude, each once, so `git add -A` cannot commit the outbox or the
 marker even where a project does not ignore them.
+
+    osti guard install --worktree PATH --ready-label NAME
+
+also adds a `ready_label=NAME` line to the worktree's marker, unless it
+names that label already, so the guard refuses the session adding it
+(above, "The ready label"). The name may hold spaces, as GitHub labels
+do, but not a control character, since the marker is read line by line;
+`osti` refuses one before anything is written. Like `default_branch`
+lines, `ready_label` lines in a marker above are carried into a new
+marker, and one there that a line could not hold fails the install.
 
 The install must also be told who the sessions act as on GitHub, or told
 on purpose that there is no agent account; with neither, it writes nothing
