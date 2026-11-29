@@ -102,7 +102,7 @@ fn unclose(text: &str) -> String {
 }
 
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// The length of the closing keyword `text` starts with, when it is a
@@ -145,8 +145,8 @@ pub struct Commit {
     pub message: String,
 }
 
-/// The commits whose messages hold a closing keyword followed, on the same
-/// line and past any spaces or markup, by an issue reference. A squash
+/// The commits whose messages hold a closing keyword followed, past any
+/// spaces, line breaks or markup, by an issue reference. A squash
 /// merge copies them into the merged commit, which would close the issue,
 /// so the loop parks before opening the draft when any are found.
 #[must_use]
@@ -164,12 +164,13 @@ fn closes_an_issue(message: &str) -> bool {
         if !after_word && let Some(len) = closing_keyword(rest) {
             let tail = rest.get(len..).unwrap_or_default();
             let reference = tail.trim_start_matches(|c: char| {
-                matches!(
-                    c,
-                    ' ' | '\t' | ':' | '*' | '_' | '[' | '(' | '`' | '~' | '"' | '\'' | '<' | '>'
-                )
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ':' | '*' | '_' | '[' | '(' | '`' | '~' | '"' | '\'' | '<' | '>'
+                    )
             });
-            if !reference.starts_with(char::is_whitespace) && is_reference(reference) {
+            if is_reference(reference) {
                 return true;
             }
         }
@@ -478,6 +479,8 @@ mod tests {
             "closes GH-4; fixed o/r#3",
             "close, closes, closed, fix, fixes, fixed, resolve, resolves, resolved",
             "Fix#5 and (fix)",
+            "Fixes\n#5",
+            "\u{e9}fixes #3",
         ] {
             let neutral = unclose(text);
             assert!(!holds_a_keyword(&neutral), "{text} became {neutral}");
@@ -533,12 +536,15 @@ mod tests {
             "resolved o/r#3",
             "Fixes `GH-4`",
             "close https://github.com/o/r/issues/2",
+            "Fixes\n#5",
+            "Fixes\n\n  #5",
+            "\u{e9}fixes #3",
         ];
         let harmless = [
             "Fix typo",
             "Fix the #1 cause of flakes later",
             "Prefix #5 handling",
-            "Fixes\n#5",
+            "Fixes\nthe flaky test, see #5",
             "Add a fixture for #5",
         ];
         let commits: Vec<Commit> = closing
