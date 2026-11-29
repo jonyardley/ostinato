@@ -201,8 +201,12 @@ In order:
    names one more branch the push rule protects, on top of `main`,
    `master` and each remote's own. This is for a project whose default is
    not main, so its protection does not rest only on the remote's record
-   in the worktree. Lines the guard does not know are ignored; a marker it
-   cannot read refuses every command.
+   in the worktree. It may also hold `ready_label=<name>` lines, each a
+   label the session may not add (below, "The ready label"). Lines the
+   guard does not know are ignored; a marker it cannot read, or with a
+   `ready_label` line that is empty or holds a comma, a control
+   character or bytes that are not UTF-8, refuses every command.
+   Whitespace around a line's key and name is ignored, for both keys.
 4. Outside an Ostinato session, every well formed event is allowed, and
    the command is not read at all.
 5. In one, other tools are allowed, and a Bash command is read by a small
@@ -242,8 +246,11 @@ Marking ready, merging and pushing to a default branch:
   is read as GitHub reads it before it is matched: host dropped, percent
   escapes decoded, lower case, query cut off, and empty, `.` and `..`
   segments resolved, so `pulls/1//merge`, `pulls/1/./merge` and
-  `%6Derge` count. An endpoint, method or loose word built from a
-  variable or a substitution is refused; a field's value may be.
+  `%6Derge` count. Flags are read as gh reads them: `-X=PUT`, `-XPUT`
+  and a cluster ending in a flag that takes a value, such as `-iX PUT`
+  or `-iF query=@file`, all count. An endpoint, method or loose word
+  built from a variable or a substitution is refused; a field's value
+  may be.
 - GraphQL through `gh api` may read but not mutate: any query holding
   `mutation` is refused, and so is one from a file, standard input or a
   variable, since it cannot be read.
@@ -414,8 +421,9 @@ review, whatever the program is:
   bash's `${x@P}`, the `glob_subst` and `prompt_subst` options in any
   spelling (`setopt`, `unsetopt no...`, `set -o`), and `emulate sh`,
   `ksh`, `bash` or `csh`, which turn `glob_subst` on.
-- `gh pr create` without `--draft` (or `-d`), or with `--draft=false`:
-  the pull request would open ready for review.
+- `gh pr create`, or its alias `gh pr new`, without `--draft` (or
+  `-d`), or with `--draft=false`: the pull request would open ready for
+  review.
 
 A leading `rtk`, or `rtk proxy`, is read through: the owner's hook
 rewrites many commands to that form and rtk runs the rest as it stands,
@@ -719,6 +727,54 @@ install`, `make -C "$D" install`, and, on a line that does not mention
 the rules, `[[ -n "$X" ]]` and `for ((i=0; i<3; i++))`.
 crates/guard/src/rules.rs has the full lists as tests.
 
+### The ready label
+
+The project's ready label tells the loop to take an issue, so a session
+that could add it could queue work for itself. With a `ready_label` line
+in the marker, these are refused when they name that label, compared as
+GitHub compares labels (any case, spaces around it aside, each name of a
+comma list). Case is compared failing closed: a name that matches only
+once a character such as the long s or the Kelvin sign is folded to its
+ASCII letter counts as the label, since gh may compare with Go's
+`EqualFold`.
+
+- `gh issue edit` and `gh pr edit` with `--add-label NAME` or
+  `--add-label=NAME`.
+- `gh issue create` (or `new`) and `gh pr create` (or `new`) with
+  `--label`, `--label=`, `-l NAME`, `-lNAME`, `-l=NAME`, or `-l` after
+  flags that take no value in one word, such as `-wl NAME`.
+- `gh label edit OTHER --name NAME`, `-n NAME` or `-n=NAME`, which would
+  rename a label onto it.
+- `gh api` writes to `issues`, `issues/<n>` or `issues/<n>/labels` with a
+  `labels...` field naming it (`labels[]=NAME`, `labels[][name]=NAME`),
+  with any of `-f`, `-F`, `--field`, `--raw-field`, an `=` after the
+  flag, or the flag at the end of a cluster such as `-if`.
+- GraphQL label mutations, such as `addLabelsToLabelable`, since every
+  mutation is refused already.
+
+Where the guard cannot see the name, it refuses: a label value, a flag
+or a loose word of those gh commands built from a variable or a
+substitution (so `gh issue edit "$N"` is refused there too; write the
+number out); a label flag with no value after it, or a value holding the
+`{}` that find, xargs or parallel fill in; `gh issue create` or `gh pr
+create` with `--recover`, whose saved input may carry labels; and a `gh
+api` write to those endpoints with `--input`, a `labels` field read from
+a file with `-F labels[]=@file`, holding a gh placeholder such as
+`{branch}`, any word holding `{}` or a field name holding `{`, or a
+field built from a variable or a glob pattern (quote a
+field holding `[ ]`). A command that mentions gh and the label's name,
+compared as above, is read as strictly as one that mentions gh with
+ready or merge, so `eval`, `bash -c`, substitutions and the rest are
+refused on it. A short label such as `ai` makes most gh commands strict;
+that only refuses more.
+
+Allowed: other labels, `--remove-label NAME`, `gh issue list --label
+NAME`, a body or title holding the name, `gh label create NAME`, and a
+DELETE of `issues/<n>/labels/NAME`. Not covered: `gh issue create
+--template`, whose template may carry labels the guard cannot see, and
+an issue form or workflow in the repository that adds the label, which
+runs on GitHub, out of the guard's sight.
+
 ## Installing it
 
     osti guard install --worktree PATH
@@ -811,10 +867,10 @@ given more than once, and a name the marker already holds is not added
 again. An existing marker is kept byte for byte, bytes that are not
 UTF-8 included; a name must be one word, with no spaces or line breaks.
 When the worktree has no marker of its own but a folder above it has
-one, the new marker, with or without `--default-branch`, starts from that one's `default_branch` lines, and
+one, the new marker, with or without `--default-branch`, starts from that one's `default_branch` and `ready_label` lines, and
 only those (its other lines may hold anything): the guard reads only the
 nearest marker, so a new one that left them out would stop protecting
-the branches they name. The lines are copied at install time: a
+the branches and labels they name. The lines are copied at install time: a
 `default_branch` line added above later is not seen by this worktree.
 The marker above is looked for in the folders
 the guard's own search walks, and the lines are read and added by the
@@ -840,6 +896,18 @@ A project that runs Ostinato sessions should ignore both too. The install
 also adds `.ostinato/` and `.claude/ostinato-session` to the repository's
 git exclude, each once, so `git add -A` cannot commit the outbox or the
 marker even where a project does not ignore them.
+
+    osti guard install --worktree PATH --ready-label NAME
+
+also adds a `ready_label=NAME` line to the worktree's marker, unless it
+names that label already, so the guard refuses the session adding it
+(above, "The ready label"). The name may hold spaces, as GitHub labels
+do, but not a control character, since the marker is read line by line,
+nor a comma, since gh splits label values on commas; `osti` refuses one
+before anything is written. Like `default_branch` lines, `ready_label`
+lines in a marker above are carried into a new marker, and a bad
+`ready_label` line in the worktree's own marker or the one above fails
+the install, with or without `--ready-label`.
 
 The install must also be told who the sessions act as on GitHub, or told
 on purpose that there is no agent account; with neither, it writes nothing
