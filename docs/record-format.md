@@ -238,7 +238,9 @@ Readers that add up costs use `session_costs` instead:
   before (prices changed, say), that attempt gets nothing from it, and the
   later figure becomes the base for the next. A line with no
   `session_costs` counts its `cost_usd`, as before.
-- **Total spend** counts each session once, at its latest figure.
+- **Total spend** counts each session once, at its latest figure. A
+  session an earlier line left unpriced counts at a later line's figure,
+  so pricing it afterwards cures the gap; until then the total is unknown.
 
 ### run_ended
 

@@ -53,13 +53,15 @@ pub struct SpendRead {
 /// no `session_costs` counts its `cost_usd`, unless every session it names
 /// has a figure in a later line's `session_costs`. A line that names
 /// sessions but has no `cost_usd`, or whose `session_costs` misses one of
-/// its sessions, makes the whole window [`Spend::Unpriced`], and an
+/// its sessions, makes the whole window [`Spend::Unpriced`], unless a later
+/// line's `session_costs` prices every session it missed, and an
 /// `attempt_ended` stamped with a time osti cannot read makes it
 /// [`Spend::Unread`].
 #[must_use]
 pub fn spend_since(lines: &[Line], since: i64) -> Spend {
     let mut latest: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
     let mut unsplit: Vec<(usize, &[String], f64)> = Vec::new();
+    let mut pending: Vec<(usize, &String, &String, Vec<&str>)> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         let Event::AttemptEnded {
             item,
@@ -82,28 +84,36 @@ pub fn spend_since(lines: &[Line], since: i64) -> Spend {
         if at < since {
             continue;
         }
-        let missing = !session_costs.is_empty()
-            && sessions
-                .iter()
-                .any(|session| !session_costs.contains_key(session));
-        if missing || (!sessions.is_empty() && cost_usd.is_none()) {
-            return Spend::Unpriced {
-                item: item.clone(),
-                at: line.at.clone(),
-            };
-        }
-        if session_costs.is_empty() {
+        let unpriced: Vec<&str> = sessions
+            .iter()
+            .filter(|session| {
+                if session_costs.is_empty() {
+                    cost_usd.is_none()
+                } else {
+                    !session_costs.contains_key(*session)
+                }
+            })
+            .map(String::as_str)
+            .collect();
+        if !unpriced.is_empty() {
+            pending.push((index, item, &line.at, unpriced));
+        } else if session_costs.is_empty() {
             unsplit.push((index, sessions, cost_usd.unwrap_or(0.0)));
         }
         for (session, usd) in session_costs {
             latest.insert(session, (index, *usd));
         }
     }
-    let split_later = |index: usize, session: &String| {
-        latest
-            .get(session.as_str())
-            .is_some_and(|(later, _)| *later > index)
-    };
+    let split_later =
+        |index: usize, session: &str| latest.get(session).is_some_and(|(later, _)| *later > index);
+    if let Some((_, item, at, _)) = pending.iter().find(|(index, _, _, unpriced)| {
+        !unpriced.iter().all(|session| split_later(*index, session))
+    }) {
+        return Spend::Unpriced {
+            item: (*item).clone(),
+            at: (*at).clone(),
+        };
+    }
     let unsplit_sum: f64 = unsplit
         .iter()
         .filter(|(index, sessions, _)| {
@@ -396,6 +406,28 @@ mod tests {
                 at: format_utc(NOW - 3600),
             }
         );
+    }
+
+    #[test]
+    fn a_later_figure_for_every_unpriced_session_cures_an_earlier_mention() {
+        let unpriced = ended(3, r#","sessions":["s9"]"#);
+        assert_eq!(
+            day(&[unpriced.clone(), costs(1, &[("s9", 4.0)])]),
+            Spend::Usd(4.0)
+        );
+        let partial = ended(3, r#","sessions":["s1","s2"],"session_costs":{"s1":5}"#);
+        assert_eq!(
+            day(&[partial.clone(), costs(1, &[("s2", 2.0)])]),
+            Spend::Usd(7.0)
+        );
+        let held = Spend::Unpriced {
+            item: "intrada#9".to_owned(),
+            at: format_utc(NOW - 3 * 3600),
+        };
+        assert_eq!(day(&[costs(4, &[("s9", 4.0)]), unpriced.clone()]), held);
+        assert_eq!(day(&[partial, costs(1, &[("s3", 2.0)])]), held);
+        let two = ended(3, r#","sessions":["s8","s9"]"#);
+        assert_eq!(day(&[two, costs(1, &[("s9", 4.0)])]), held);
     }
 
     #[test]

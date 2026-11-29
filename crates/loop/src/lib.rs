@@ -3,9 +3,11 @@
 //! in; docs/loop.md is the design.
 
 pub mod finish;
+pub mod interrupt;
 pub mod limits;
 pub mod lines;
 pub mod park;
+pub mod price;
 pub mod session;
 pub mod spend;
 pub mod start;

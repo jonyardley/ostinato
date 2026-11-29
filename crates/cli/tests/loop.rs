@@ -3,14 +3,19 @@
 //! says it is not built yet; that lane replaces the test with its real ones.
 //!
 //! `osti loop --issue N` runs in a fresh git repo under the system's
-//! temporary folder, with stand-in gh and osti scripts that log each call
-//! to one file and save their environment. Its origin is the project's
-//! GitHub URL, which git rewrites to the repo itself. Every `GIT_` variable
-//! is cleared, and the folder is removed when the test ends.
+//! temporary folder, with stand-in gh, osti, claude and security scripts
+//! that log each call to one file and save their environment. Its origin
+//! is the project's GitHub URL, which git rewrites to the repo itself.
+//! Every `GIT_` variable is cleared, and the folder is removed when the
+//! test ends.
 
 use std::error::Error;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
+
+use ostinato_loop::park::ParkCode;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -72,7 +77,11 @@ const PLAN: &str = "PLAN-TEXT-NEVER-PRINTED";
 
 const ORIGIN: &str = "https://github.com/jonyardley/handwritten-daily-notes.git";
 
-/// What each stand-in does, as a line of shell.
+const STARTED: &str = "echo 'backgrounded · 0a1b2c3d · issue-7'";
+const NOTE: &str = "mkdir -p .ostinato && echo 'Built it.' > .ostinato/handover.md";
+const SESSION: &str = "0a1b2c3d-0000-4000-8000-000000000002";
+
+/// What each stand-in does, as shell; `agents` names fixture entries, one per call.
 struct Fakes {
     id: &'static str,
     branch: &'static str,
@@ -80,6 +89,9 @@ struct Fakes {
     install: &'static str,
     probe: &'static str,
     settings: &'static str,
+    start: String,
+    agents: &'static [&'static str],
+    security: &'static str,
 }
 
 impl Default for Fakes {
@@ -91,7 +103,18 @@ impl Default for Fakes {
             install: "exit 0",
             probe: "exit 0",
             settings: r#"printf '%s' '{"sandbox":{}}'"#,
+            start: format!("{NOTE}\n{STARTED}"),
+            agents: &["issue-7", "issue-8"],
+            security: "echo agent-token",
         }
+    }
+}
+
+fn session(agents: &'static [&'static str]) -> Fakes {
+    Fakes {
+        start: STARTED.to_owned(),
+        agents,
+        ..Fakes::default()
     }
 }
 
@@ -171,6 +194,38 @@ impl World {
     fn checkout(&self) -> PathBuf {
         self.dir.join("checkout")
     }
+
+    fn worktree(&self) -> PathBuf {
+        self.checkout()
+            .join(".claude/worktrees/handwritten-daily-notes-7")
+    }
+
+    fn record(&self) -> PathBuf {
+        self.dir
+            .join("records/jonyardley__handwritten-daily-notes.jsonl")
+    }
+
+    fn lines(&self) -> Result<Vec<String>, Box<dyn Error>> {
+        if !self.record().exists() {
+            return Ok(Vec::new());
+        }
+        let report = ostinato_record::check(&self.record())?;
+        assert!(report.is_clean(), "{:?}", report.problems);
+        let mut lines = Vec::new();
+        for line in ostinato_record::read(&self.record())?.lines {
+            let json: serde_json::Value = serde_json::from_str(&line.to_json()?)?;
+            let mut said = line.event.name().to_owned();
+            for field in [
+                "attempt", "attempts", "reason", "outcome", "stopped", "sessions",
+            ] {
+                if let Some(value) = json.get(field) {
+                    write!(said, " {field}={value}")?;
+                }
+            }
+            lines.push(said.replace('"', ""));
+        }
+        Ok(lines)
+    }
 }
 
 impl Drop for World {
@@ -186,12 +241,33 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
     script(
         &dir.join("bin/gh"),
         &format!(
-            "echo \"gh $*\" >> '{d}/calls'\nenv > '{d}/gh-env'\ncase \"$1 $2\" in\n\
-             'api users/ostinato-agent') {};;\n'repo view') {};;\n\
-             'api graphql') {};;\n*) exit 9;;\nesac",
+            "echo \"gh $*\" >> '{d}/calls'\ncase \"$1 $2\" in\n\
+             'api users/ostinato-agent') env > '{d}/gh-env'; {};;\n\
+             'repo view') env >> '{d}/gh-env'; {};;\n\
+             'api graphql') env >> '{d}/gh-env'; {};;\n\
+             'issue edit') env > '{d}/agent-env';;\n'issue comment') cat > '{d}/comment';;\n\
+             *) exit 9;;\nesac",
             fakes.id, fakes.branch, fakes.plan
         ),
     )?;
+    script(
+        &dir.join("bin/claude.sh"),
+        &format!(
+            "case \"$1\" in\n\
+             --bg) echo 'claude --bg' >> '{d}/calls'; env > '{d}/claude-env'\n{}\n;;\n\
+             agents) echo \"claude $*\" >> '{d}/calls'\n\
+             n=$(( $(cat '{d}/agents-count' 2>/dev/null || echo 0) + 1 )); echo $n > '{d}/agents-count'\n\
+             f='{d}'/agents-$n.json; [ -f \"$f\" ] || f='{d}/agents-last.json'; cat \"$f\";;\n\
+             stop) echo \"claude $*\" >> '{d}/calls'; echo \"stopped $2\";;\n\
+             *) exit 9;;\nesac",
+            fakes.start
+        ),
+    )?;
+    script(
+        &dir.join("bin/security"),
+        &format!("echo \"security $*\" >> '{d}/calls'\n{}", fakes.security),
+    )?;
+    agents(dir, fakes.agents)?;
     script(
         &dir.join("bin/osti"),
         &format!(
@@ -201,6 +277,74 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
             fakes.install, fakes.probe, fakes.settings
         ),
     )
+}
+
+fn agents(dir: &Path, names: &[&str]) -> TestResult {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/session/agents.json");
+    let all: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(fixture)?)?;
+    let worktree = dir.join("checkout/.claude/worktrees/handwritten-daily-notes-7");
+    for (n, name) in names.iter().enumerate() {
+        let mut entry = all
+            .iter()
+            .find(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(*name))
+            .and_then(serde_json::Value::as_object)
+            .ok_or(format!("no {name} in the fixture"))?
+            .clone();
+        entry.insert("id".into(), "0a1b2c3d".into());
+        entry.insert("sessionId".into(), SESSION.into());
+        entry.insert("cwd".into(), worktree.to_string_lossy().into_owned().into());
+        let list = serde_json::to_string(&[entry])?;
+        std::fs::write(dir.join(format!("agents-{}.json", n + 1)), &list)?;
+        std::fs::write(dir.join("agents-last.json"), &list)?;
+    }
+    Ok(())
+}
+
+const SHIM: &str = r#"use std::os::unix::process::CommandExt;
+fn main() {
+    let Some(script) = std::env::var_os("OSTINATO_TEST_CLAUDE_SCRIPT") else {
+        std::process::exit(9)
+    };
+    let err = std::process::Command::new("/bin/sh")
+        .arg(script)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    eprintln!("{err}");
+    std::process::exit(9);
+}
+"#;
+
+// osti refuses a script as claude, so a compiled program runs the world's script.
+fn claude_shim() -> Result<PathBuf, Box<dyn Error>> {
+    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| build_shim().map_err(|err| err.to_string()))
+        .clone()
+        .map_err(Into::into)
+}
+
+fn build_shim() -> Result<PathBuf, Box<dyn Error>> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("loop-claude-shim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let source = dir.join("shim.rs");
+    std::fs::write(&source, SHIM)?;
+    let program = dir.join("claude");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let built = Command::new(rustc)
+        .args(["--edition", "2021", "-o"])
+        .arg(&program)
+        .arg(&source)
+        .stdin(Stdio::null())
+        .output()?;
+    if !built.status.success() {
+        return Err(format!(
+            "could not build the claude shim: {}",
+            String::from_utf8_lossy(&built.stderr)
+        )
+        .into());
+    }
+    Ok(program)
 }
 
 /// A scratch folder holding `checkout`, a repo with `toml` as its project
@@ -256,6 +400,7 @@ fn world(name: &str, fakes: &Fakes, toml: &str) -> Result<World, Box<dyn Error>>
 
 /// What one `osti loop --issue 7` did.
 struct Run {
+    pid: u32,
     code: Option<i32>,
     stderr: String,
     calls: String,
@@ -264,8 +409,35 @@ struct Run {
 
 /// Runs `osti loop --issue 7` in `cwd` with `world`'s stand-ins and `env`.
 fn run_at(world: &World, cwd: &Path, env: &[(&str, &str)]) -> Result<Run, Box<dyn Error>> {
+    let child = loop_command(world, cwd, env)?.spawn()?;
+    finish(world, child)
+}
+
+fn finish(world: &World, child: std::process::Child) -> Result<Run, Box<dyn Error>> {
+    let pid = child.id();
+    let out = child.wait_with_output()?;
+    Ok(Run {
+        pid,
+        code: out.status.code(),
+        stderr: String::from_utf8(out.stderr)?,
+        calls: std::fs::read_to_string(world.dir.join("calls")).unwrap_or_default(),
+        worktree: world.worktree(),
+    })
+}
+
+/// `osti loop --issue 7` in `cwd` with `world`'s stand-ins and `env`, not yet run.
+fn loop_command(
+    world: &World,
+    cwd: &Path,
+    env: &[(&str, &str)],
+) -> Result<Command, Box<dyn Error>> {
     let dir = &world.dir;
-    let _ = std::fs::remove_file(dir.join("calls"));
+    for file in ["calls", "agents-count", "comment", "agent-env"] {
+        let _ = std::fs::remove_file(dir.join(file));
+    }
+    let path = std::env::join_paths(std::iter::once(dir.join("bin")).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_osti"));
     clear_git_vars(&mut command);
     command
@@ -273,19 +445,21 @@ fn run_at(world: &World, cwd: &Path, env: &[(&str, &str)]) -> Result<Run, Box<dy
         .current_dir(cwd)
         .env("OSTINATO_LOOP_GH", dir.join("bin/gh"))
         .env("OSTINATO_LOOP_OSTI", dir.join("bin/osti"))
+        .env("OSTINATO_LOOP_CLAUDE", claude_shim()?)
+        .env("OSTINATO_TEST_CLAUDE_SCRIPT", dir.join("bin/claude.sh"))
+        .env("OSTINATO_LOOP_SECURITY", dir.join("bin/security"))
+        .env("OSTINATO_LOOP_POLL_SECS", "0")
+        .env("OSTINATO_HOME", dir.join("records"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("PATH", path)
+        .env_remove("OSTINATO_CLAUDE")
+        .env_remove("OSTINATO_LOOP_STARTED_AGO")
         .env_remove("OSTINATO_PROJECT")
         .env_remove("OSTINATO_RUN")
         .envs(env.iter().copied())
         .stdin(Stdio::null());
-    let out = command.output()?;
-    Ok(Run {
-        code: out.status.code(),
-        stderr: String::from_utf8(out.stderr)?,
-        calls: std::fs::read_to_string(dir.join("calls")).unwrap_or_default(),
-        worktree: world
-            .checkout()
-            .join(".claude/worktrees/handwritten-daily-notes-7"),
-    })
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
+    Ok(command)
 }
 
 fn run_in(world: &World, env: &[(&str, &str)]) -> Result<Run, Box<dyn Error>> {
@@ -309,23 +483,70 @@ fn refused(run: &Run, said: &str, never: &str) {
     assert!(!run.calls.contains(never), "{}", run.calls);
 }
 
-/// Checks the run reached the stop before the session and removed the
-/// worktree and branch again.
-fn stopped(world: &World, run: &Run) {
+fn drafted(world: &World, run: &Run) -> TestResult {
     assert_eq!(run.code, Some(1), "{}", run.stderr);
-    assert!(run.stderr.contains("not built yet"), "{}", run.stderr);
     assert!(
-        run.stderr.contains("#7 is ready to start: claude in "),
+        run.stderr
+            .contains("finished with a hand-over note, but opening the draft is not built yet"),
         "{}",
         run.stderr
     );
     assert!(
-        run.stderr.contains("removed the worktree"),
+        run.stderr.contains("#7 is ready to start: "),
         "{}",
         run.stderr
     );
-    assert!(!run.worktree.exists(), "{}", run.stderr);
-    assert!(!has_branch(&world.checkout()), "{}", run.stderr);
+    assert!(
+        run.calls.ends_with("claude stop 0a1b2c3d\n"),
+        "{}",
+        run.calls
+    );
+    assert!(!run.calls.contains("issue edit"), "{}", run.calls);
+    assert!(run.worktree.exists(), "{}", run.stderr);
+    assert!(has_branch(&world.checkout()), "{}", run.stderr);
+    let lines = world.lines()?;
+    let last: Vec<&str> = lines
+        .iter()
+        .rev()
+        .take(4)
+        .rev()
+        .map(String::as_str)
+        .collect();
+    let attempt = last
+        .get(1)
+        .and_then(|line| line.strip_prefix("picked attempt="))
+        .ok_or(format!("{lines:?}"))?;
+    assert_eq!(
+        last,
+        [
+            "run_started".to_owned(),
+            format!("picked attempt={attempt}"),
+            format!("attempt_ended attempt={attempt} outcome=failed sessions=[{SESSION}]"),
+            "run_ended attempts=1".to_owned(),
+        ]
+    );
+    Ok(())
+}
+
+/// The park comment: the code's question, then what to remove before
+/// trying again, with no local path.
+fn question(code: ParkCode) -> String {
+    format!(
+        "{}\n\nBefore adding the ready label again, remove the worktree \
+         `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch `loop/7`, \
+         there and on GitHub, or the next run cannot start.",
+        code.question(None)
+    )
+}
+
+/// Puts a priced transcript where the session's id finds it.
+fn transcript(world: &World) -> TestResult {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/transcripts/agreed/-work-fixtures-alpha/11111111-1111-4111-8111-111111111111.jsonl");
+    let folder = world.dir.join("claude/projects/-elsewhere");
+    std::fs::create_dir_all(&folder)?;
+    std::fs::copy(fixture, folder.join(format!("{SESSION}.jsonl")))?;
+    Ok(())
 }
 
 const OWNER_ENV: [(&str, &str); 8] = [
@@ -339,46 +560,8 @@ const OWNER_ENV: [(&str, &str); 8] = [
     ("GIT_AUTHOR_NAME", "Owner"),
 ];
 
-#[test]
-fn loop_issue_prepares_the_session_then_stops_at_the_start() -> TestResult {
-    let world = world("happy", &Fakes::default(), TOML)?;
-    let run = run_in(&world, &OWNER_ENV)?;
-    stopped(&world, &run);
-    assert!(run.stderr.contains("with a brief of "), "{}", run.stderr);
-    assert!(!run.stderr.contains(PLAN), "{}", run.stderr);
-    assert!(!run.stderr.contains("sandbox"), "{}", run.stderr);
-
-    let w = run.worktree.display();
-    let calls: Vec<&str> = run.calls.lines().collect();
-    assert_eq!(calls.len(), 6, "{}", run.calls);
-    assert_eq!(calls[0], "gh api users/ostinato-agent --jq .id");
-    assert_eq!(
-        calls[1],
-        "gh repo view jonyardley/handwritten-daily-notes --json defaultBranchRef --jq .defaultBranchRef.name"
-    );
-    let query = calls[2]
-        .strip_prefix("gh api graphql -f query=query(")
-        .and_then(|rest| {
-            rest.strip_suffix(" -f owner=jonyardley -f name=handwritten-daily-notes -F number=7")
-        })
-        .ok_or("the issue query call has another shape")?;
-    for field in [
-        "issue(number: $number) { body state createdAt lastEditedAt author { login } ",
-        "userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } }",
-        "labels(first: 100) { nodes { name } }",
-        "timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } }",
-    ] {
-        assert!(query.contains(field), "{field} missing from {query}");
-    }
-    assert_eq!(
-        calls[3..].join("\n"),
-        format!(
-            "osti guard install --worktree {w} --ready-label ready-to-build\n\
-             osti guard probe --worktree {w}\n\
-             osti guard sandbox-settings --worktree {w}"
-        )
-    );
-
+/// The guard steps and gh get the agent's settings and none of the owner's.
+fn children_have_only_the_agents_env(world: &World) -> TestResult {
     for child in ["install", "probe", "sandbox-settings"] {
         let env = std::fs::read_to_string(world.dir.join(format!("{child}-env")))?;
         for line in [
@@ -409,9 +592,95 @@ fn loop_issue_prepares_the_session_then_stops_at_the_start() -> TestResult {
     for name in ["GH_HOST=", "GH_REPO="] {
         assert!(!gh.lines().any(|l| l.starts_with(name)), "gh has {name}");
     }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
+    let world = world("happy", &Fakes::default(), TOML)?;
+    transcript(&world)?;
+    let run = run_in(&world, &OWNER_ENV)?;
+    drafted(&world, &run)?;
+    assert!(run.stderr.contains("with a brief of "), "{}", run.stderr);
+    assert!(!run.stderr.contains(PLAN), "{}", run.stderr);
+    assert!(!run.stderr.contains("sandbox"), "{}", run.stderr);
+
+    let w = run.worktree.display();
+    let calls: Vec<&str> = run.calls.lines().collect();
+    assert_eq!(calls.len(), 10, "{}", run.calls);
+    assert_eq!(calls[0], "gh api users/ostinato-agent --jq .id");
+    assert_eq!(
+        calls[1],
+        "gh repo view jonyardley/handwritten-daily-notes --json defaultBranchRef --jq .defaultBranchRef.name"
+    );
+    let query = calls[2]
+        .strip_prefix("gh api graphql -f query=query(")
+        .and_then(|rest| {
+            rest.strip_suffix(" -f owner=jonyardley -f name=handwritten-daily-notes -F number=7")
+        })
+        .ok_or("the issue query call has another shape")?;
+    for field in [
+        "issue(number: $number) { body state createdAt lastEditedAt author { login } ",
+        "userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } }",
+        "labels(first: 100) { nodes { name } }",
+        "timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } }",
+    ] {
+        assert!(query.contains(field), "{field} missing from {query}");
+    }
+    assert_eq!(
+        calls[3..].join("\n"),
+        format!(
+            "osti guard install --worktree {w} --ready-label ready-to-build\n\
+             osti guard probe --worktree {w}\n\
+             osti guard sandbox-settings --worktree {w}\n\
+             claude --bg\n\
+             claude agents --json --all\n\
+             claude agents --json --all\n\
+             claude stop 0a1b2c3d"
+        )
+    );
+    let session = std::fs::read_to_string(world.dir.join("claude-env"))?;
+    assert!(
+        session
+            .lines()
+            .any(|l| l.starts_with("OSTINATO_RUN=r-") && l.ends_with(&format!("-{}", run.pid))),
+        "{session}"
+    );
+    for name in ["GH_TOKEN=", "GITHUB_TOKEN=", "GH_HOST=", "OSTINATO_AGENT="] {
+        assert!(
+            !session.lines().any(|l| l.starts_with(name)),
+            "the session has {name}"
+        );
+    }
+
+    children_have_only_the_agents_env(&world)?;
+
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(
+        record.contains(&format!("\"session_costs\":{{\"{SESSION}\":")),
+        "{record}"
+    );
 
     let again = run_in(&world, &[])?;
-    stopped(&world, &again);
+    refused(&again, "left by an earlier attempt at #7", "osti guard");
+    let ended = format!("attempt_ended attempt=1 outcome=failed sessions=[{SESSION}]");
+    assert_eq!(
+        world.lines()?,
+        [
+            "run_started",
+            "picked attempt=1",
+            &ended,
+            "run_ended attempts=1",
+            "run_started",
+            "run_ended attempts=0",
+        ]
+    );
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(comment.starts_with("osti found the worktree"), "{comment}");
+    assert!(
+        !comment.contains(&*world.dir.to_string_lossy()),
+        "{comment}"
+    );
     Ok(())
 }
 
@@ -565,6 +834,15 @@ fn loop_issue_refuses_when_the_worktree_or_branch_is_there() -> TestResult {
     let run = run_in(&world2, &[])?;
     refused(&run, "left by an earlier attempt at #7", "osti guard");
     assert!(run.stderr.contains("remove the worktree"), "{}", run.stderr);
+    assert!(run.calls.contains("gh issue comment 7"), "{}", run.calls);
+    assert!(!run.calls.contains("issue edit"), "{}", run.calls);
+    assert_eq!(world2.lines()?, ["run_started", "run_ended attempts=0"]);
+    let comment = std::fs::read_to_string(world2.dir.join("comment"))?;
+    assert!(
+        comment.contains("`.claude/worktrees/handwritten-daily-notes-7`")
+            && comment.contains("`loop/7`"),
+        "{comment}"
+    );
     Ok(())
 }
 
@@ -659,7 +937,7 @@ fn loop_issue_after_a_failed_probe_leaves_nothing_and_can_run_again() -> TestRes
 
     stand_ins(&world.dir, &Fakes::default())?;
     let again = run_in(&world, &[])?;
-    stopped(&world, &again);
+    drafted(&world, &again)?;
     Ok(())
 }
 
@@ -803,7 +1081,7 @@ fn loop_issue_skips_other_labels_events_but_not_a_bad_ready_event() -> TestResul
         },
         TOML,
     )?;
-    stopped(&world, &run_in(&world, &[])?);
+    drafted(&world, &run_in(&world, &[])?)?;
 
     let mut bad = answer(PLAN, "jonyardley", "10:00", "jonyardley");
     bad["data"]["repository"]["issue"]["timelineItems"]["nodes"][0]["createdAt"] = "soon".into();
@@ -812,4 +1090,434 @@ fn loop_issue_skips_other_labels_events_but_not_a_bad_ready_event() -> TestResul
         &bad,
         "GitHub gave \"soon\", which is not a time",
     )
+}
+
+const LIMITS: &str = "\n[limits]\nsilence_minutes = 1\nsession_hours = 1\n";
+
+fn parked(world: &World, run: &Run, code: ParkCode, lines: &[&str]) -> TestResult {
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let said = format!("handwritten-daily-notes#7 parked with {}", code.as_str());
+    assert!(run.stderr.contains(&said), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("left for the owner to read"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.worktree.exists(), "{}", run.stderr);
+    assert!(has_branch(&world.checkout()), "{}", run.stderr);
+    assert_eq!(world.lines()?, lines);
+    assert!(
+        run.calls.contains(
+            "security find-generic-password -s ostinato-hdn-loop -a ostinato-agent -w\n\
+             gh issue edit 7 --repo jonyardley/handwritten-daily-notes --add-label=needs-owner\n\
+             gh issue comment 7 --repo jonyardley/handwritten-daily-notes --body-file -\n"
+        ),
+        "{}",
+        run.calls
+    );
+    let agent = std::fs::read_to_string(world.dir.join("agent-env"))?;
+    assert!(
+        agent.lines().any(|l| l == "GH_TOKEN=agent-token"),
+        "{agent}"
+    );
+    assert!(!agent.contains("owner-token"), "{agent}");
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert_eq!(comment, question(code));
+    Ok(())
+}
+
+fn ended(code: &str, outcome: &str, stopped: Option<&str>) -> Vec<String> {
+    let sessions = format!(" sessions=[{SESSION}]");
+    vec![
+        "run_started".to_owned(),
+        "picked attempt=1".to_owned(),
+        format!("parked attempt=1 reason={code}{sessions}"),
+        format!("attempt_ended attempt=1 outcome={outcome}{sessions}"),
+        stopped.map_or_else(
+            || "run_ended attempts=1".to_owned(),
+            |stop| format!("run_ended attempts=1 stopped={stop}"),
+        ),
+    ]
+}
+
+fn as_strs(lines: &[String]) -> Vec<&str> {
+    lines.iter().map(String::as_str).collect()
+}
+
+#[test]
+fn loop_issue_refuses_without_the_claude_program() -> TestResult {
+    let world = world("no-claude", &Fakes::default(), TOML)?;
+    let script = world.dir.join("bin/claude.sh");
+    let script = script.to_string_lossy();
+    for (claude, said) in [
+        ("", "OSTINATO_CLAUDE is not set"),
+        ("claude", "not an absolute path"),
+        (&*script, "it is a script, not the claude program"),
+    ] {
+        let run = run_in(
+            &world,
+            &[("OSTINATO_LOOP_CLAUDE", ""), ("OSTINATO_CLAUDE", claude)],
+        )?;
+        refused(&run, said, "gh");
+        assert!(run.calls.is_empty(), "{claude}: {}", run.calls);
+    }
+    assert_eq!(world.lines()?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn loop_issue_stops_the_run_in_an_untrusted_folder() -> TestResult {
+    let untrusted =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/session/bg-untrusted.txt");
+    let fakes = Fakes {
+        start: format!("cat '{}' >&2; exit 1", untrusted.display()),
+        ..Fakes::default()
+    };
+    let (world, run) = run("untrusted", &fakes)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("Claude Code does not trust"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("claude stop"), "{}", run.calls);
+    assert!(
+        run.stderr.contains("removed the worktree"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("issue edit"), "{}", run.calls);
+    assert!(!run.worktree.exists());
+    assert!(!has_branch(&world.checkout()));
+    assert_eq!(
+        world.lines()?,
+        [
+            "run_started",
+            "picked attempt=1",
+            "attempt_ended attempt=1 outcome=failed",
+            "run_ended attempts=1",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_session_that_fails_to_start() -> TestResult {
+    let fakes = Fakes {
+        start: "echo 'it broke' >&2; exit 1".to_owned(),
+        agents: &["issue-7"],
+        ..Fakes::default()
+    };
+    let (world, run) = run("start-fails", &fakes)?;
+    parked(
+        &world,
+        &run,
+        ParkCode::SessionFailed,
+        &[
+            "run_started",
+            "picked attempt=1",
+            "parked attempt=1 reason=session_failed",
+            "attempt_ended attempt=1 outcome=parked",
+            "run_ended attempts=1",
+        ],
+    )?;
+    assert!(run.stderr.contains("it broke"), "{}", run.stderr);
+    assert!(run.calls.contains("claude stop 0a1b2c3d"), "{}", run.calls);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(!comment.contains("it broke"), "{comment}");
+    assert!(
+        !comment.contains(&*world.dir.to_string_lossy()),
+        "{comment}"
+    );
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(record.contains("it broke"), "{record}");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_session_waiting_at_a_prompt() -> TestResult {
+    let (world, run) = run("waiting", &session(&["issue-7", "issue-12"]))?;
+    parked(
+        &world,
+        &run,
+        ParkCode::PermissionPrompt,
+        &as_strs(&ended("permission_prompt", "parked", None)),
+    )?;
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert_eq!(comment, question(ParkCode::PermissionPrompt));
+    assert!(run.calls.ends_with("--body-file -\n"), "{}", run.calls);
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(record.contains("permission prompt"), "{record}");
+    assert_eq!(run.calls.matches("claude stop 0a1b2c3d").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_and_stops_the_run_at_the_silence_and_time_limits() -> TestResult {
+    for (name, ago, code, outcome) in [
+        ("silence", "61", ParkCode::Silence, "stalled"),
+        ("time-cap", "3601", ParkCode::TimeCap, "capped"),
+    ] {
+        let world = world(name, &session(&["issue-7"]), &format!("{TOML}{LIMITS}"))?;
+        let run = run_in(&world, &[("OSTINATO_LOOP_STARTED_AGO", ago)])?;
+        let lines = ended(code.as_str(), outcome, Some(code.as_str()));
+        parked(&world, &run, code, &as_strs(&lines))?;
+        assert!(run.calls.contains("claude stop 0a1b2c3d"), "{}", run.calls);
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_session_that_finished_with_no_note() -> TestResult {
+    let (world, run) = run("no-note", &session(&["issue-8"]))?;
+    let lines = ended("no_draft", "parked", None);
+    parked(&world, &run, ParkCode::NoDraft, &as_strs(&lines))?;
+    assert!(run.calls.contains("claude stop 0a1b2c3d"), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_at_the_spend_limit() -> TestResult {
+    let (world, first) = run("spend", &session(&["issue-8"]))?;
+    assert!(
+        first.stderr.contains("parked with no_draft"),
+        "{}",
+        first.stderr
+    );
+    let again = run_in(&world, &[])?;
+    refused(
+        &again,
+        "could not be priced, so the spend limit counts as reached",
+        "claude",
+    );
+    let lines = world.lines()?;
+    assert_eq!(
+        lines[lines.len() - 2..],
+        ["run_started", "run_ended attempts=0 stopped=spend_cap"]
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_says_when_it_cannot_act_as_the_agent() -> TestResult {
+    let fakes = Fakes {
+        security: "echo 'no such item' >&2; exit 44",
+        ..session(&["issue-8"])
+    };
+    let (world, run) = run("no-token", &fakes)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("could not act as the agent"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("issue edit"), "{}", run.calls);
+    assert_eq!(world.lines()?, ended("no_draft", "parked", None));
+    Ok(())
+}
+
+fn missing(name: &str, listed_after_stop: bool) -> Result<(World, Run), Box<dyn Error>> {
+    let world = world(name, &session(&["issue-7"]), TOML)?;
+    let listed = std::fs::read_to_string(world.dir.join("agents-1.json"))?;
+    for file in ["agents-1.json", "agents-last.json"] {
+        std::fs::write(world.dir.join(file), "[]")?;
+    }
+    if listed_after_stop {
+        std::fs::write(world.dir.join("agents-5.json"), listed)?;
+    }
+    let run = run_in(&world, &[])?;
+    assert_eq!(
+        run.calls.matches("claude agents").count(),
+        5,
+        "{}",
+        run.calls
+    );
+    assert!(run.calls.contains("claude stop 0a1b2c3d"), "{}", run.calls);
+    Ok((world, run))
+}
+
+#[test]
+fn loop_issue_rides_out_three_missing_looks_then_parks_with_no_process() -> TestResult {
+    let (world, run) = missing("missing", true)?;
+    parked(
+        &world,
+        &run,
+        ParkCode::NoProcess,
+        &as_strs(&ended("no_process", "parked", None)),
+    )?;
+    assert!(!run.stderr.contains("full id"), "{}", run.stderr);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_keeps_the_short_id_and_says_so_when_it_never_finds_the_full_one() -> TestResult {
+    let (world, run) = missing("missing-unresolved", false)?;
+    parked(
+        &world,
+        &run,
+        ParkCode::NoProcess,
+        &[
+            "run_started",
+            "picked attempt=1",
+            "parked attempt=1 reason=no_process sessions=[0a1b2c3d]",
+            "attempt_ended attempt=1 outcome=parked sessions=[0a1b2c3d]",
+            "run_ended attempts=1",
+        ],
+    )?;
+    assert!(
+        run.stderr.contains(
+            "could not find session 0a1b2c3d's full id (claude agents does not list it), so its \
+             cost cannot be read and the spend limit counts as reached for up to 24 hours"
+        ),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_writes_no_cost_for_a_session_it_could_not_stop() -> TestResult {
+    let world = world("stop-fails", &Fakes::default(), TOML)?;
+    transcript(&world)?;
+    script(
+        &world.dir.join("bin/claude.sh"),
+        &std::fs::read_to_string(world.dir.join("bin/claude.sh"))?
+            .replacen("#!/bin/sh\n", "", 1)
+            .replace(
+                "echo \"stopped $2\";;",
+                "echo 'no such session' >&2; exit 3;;",
+            ),
+    )?;
+    let run = run_in(&world, &[])?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("session 0a1b2c3d may still be running, so its cost so far is not written"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("osti could not stop session 0a1b2c3d"),
+        "{}",
+        run.stderr
+    );
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(!record.contains("session_costs"), "{record}");
+    assert!(
+        world.lines()?.contains(&format!(
+            "attempt_ended attempt=1 outcome=failed sessions=[{SESSION}]"
+        )),
+        "{record}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_with_no_worktree_when_git_cannot_make_it() -> TestResult {
+    let world = world("no-worktree", &Fakes::default(), TOML)?;
+    std::fs::create_dir_all(world.checkout().join(".claude"))?;
+    std::fs::write(world.checkout().join(".claude/worktrees"), "not a folder")?;
+    let run = run_in(&world, &[])?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("parked with no_worktree"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("osti guard"), "{}", run.calls);
+    assert_eq!(
+        world.lines()?,
+        [
+            "run_started",
+            "picked attempt=1",
+            "parked attempt=1 reason=no_worktree",
+            "attempt_ended attempt=1 outcome=parked",
+            "run_ended attempts=1",
+        ]
+    );
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert_eq!(comment, question(ParkCode::NoWorktree));
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_a_record_it_cannot_read_to_number_the_attempt() -> TestResult {
+    let world = world("record-unread", &Fakes::default(), TOML)?;
+    std::fs::create_dir_all(world.record())?;
+    let run = run_in(&world, &[])?;
+    refused(
+        &run,
+        "could not read the record to number the attempt",
+        "osti guard",
+    );
+    assert!(!run.worktree.exists());
+    Ok(())
+}
+
+#[test]
+fn loop_issue_counts_an_unknown_state_as_a_missed_look() -> TestResult {
+    let world = world("unknown-state", &Fakes::default(), TOML)?;
+    let first = std::fs::read_to_string(world.dir.join("agents-1.json"))?;
+    let starting = first.replace("\"state\":\"working\"", "\"state\":\"starting\"");
+    assert_ne!(first, starting);
+    std::fs::write(world.dir.join("agents-1.json"), starting)?;
+    drafted(&world, &run_in(&world, &[])?)
+}
+
+#[test]
+fn loop_issue_finishes_a_done_session_without_reading_its_writes() -> TestResult {
+    let world = world("unreadable-writes", &session(&["issue-8"]), TOML)?;
+    std::fs::create_dir_all(world.dir.join("claude"))?;
+    std::fs::write(world.dir.join("claude/projects"), "not a folder")?;
+    script(
+        &world.dir.join("bin/claude.sh"),
+        &std::fs::read_to_string(world.dir.join("bin/claude.sh"))?
+            .replacen("#!/bin/sh\n", "", 1)
+            .replace(STARTED, &format!("{NOTE}\n{STARTED}")),
+    )?;
+    drafted(&world, &run_in(&world, &[])?)
+}
+
+#[test]
+fn loop_issue_closes_the_attempt_when_it_is_killed() -> TestResult {
+    let world = world("killed", &session(&["issue-7"]), TOML)?;
+    let child = loop_command(
+        &world,
+        &world.checkout(),
+        &[("OSTINATO_LOOP_POLL_SECS", "1")],
+    )?
+    .spawn()?;
+    let calls = world.dir.join("calls");
+    let mut waited = 0;
+    while !std::fs::read_to_string(&calls)
+        .unwrap_or_default()
+        .contains("claude agents")
+    {
+        assert!(waited < 300, "osti loop never polled the session");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        waited += 1;
+    }
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    assert!(killed.success());
+    let run = finish(&world, child)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("osti loop was stopped"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.calls.contains("claude stop 0a1b2c3d"), "{}", run.calls);
+    assert!(!run.calls.contains("issue edit"), "{}", run.calls);
+    assert_eq!(
+        world.lines()?,
+        [
+            "run_started".to_owned(),
+            "picked attempt=1".to_owned(),
+            format!("attempt_ended attempt=1 outcome=cancelled sessions=[{SESSION}]"),
+            "run_ended attempts=1".to_owned(),
+        ]
+    );
+    Ok(())
 }
