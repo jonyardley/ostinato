@@ -1,5 +1,3 @@
-//! The record lines `osti loop` writes, built but not written.
-
 use std::collections::BTreeMap;
 
 use ostinato_record::{Event, Line, Outcome, format_utc, round_usd};
@@ -22,13 +20,11 @@ pub struct AttemptRef<'a> {
     pub sessions: &'a [String],
 }
 
-/// Why a run stopped, as `run_ended` writes it in its extra `stopped` field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     SpendCap,
     IssuesCap,
-    Silence,
-    TimeCap,
+    Park(ParkCode),
 }
 
 impl Stop {
@@ -37,19 +33,29 @@ impl Stop {
         match self {
             Self::SpendCap => "spend_cap",
             Self::IssuesCap => "issues_cap",
-            Self::Silence => "silence",
-            Self::TimeCap => "time_cap",
+            Self::Park(code) => code.as_str(),
         }
     }
 
     #[must_use]
     pub fn after_park(code: ParkCode) -> Option<Self> {
-        match code {
-            ParkCode::Silence => Some(Self::Silence),
-            ParkCode::TimeCap => Some(Self::TimeCap),
-            _ => None,
+        code.stops_run().then_some(Self::Park(code))
+    }
+}
+
+fn unique(sessions: &[String]) -> Vec<String> {
+    let mut seen = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        if !seen.contains(session) {
+            seen.push(session.clone());
         }
     }
+    seen
+}
+
+fn amount(usd: f64) -> Option<f64> {
+    let usd = round_usd(usd);
+    (usd.is_finite() && !usd.is_sign_negative()).then_some(usd)
 }
 
 fn line(stamp: Stamp<'_>, event: Event) -> Line {
@@ -79,7 +85,6 @@ pub fn picked(stamp: Stamp<'_>, attempt: AttemptRef<'_>) -> Line {
     )
 }
 
-/// `detail` is the session's own words, fenced into the question by [`ParkCode::question`].
 #[must_use]
 pub fn parked(
     stamp: Stamp<'_>,
@@ -95,14 +100,11 @@ pub fn parked(
             reason: code.as_str().to_owned(),
             question: code.question(detail),
             attempt: Some(attempt.attempt),
-            sessions: attempt.sessions.to_vec(),
+            sessions: unique(attempt.sessions),
         },
     )
 }
 
-/// `priced` is each session's running total from `osti price`; a session it could not
-/// price is left out. The cost is written only when every session is priced, so it is
-/// never a partial sum.
 #[must_use]
 pub fn attempt_ended(
     stamp: Stamp<'_>,
@@ -110,18 +112,20 @@ pub fn attempt_ended(
     outcome: Outcome,
     priced: &BTreeMap<String, f64>,
 ) -> Line {
-    let session_costs: BTreeMap<String, f64> = attempt
-        .sessions
+    let sessions = unique(attempt.sessions);
+    let session_costs: BTreeMap<String, f64> = sessions
         .iter()
         .filter_map(|session| {
             priced
                 .get(session)
-                .filter(|usd| usd.is_finite() && **usd >= 0.0)
-                .map(|usd| (session.clone(), round_usd(*usd)))
+                .and_then(|usd| amount(*usd))
+                .map(|usd| (session.clone(), usd))
         })
         .collect();
-    let whole = !session_costs.is_empty() && session_costs.len() == attempt.sessions.len();
-    let cost_usd = whole.then(|| round_usd(session_costs.values().sum()));
+    let whole = !session_costs.is_empty() && session_costs.len() == sessions.len();
+    let cost_usd = whole
+        .then(|| amount(session_costs.values().sum()))
+        .flatten();
     line(
         stamp,
         Event::AttemptEnded {
@@ -130,13 +134,12 @@ pub fn attempt_ended(
             outcome,
             cost_usd,
             attempt: Some(attempt.attempt),
-            sessions: attempt.sessions.to_vec(),
+            sessions,
             session_costs,
         },
     )
 }
 
-/// The `parked` and `attempt_ended` lines for a park, and whether the run then stops.
 #[must_use]
 pub fn park_lines(
     stamp: Stamp<'_>,
@@ -328,14 +331,63 @@ mod tests {
     }
 
     #[test]
-    fn limit_parks_stop_the_run_with_their_code() {
-        for (code, stop) in [
-            (ParkCode::Silence, Stop::Silence),
-            (ParkCode::TimeCap, Stop::TimeCap),
-        ] {
-            assert_eq!(Stop::after_park(code), Some(stop));
-            assert_eq!(stop.as_str(), code.as_str());
+    fn only_stopping_parks_stop_the_run_with_their_code() {
+        for code in ParkCode::ALL {
+            let stop = Stop::after_park(code);
+            assert_eq!(stop.is_some(), code.stops_run(), "{}", code.as_str());
+            if let Some(stop) = stop {
+                assert_eq!(stop.as_str(), code.as_str());
+            }
         }
+    }
+
+    #[test]
+    fn costs_that_round_to_negative_zero_or_infinity_are_left_out() {
+        let sessions = sessions();
+        let odd = BTreeMap::from([(ONE.to_owned(), -0.0), (TWO.to_owned(), 1.0e305)]);
+        let line = attempt_ended(STAMP, attempt(&sessions), Outcome::Draft, &odd);
+        let value = json(&line);
+        assert!(value.get("cost_usd").is_none());
+        assert!(value.get("session_costs").is_none());
+        reads_back(&[line]);
+        let tiny = BTreeMap::from([(ONE.to_owned(), -0.000_01), (TWO.to_owned(), 0.5)]);
+        let line = attempt_ended(STAMP, attempt(&sessions), Outcome::Draft, &tiny);
+        let value = json(&line);
+        assert!(value.get("cost_usd").is_none());
+        assert_eq!(value["session_costs"], json!({TWO: 0.5}));
+        reads_back(&[line]);
+    }
+
+    #[test]
+    fn a_total_that_rounds_to_infinity_is_left_out() {
+        let sessions = sessions();
+        let huge = BTreeMap::from([(ONE.to_owned(), 1.0e304), (TWO.to_owned(), 1.0e304)]);
+        let line = attempt_ended(STAMP, attempt(&sessions), Outcome::Draft, &huge);
+        let value = json(&line);
+        assert!(value.get("cost_usd").is_none());
+        assert_eq!(value["session_costs"][ONE], 1.0e304);
+        let path = record_of(&[line]);
+        let report = check(&path).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(report.is_clean(), "{:?}", report.problems);
+        assert_eq!(report.lines, 1);
+    }
+
+    #[test]
+    fn repeated_sessions_are_written_once_and_still_priced() {
+        let repeated = vec![ONE.to_owned(), TWO.to_owned(), ONE.to_owned()];
+        let (lines, _) = park_lines(
+            STAMP,
+            attempt(&repeated),
+            ParkCode::NeedsDecision,
+            None,
+            &priced(),
+        );
+        for line in &lines {
+            assert_eq!(json(line)["sessions"], json!([ONE, TWO]));
+        }
+        assert_eq!(json(&lines[1])["cost_usd"], 4.6235);
+        reads_back(&lines);
     }
 
     #[test]
@@ -343,8 +395,8 @@ mod tests {
         for stop in [
             Stop::SpendCap,
             Stop::IssuesCap,
-            Stop::Silence,
-            Stop::TimeCap,
+            Stop::Park(ParkCode::Silence),
+            Stop::Park(ParkCode::TimeCap),
         ] {
             let line = run_ended(STAMP, 2, Some(stop));
             let value = json(&line);
