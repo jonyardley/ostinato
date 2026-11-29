@@ -87,6 +87,15 @@ const TOKEN: &str = "agent-token";
 const REQUIRED: &str =
     r#"echo '{"protected":true,"protection":{"required_status_checks":{"contexts":["check"]}}}'"#;
 
+/// The draft's commits as GitHub lists them, read from the checkout as
+/// GitHub would, past any replace ref.
+const PR_COMMITS: &str = "printf '['; git -C \"$D/checkout\" --no-replace-objects log --reverse \
+                          --format='{\"sha\":\"%H\",\"commit\":{\"message\":\"%s\"}}' \
+                          refs/heads/main..refs/heads/loop/7 | paste -sd, -; printf ']'";
+
+/// The draft's head as GitHub has it; `$n` counts the reads of the draft.
+const PR_HEAD: &str = "$(git -C \"$D/checkout\" rev-parse refs/heads/loop/7)";
+
 /// The draft's check runs: one named `check` with `status` and `conclusion`.
 fn runs(status: &str, conclusion: &str) -> String {
     format!(
@@ -107,6 +116,8 @@ struct Fakes {
     security: &'static str,
     required: &'static str,
     runs: String,
+    pr_commits: String,
+    pr_head: &'static str,
 }
 
 impl Default for Fakes {
@@ -123,6 +134,8 @@ impl Default for Fakes {
             security: "echo agent-token",
             required: REQUIRED,
             runs: runs("completed", "success"),
+            pr_commits: PR_COMMITS.to_owned(),
+            pr_head: PR_HEAD,
         }
     }
 }
@@ -259,7 +272,7 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
     script(
         &dir.join("bin/gh"),
         &format!(
-            "echo \"gh $*\" >> '{d}/calls'\ncase \"$1 $2\" in\n\
+            "D='{d}'\necho \"gh $*\" >> '{d}/calls'\ncase \"$1 $2\" in\n\
              'api users/ostinato-agent') env > '{d}/gh-env'; {};;\n\
              'repo view') env >> '{d}/gh-env'; {};;\n\
              'api graphql') env >> '{d}/gh-env'; {};;\n\
@@ -267,14 +280,23 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
              'pr create') cat > '{d}/pr-body'\n\
              echo https://github.com/jonyardley/handwritten-daily-notes/pull/12;;\n\
              'api --method=GET') case \"$3\" in\n\
-             */pulls/12) printf '{{\"head\":{{\"sha\":\"%s\"}}}}' \
-             \"$(git -C '{d}/checkout' rev-parse refs/heads/loop/7)\";;\n\
+             */pulls/12/commits*) {};;\n\
+             */pulls/12) n=$(( $(cat \"$D/pulls-count\" 2>/dev/null || echo 0) + 1 ))\n\
+             echo $n > \"$D/pulls-count\"\n\
+             printf '{{\"head\":{{\"sha\":\"%s\"}},\"commits\":%s}}' \"{}\" \
+             \"$(git -C \"$D/checkout\" rev-list --count refs/heads/main..refs/heads/loop/7)\";;\n\
              */rules/branches/main*) echo '[]';;\n*/branches/main) {};;\n\
              */check-runs*) {};;\n\
              */status*) echo '{{\"total_count\":0,\"statuses\":[]}}';;\n\
              *) exit 9;;\nesac;;\n\
              *) exit 9;;\nesac",
-            fakes.id, fakes.branch, fakes.plan, fakes.required, fakes.runs
+            fakes.id,
+            fakes.branch,
+            fakes.plan,
+            fakes.pr_commits,
+            fakes.pr_head,
+            fakes.required,
+            fakes.runs
         ),
     )?;
     script(
@@ -459,7 +481,14 @@ fn loop_command(
     env: &[(&str, &str)],
 ) -> Result<Command, Box<dyn Error>> {
     let dir = &world.dir;
-    for file in ["calls", "agents-count", "comment", "agent-env", "pr-body"] {
+    for file in [
+        "calls",
+        "agents-count",
+        "comment",
+        "agent-env",
+        "pr-body",
+        "pulls-count",
+    ] {
         let _ = std::fs::remove_file(dir.join(file));
     }
     let path = std::env::join_paths(std::iter::once(dir.join("bin")).chain(
@@ -523,11 +552,7 @@ fn drafted(world: &World, run: &Run) -> TestResult {
         "{}",
         run.stderr
     );
-    assert!(
-        run.calls.ends_with("status?per_page=100\n"),
-        "{}",
-        run.calls
-    );
+    assert!(run.calls.ends_with("pulls/12\n"), "{}", run.calls);
     assert!(!run.calls.contains("issue edit"), "{}", run.calls);
     assert!(run.worktree.exists(), "{}", run.stderr);
     assert!(has_branch(&world.checkout()), "{}", run.stderr);
@@ -656,7 +681,7 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
     let w = run.worktree.display();
     let head = branch_head(&world)?;
     let calls: Vec<&str> = run.calls.lines().collect();
-    assert_eq!(calls.len(), 17, "{}", run.calls);
+    assert_eq!(calls.len(), 20, "{}", run.calls);
     assert_eq!(calls[0], "gh api users/ostinato-agent --jq .id");
     assert_eq!(
         calls[1],
@@ -690,10 +715,13 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
              gh pr create --draft --repo=jonyardley/handwritten-daily-notes --base=main \
              --head=loop/7 --title=Add the thing (#7) --body-file=-\n\
              gh api --method=GET repos/jonyardley/handwritten-daily-notes/pulls/12\n\
+             gh api --method=GET repos/jonyardley/handwritten-daily-notes/pulls/12/commits?per_page=100&page=1\n\
+             gh api --method=GET repos/jonyardley/handwritten-daily-notes/pulls/12\n\
              gh api --method=GET repos/jonyardley/handwritten-daily-notes/rules/branches/main?per_page=100\n\
              gh api --method=GET repos/jonyardley/handwritten-daily-notes/branches/main\n\
              gh api --method=GET repos/jonyardley/handwritten-daily-notes/commits/{head}/check-runs?per_page=100\n\
-             gh api --method=GET repos/jonyardley/handwritten-daily-notes/commits/{head}/status?per_page=100"
+             gh api --method=GET repos/jonyardley/handwritten-daily-notes/commits/{head}/status?per_page=100\n\
+             gh api --method=GET repos/jonyardley/handwritten-daily-notes/pulls/12"
         )
     );
     let session = std::fs::read_to_string(world.dir.join("claude-env"))?;
@@ -1779,4 +1807,186 @@ fn loop_issue_parks_as_not_pushed_when_the_branch_is_ahead_of_origin() -> TestRe
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert!(!comment.contains("closing keyword"), "{comment}");
     Ok(())
+}
+
+#[test]
+fn loop_issue_reads_closing_keywords_past_a_replace_ref() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\n{COMMIT} -m 'Add it' -m 'Fixes #7'\n\
+             clean=$(git -c user.name=Builder -c user.email=builder@example.com \
+             commit-tree 'HEAD^{{tree}}' -p HEAD~1 -m 'Add it')\n\
+             git replace HEAD \"$clean\"\n{STARTED}"
+        ),
+        ..Fakes::default()
+    };
+    let (world, run) = run("replaced", &fakes)?;
+    let head = branch_head(&world)?;
+    let asked = format!(
+        "The builder's commits {} on `loop/7` hold a closing keyword",
+        head.get(..12).ok_or("no head")?
+    );
+    no_draft(&world, &run, &asked)
+}
+
+#[test]
+fn loop_issue_parks_before_the_draft_in_a_shallow_checkout() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\n{COMMIT} -m 'Add it' -m 'Fixes #7'\n\
+             git rev-parse HEAD > \"$(git rev-parse --git-common-dir)/shallow\"\n{STARTED}"
+        ),
+        ..Fakes::default()
+    };
+    let (world, run) = run("shallow", &fakes)?;
+    no_draft(&world, &run, "osti could not open the draft pull request")?;
+    assert!(run.stderr.contains("shallow"), "{}", run.stderr);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_reads_closing_keywords_past_a_planted_remote_main() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\n{COMMIT} -m 'Add it' -m 'Fixes #7'\n\
+             git update-ref refs/remotes/origin/main HEAD\n\
+             {COMMIT} -m 'Add more'\n{STARTED}"
+        ),
+        ..Fakes::default()
+    };
+    let (world, run) = run("stale-main", &fakes)?;
+    let closing = commit_of(&world, "refs/heads/loop/7~1")?;
+    let asked = format!(
+        "The builder's commits {} on `loop/7` hold a closing keyword",
+        closing.get(..12).ok_or("no commit")?
+    );
+    no_draft(&world, &run, &asked)
+}
+
+/// Checks the run parked with `needs_decision` once draft #12 was open,
+/// asking `asked`, and whether it read CI first.
+fn draft_parks(world: &World, run: &Run, asked: &str, read_ci: bool) -> TestResult {
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.calls.contains("check-runs"), read_ci, "{}", run.calls);
+    let sessions = format!(" sessions=[{SESSION}]");
+    assert_eq!(
+        world.lines()?,
+        [
+            "run_started".to_owned(),
+            "picked attempt=1".to_owned(),
+            format!("draft attempt=1{sessions}"),
+            format!("parked attempt=1 reason=needs_decision{sessions}"),
+            format!("attempt_ended attempt=1 outcome=parked{sessions}"),
+            "run_ended attempts=1".to_owned(),
+        ]
+    );
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(comment.starts_with(asked), "{comment}");
+    assert!(comment.contains("#12"), "{comment}");
+    assert!(
+        comment.contains("review it or close it by hand"),
+        "{comment}"
+    );
+    assert!(!comment.contains("there and on GitHub"), "{comment}");
+    assert!(run.calls.contains("issue edit"), "{}", run.calls);
+    no_token(world, run)
+}
+
+const UNCONFIRMED: &str = "osti opened the draft pull request #12, but could not confirm from \
+                           GitHub that its commits are the ones osti checked and close no issue";
+
+#[test]
+fn loop_issue_parks_before_ci_on_a_closing_keyword_only_github_holds() -> TestResult {
+    let fakes = Fakes {
+        pr_commits: r#"printf '[{"sha":"%s","commit":{"message":"Add it\\n\\nCloses #7"}}]' "$(git -C "$D/checkout" rev-parse refs/heads/loop/7)""#.to_owned(),
+        ..Fakes::default()
+    };
+    let (world, run) = run("github-closing", &fakes)?;
+    draft_parks(&world, &run, UNCONFIRMED, false)?;
+    assert!(
+        run.stderr.contains("would close an issue"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_before_ci_when_the_draft_head_differs_on_github() -> TestResult {
+    let fakes = Fakes {
+        pr_head: "$(if [ $n -ge 2 ]; then printf %040d 0; else \
+                  git -C \"$D/checkout\" rev-parse refs/heads/loop/7; fi)",
+        ..Fakes::default()
+    };
+    let (world, run) = run("github-head", &fakes)?;
+    draft_parks(&world, &run, UNCONFIRMED, false)
+}
+
+#[test]
+fn loop_issue_parks_when_the_draft_moves_while_ci_runs() -> TestResult {
+    let fakes = Fakes {
+        pr_head: "$(if [ $n -ge 3 ]; then printf %040d 0; else \
+                  git -C \"$D/checkout\" rev-parse refs/heads/loop/7; fi)",
+        ..Fakes::default()
+    };
+    let (world, run) = run("moved", &fakes)?;
+    draft_parks(
+        &world,
+        &run,
+        "CI passed on the draft pull request #12, but its branch moved while osti waited",
+        true,
+    )
+}
+
+#[test]
+fn loop_issue_records_a_pass_that_lands_with_a_signal() -> TestResult {
+    let fakes = Fakes {
+        runs: format!("kill -TERM $PPID\n{}", runs("completed", "success")),
+        ..Fakes::default()
+    };
+    let world = world("pass-signal", &fakes, TOML)?;
+    drafted(&world, &run_in(&world, &[])?)
+}
+
+#[test]
+fn loop_issue_tells_the_issue_about_the_draft_when_stopped_during_ci() -> TestResult {
+    let fakes = Fakes {
+        runs: format!("kill -TERM $PPID\n{}", runs("in_progress", "")),
+        ..Fakes::default()
+    };
+    let (world, run) = run("stopped-ci", &fakes)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let sessions = format!(" sessions=[{SESSION}]");
+    assert_eq!(
+        world.lines()?,
+        [
+            "run_started".to_owned(),
+            "picked attempt=1".to_owned(),
+            format!("draft attempt=1{sessions}"),
+            format!("attempt_ended attempt=1 outcome=cancelled{sessions}"),
+            "run_ended attempts=1".to_owned(),
+        ]
+    );
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        comment.starts_with("osti loop was stopped after it opened the draft pull request #12"),
+        "{comment}"
+    );
+    assert!(comment.contains("left open for review"), "{comment}");
+    assert!(run.calls.contains("issue edit"), "{}", run.calls);
+    no_token(&world, &run)
+}
+
+#[test]
+fn loop_issue_reads_only_the_branch_itself_from_origin() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\n{COMMIT} -m 'Add it'\n\
+             git push --quiet origin HEAD:refs/heads/a/refs/heads/loop/7\n{STARTED}"
+        ),
+        ..Fakes::default()
+    };
+    let world = bare_origin("decoy", &fakes)?;
+    let run = run_in(&world, &[])?;
+    no_draft(&world, &run, NOT_PUSHED)
 }
