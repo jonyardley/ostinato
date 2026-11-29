@@ -15,7 +15,7 @@ use ostinato_loop::start::{
     AgentEnv, BriefInput, SandboxValue, Worktree, WorktreeError, agent_env, builder_brief,
     builder_command, clear_handover, sandbox_value,
 };
-use ostinato_loop::trust::{self, Act, IssueFacts};
+use ostinato_loop::trust::{self, Act, IssueFacts, Labelled};
 use ostinato_project::CheckOptions;
 use serde_json::Value;
 
@@ -37,10 +37,8 @@ const REPO_VARS: [&str; 4] = [
     "GIT_COMMON_DIR",
 ];
 
-/// The issue's body, who wrote and last edited it, its labels and the
-/// newest times a label was added, read in one answer so the text checked
-/// is the text briefed.
-const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body createdAt lastEditedAt author { login } editor { login } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } } } } }";
+// One answer, so the text checked is the text briefed.
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } } } } }";
 
 /// The step part 2 of #64 builds: every step before it has run.
 #[derive(Debug)]
@@ -92,6 +90,16 @@ fn start(issue: u64) -> CmdResult {
 
     if !is_login(&settings.agent) {
         return Err(format!("{:?} is not a GitHub login", settings.agent).into());
+    }
+    if !is_login(&settings.owner) {
+        return Err(format!("the owner {:?} is not a GitHub login", settings.owner).into());
+    }
+    if settings.owner.eq_ignore_ascii_case(&settings.agent) {
+        return Err(format!(
+            "the owner and the agent are both {}; they must be different accounts",
+            settings.agent
+        )
+        .into());
     }
     let users = format!("users/{}", settings.agent);
     let id = answer(&gh, &["api", &users, "--jq", ".id"], "the agent's id")?;
@@ -156,8 +164,6 @@ fn start(issue: u64) -> CmdResult {
     Err(format!("{SessionNotBuilt}; {}", unmake(&worktree)).into())
 }
 
-/// Issue `issue`'s trimmed body, refused unless docs/loop.md's trust
-/// rules hold for it.
 fn trusted_plan(
     gh: &OsStr,
     settings: &ostinato_project::Settings,
@@ -196,8 +202,6 @@ fn trusted_plan(
     Ok(plan)
 }
 
-/// The trimmed body and the trust facts from GitHub's answer to
-/// `ISSUE_QUERY`, refusing anything missing.
 fn issue_facts(json: &str) -> Result<(String, IssueFacts), String> {
     let all: Value = serde_json::from_str(json).map_err(|err| err.to_string())?;
     let issue = all
@@ -210,10 +214,10 @@ fn issue_facts(json: &str) -> Result<(String, IssueFacts), String> {
             .map(str::to_owned)
             .ok_or_else(|| format!("GitHub's answer has no {path}"))
     };
-    let login = |v: &Value, path: &str| text(v, path).ok();
+    let maybe = |v: &Value, path: &str| text(v, path).ok();
     let act = |v: &Value, by: &str| -> Result<Act, String> {
         Ok(Act {
-            by: login(v, by),
+            by: maybe(v, by),
             at: text(v, "/createdAt")?,
         })
     };
@@ -223,24 +227,46 @@ fn issue_facts(json: &str) -> Result<(String, IssueFacts), String> {
             .and_then(Value::as_array)
             .ok_or_else(|| format!("GitHub's answer has no {path}"))
     };
-    let edited = match issue.pointer("/lastEditedAt") {
+    let edited_at = match issue.pointer("/lastEditedAt") {
         Some(Value::Null) => None,
-        _ => Some(Act {
-            by: login(issue, "/editor/login"),
-            at: text(issue, "/lastEditedAt")?,
-        }),
+        _ => Some(text(issue, "/lastEditedAt")?),
     };
+    let edits = nodes("/userContentEdits/nodes")?;
+    let total = issue
+        .pointer("/userContentEdits/totalCount")
+        .and_then(Value::as_u64)
+        .ok_or("GitHub's answer has no /userContentEdits/totalCount")?;
+    if u64::try_from(edits.len()).map_err(|err| err.to_string())? < total {
+        return Err(format!(
+            "GitHub gave {} of the issue's {total} edits; the rest cannot be checked",
+            edits.len()
+        ));
+    }
     let facts = IssueFacts {
+        open: text(issue, "/state")? == "OPEN",
         written: act(issue, "/author/login")?,
-        edited,
+        edited_at,
+        edits: edits
+            .iter()
+            .map(|n| {
+                Ok(Act {
+                    by: maybe(n, "/editor/login"),
+                    at: text(n, "/editedAt")?,
+                })
+            })
+            .collect::<Result<_, String>>()?,
         labels: nodes("/labels/nodes")?
             .iter()
             .map(|n| text(n, "/name"))
             .collect::<Result<_, _>>()?,
         labelled: nodes("/timelineItems/nodes")?
             .iter()
-            .map(|n| Ok((text(n, "/label/name")?, act(n, "/actor/login")?)))
-            .collect::<Result<_, String>>()?,
+            .map(|n| Labelled {
+                label: maybe(n, "/label/name"),
+                by: maybe(n, "/actor/login"),
+                at: maybe(n, "/createdAt"),
+            })
+            .collect(),
     };
     Ok((text(issue, "/body")?.trim().to_owned(), facts))
 }

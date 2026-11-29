@@ -95,25 +95,37 @@ impl Default for Fakes {
     }
 }
 
-/// A stand-in line printing GitHub's answer for issue 7: written by an
-/// outsider, last edited by `editor` at `edited`, and labelled ready by
-/// `labeller` at 12:00, all on 27 Nov 2026.
-fn issue(body: &str, editor: &str, edited: &str, labeller: &str) -> String {
+/// GitHub's answer for open issue 7, on 27 Nov 2026: written by the owner
+/// at 09:00, edited by `editor` at `edited`, labelled ready by `labeller`
+/// at 12:00.
+fn answer(body: &str, editor: &str, edited: &str, labeller: &str) -> serde_json::Value {
     let ready = serde_json::json!({ "name": "ready-to-build" });
-    let answer = serde_json::json!({ "data": { "repository": { "issue": {
+    let edited = format!("2026-11-27T{edited}:00Z");
+    serde_json::json!({ "data": { "repository": { "issue": {
         "body": body,
+        "state": "OPEN",
         "createdAt": "2026-11-27T09:00:00Z",
-        "lastEditedAt": format!("2026-11-27T{edited}:00Z"),
-        "author": { "login": "outsider" },
-        "editor": { "login": editor },
+        "lastEditedAt": edited,
+        "author": { "login": "jonyardley" },
+        "userContentEdits": { "totalCount": 1, "nodes": [{
+            "editedAt": edited,
+            "editor": { "login": editor },
+        }] },
         "labels": { "nodes": [ready] },
         "timelineItems": { "nodes": [{
             "createdAt": "2026-11-27T12:00:00Z",
             "actor": { "login": labeller },
             "label": ready,
         }] },
-    } } } });
+    } } } })
+}
+
+fn printed(answer: &serde_json::Value) -> String {
     format!("printf '%s' '{answer}'")
+}
+
+fn issue(body: &str, editor: &str, edited: &str, labeller: &str) -> String {
+    printed(&answer(body, editor, edited, labeller))
 }
 
 fn git(dir: &Path, args: &[&str]) -> TestResult {
@@ -337,25 +349,35 @@ fn loop_issue_prepares_the_session_then_stops_at_the_start() -> TestResult {
     assert!(!run.stderr.contains("sandbox"), "{}", run.stderr);
 
     let w = run.worktree.display();
-    let expected = format!(
-        "gh api users/ostinato-agent --jq .id\n\
-         gh repo view jonyardley/handwritten-daily-notes --json defaultBranchRef --jq .defaultBranchRef.name\n\
-         gh api graphql -f query=QUERY -f owner=jonyardley -f name=handwritten-daily-notes -F number=7\n\
-         osti guard install --worktree {w} --ready-label ready-to-build\n\
-         osti guard probe --worktree {w}\n\
-         osti guard sandbox-settings --worktree {w}\n"
+    let calls: Vec<&str> = run.calls.lines().collect();
+    assert_eq!(calls.len(), 6, "{}", run.calls);
+    assert_eq!(calls[0], "gh api users/ostinato-agent --jq .id");
+    assert_eq!(
+        calls[1],
+        "gh repo view jonyardley/handwritten-daily-notes --json defaultBranchRef --jq .defaultBranchRef.name"
     );
-    let calls: Vec<String> = run
-        .calls
-        .lines()
-        .map(|line| match line.split_once(" -f owner=") {
-            Some((query, rest)) if query.starts_with("gh api graphql -f query=query(") => {
-                format!("gh api graphql -f query=QUERY -f owner={rest}\n")
-            }
-            _ => format!("{line}\n"),
+    let query = calls[2]
+        .strip_prefix("gh api graphql -f query=query(")
+        .and_then(|rest| {
+            rest.strip_suffix(" -f owner=jonyardley -f name=handwritten-daily-notes -F number=7")
         })
-        .collect();
-    assert_eq!(calls.concat(), expected);
+        .ok_or("the issue query call has another shape")?;
+    for field in [
+        "issue(number: $number) { body state createdAt lastEditedAt author { login } ",
+        "userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } }",
+        "labels(first: 100) { nodes { name } }",
+        "timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } }",
+    ] {
+        assert!(query.contains(field), "{field} missing from {query}");
+    }
+    assert_eq!(
+        calls[3..].join("\n"),
+        format!(
+            "osti guard install --worktree {w} --ready-label ready-to-build\n\
+             osti guard probe --worktree {w}\n\
+             osti guard sandbox-settings --worktree {w}"
+        )
+    );
 
     for child in ["install", "probe", "sandbox-settings"] {
         let env = std::fs::read_to_string(world.dir.join(format!("{child}-env")))?;
@@ -456,6 +478,28 @@ fn loop_issue_refuses_an_agent_that_is_not_a_login() -> TestResult {
     let world = world("bad-agent", &Fakes::default(), &toml)?;
     let run = run_in(&world, &[])?;
     refused(&run, "is not a GitHub login", "gh");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_an_owner_that_is_not_a_login_or_is_the_agent() -> TestResult {
+    for (name, owner, said) in [
+        (
+            "bad-owner",
+            "a b",
+            "the owner \"a b\" is not a GitHub login",
+        ),
+        (
+            "owner-agent",
+            "Ostinato-Agent",
+            "must be different accounts",
+        ),
+    ] {
+        let toml = TOML.replace("owner = \"jonyardley\"", &format!("owner = \"{owner}\""));
+        let world = world(name, &Fakes::default(), &toml)?;
+        let run = run_in(&world, &[])?;
+        refused(&run, said, "gh");
+    }
     Ok(())
 }
 
@@ -664,7 +708,7 @@ fn loop_issue_refuses_text_the_owner_has_not_approved() -> TestResult {
             "outsider",
             "10:00",
             "jonyardley",
-            "last written by outsider",
+            "written or edited by outsider",
         ),
         (
             "after-label",
@@ -696,4 +740,76 @@ fn loop_issue_refuses_text_the_owner_has_not_approved() -> TestResult {
         assert!(!run.worktree.exists(), "{name}");
     }
     Ok(())
+}
+
+fn refused_issue(name: &str, answer: &serde_json::Value, said: &str) -> TestResult {
+    let fakes = Fakes {
+        plan: printed(answer),
+        ..Fakes::default()
+    };
+    let (_world, run) = run(name, &fakes)?;
+    refused(&run, said, "osti guard");
+    assert!(!run.stderr.contains(PLAN), "{name}: {}", run.stderr);
+    assert!(!run.worktree.exists(), "{name}");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_an_outsiders_text_a_closed_issue_or_unseen_edits() -> TestResult {
+    let mut outsider = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    outsider["data"]["repository"]["issue"]["author"]["login"] = "outsider".into();
+    refused_issue("outsider-body", &outsider, "written or edited by outsider")?;
+
+    let mut ghost = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    ghost["data"]["repository"]["issue"]["userContentEdits"]["nodes"][0]["editor"] =
+        serde_json::Value::Null;
+    refused_issue(
+        "ghost-editor",
+        &ghost,
+        "written or edited by an account GitHub no longer names",
+    )?;
+
+    let mut closed = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    closed["data"]["repository"]["issue"]["state"] = "CLOSED".into();
+    refused_issue(
+        "closed",
+        &closed,
+        "#7 is not trusted to brief the builder: it is closed",
+    )?;
+
+    let mut unseen = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    unseen["data"]["repository"]["issue"]["userContentEdits"]["totalCount"] = 101.into();
+    refused_issue(
+        "unseen-edits",
+        &unseen,
+        "GitHub gave 1 of the issue's 101 edits",
+    )
+}
+
+#[test]
+fn loop_issue_skips_other_labels_events_but_not_a_bad_ready_event() -> TestResult {
+    let mut other = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    let events = &mut other["data"]["repository"]["issue"]["timelineItems"]["nodes"];
+    let list = events.as_array_mut().ok_or("no label events")?;
+    list.push(
+        serde_json::json!({ "createdAt": "soon", "actor": null, "label": { "name": "bug" } }),
+    );
+    list.push(serde_json::json!({ "createdAt": null, "actor": null, "label": null }));
+    let world = world(
+        "other-label",
+        &Fakes {
+            plan: printed(&other),
+            ..Fakes::default()
+        },
+        TOML,
+    )?;
+    stopped(&world, &run_in(&world, &[])?);
+
+    let mut bad = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    bad["data"]["repository"]["issue"]["timelineItems"]["nodes"][0]["createdAt"] = "soon".into();
+    refused_issue(
+        "bad-ready-event",
+        &bad,
+        "GitHub gave \"soon\", which is not a time",
+    )
 }
