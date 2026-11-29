@@ -169,7 +169,7 @@ use:
 | `time_cap` | a session reached the run's wall clock cap |
 | `spend_cap` | the loop reached its spend cap, for a loop that parks the item there. Intrada's loop ends the run at the cap instead (see below) |
 | `sensitive_diff` | the diff touches a sensitive path |
-| `no_draft` | a session's turn ended with no draft and no park note |
+| `no_draft` | a session's turn ended with no draft and no park note, or a builder ended with no hand-over note |
 | `no_process` | the item shows as being worked on, but no process is behind it |
 | `no_worktree` | the worktree for the attempt could not be made |
 | `failed_rounds` | a second review, QA or CI round failed |
@@ -178,6 +178,8 @@ use:
 | `sandbox_request` | a session is waiting on a request to go outside its sandbox |
 | `worker_request` | a session is waiting on a request from one of its workers |
 | `dialog_open` | a session is waiting on a dialog left open |
+| `waiting` | a session is waiting on nothing named, or on something the loop does not know |
+| `session_failed` | a session failed with an error |
 
 A loop that ends the run at a cap or a limit, rather than parking, writes
 no `parked` line for it. It may say why on `run_ended` with an extra field,
