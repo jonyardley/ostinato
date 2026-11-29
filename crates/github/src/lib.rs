@@ -3,10 +3,14 @@
 //! Owned by lane A (record and write). Every call goes through a [`Runner`],
 //! so tests hand in a fake and never reach GitHub; [`comment`],
 //! [`add_label`] and [`remove_label`] use [`GhCli`], the real gh on `PATH`.
-//! Errors are returned, never panics.
+//! The loop's draft pull request and its checks read go through
+//! [`AgentGh`], gh acting as the agent. Errors are returned, never panics.
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::process::{Command, Stdio};
+
+use serde_json::Value;
 
 /// What can go wrong talking to GitHub.
 #[derive(Debug, thiserror::Error)]
@@ -19,6 +23,9 @@ pub enum GithubError {
     /// gh could not be started, or its input or output failed.
     #[error("could not run gh: {0}")]
     Run(#[source] std::io::Error),
+    /// gh ran but its answer was not what was asked for.
+    #[error("gh's answer could not be read: {0}")]
+    Answer(String),
     /// gh ran and failed.
     #[error("{command} failed ({status}): {stderr}")]
     Failed {
@@ -153,15 +160,24 @@ pub struct Ran {
     pub failure: Option<String>,
     /// What it printed on standard error.
     pub stderr: String,
+    /// What it printed on standard output.
+    pub stdout: String,
 }
 
 impl Ran {
     /// A run that succeeded.
     #[must_use]
     pub fn ok() -> Self {
+        Self::printed("")
+    }
+
+    /// A run that succeeded and printed `stdout`.
+    #[must_use]
+    pub fn printed(stdout: impl Into<String>) -> Self {
         Self {
             failure: None,
             stderr: String::new(),
+            stdout: stdout.into(),
         }
     }
 
@@ -171,6 +187,7 @@ impl Ran {
         Self {
             failure: Some(status.into()),
             stderr: stderr.into(),
+            stdout: String::new(),
         }
     }
 }
@@ -193,42 +210,122 @@ pub struct GhCli;
 
 impl Runner for GhCli {
     fn run(&self, args: &[&str], stdin: &str) -> std::io::Result<Ran> {
-        let mut child = Command::new("gh")
-            .args(args)
-            .env("GH_PROMPT_DISABLED", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let input = child.stdin.take();
-        // Write standard input on its own thread while waiting, so a gh that
-        // prints a lot before reading cannot block both sides.
-        let (output, written) = std::thread::scope(|scope| {
-            let writer = scope.spawn(move || match input {
-                Some(mut pipe) => pipe.write_all(stdin.as_bytes()),
-                None => Ok(()),
-            });
-            let output = child.wait_with_output();
-            let written = writer
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("writing to gh failed")));
-            (output, written)
-        });
-        let output = output?;
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !output.status.success() {
-            let status = output.status.code().map_or_else(
-                || "killed by a signal".to_owned(),
-                |code| format!("exit {code}"),
-            );
-            return Ok(Ran::failed(status, stderr));
-        }
-        written?;
-        Ok(Ran {
-            failure: None,
-            stderr,
-        })
+        let mut gh = Command::new("gh");
+        gh.env("GH_PROMPT_DISABLED", "1");
+        run_command(gh, args, stdin)
     }
+}
+
+/// The variables, besides every `GIT_` one, that would make gh act as
+/// someone other than the agent, or on another host or repository.
+const OWNER_VARIABLES: [&str; 6] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GH_HOST",
+    "GH_REPO",
+];
+
+/// gh acting as the agent: the agent's token as `GH_TOKEN`, with the
+/// owner's tokens, host, repository and every inherited `GIT_` variable
+/// removed. The token has no `Debug` or `Display` of its own, so no
+/// message or log line can print it.
+pub struct AgentGh {
+    token: String,
+    remove: Vec<OsString>,
+}
+
+impl std::fmt::Debug for AgentGh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentGh")
+            .field("token", &"hidden")
+            .field("remove", &self.remove)
+            .finish()
+    }
+}
+
+impl AgentGh {
+    /// gh as the agent with `token`, given the names of the variables the
+    /// caller's own environment holds, such as from [`std::env::vars_os`].
+    ///
+    /// # Errors
+    ///
+    /// [`GithubError::Invalid`] for an empty token, or one holding white
+    /// space or a control character; the message never holds the token.
+    pub fn new(
+        token: String,
+        inherited: impl IntoIterator<Item = OsString>,
+    ) -> Result<Self, GithubError> {
+        if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(GithubError::Invalid(
+                "the agent's token is empty or not one word".to_owned(),
+            ));
+        }
+        let mut remove: Vec<OsString> = OWNER_VARIABLES.iter().map(OsString::from).collect();
+        for name in inherited {
+            if name.as_encoded_bytes().starts_with(b"GIT_") && !remove.contains(&name) {
+                remove.push(name);
+            }
+        }
+        Ok(Self { token, remove })
+    }
+
+    /// The gh command with the agent's environment, before its arguments.
+    #[must_use]
+    pub fn command(&self) -> Command {
+        let mut gh = Command::new("gh");
+        for name in &self.remove {
+            gh.env_remove(name);
+        }
+        gh.env("GH_TOKEN", &self.token)
+            .env("GH_PROMPT_DISABLED", "1");
+        gh
+    }
+}
+
+impl Runner for AgentGh {
+    fn run(&self, args: &[&str], stdin: &str) -> std::io::Result<Ran> {
+        run_command(self.command(), args, stdin)
+    }
+}
+
+fn run_command(mut gh: Command, args: &[&str], stdin: &str) -> std::io::Result<Ran> {
+    let mut child = gh
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let input = child.stdin.take();
+    // Write standard input on its own thread while waiting, so a gh that
+    // prints a lot before reading cannot block both sides.
+    let (output, written) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || match input {
+            Some(mut pipe) => pipe.write_all(stdin.as_bytes()),
+            None => Ok(()),
+        });
+        let output = child.wait_with_output();
+        let written = writer
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("writing to gh failed")));
+        (output, written)
+    });
+    let output = output?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        let status = output.status.code().map_or_else(
+            || "killed by a signal".to_owned(),
+            |code| format!("exit {code}"),
+        );
+        return Ok(Ran::failed(status, stderr));
+    }
+    written?;
+    Ok(Ran {
+        failure: None,
+        stderr,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+    })
 }
 
 /// Posts `body` as a comment on the issue through the real gh.
@@ -338,10 +435,184 @@ fn edit_label(
     )
 }
 
+/// Opens a draft pull request from `head` into `base` as the agent.
+///
+/// # Errors
+///
+/// As [`create_draft_pr_with`].
+pub fn create_draft_pr(
+    gh: &AgentGh,
+    repo: &str,
+    branches: (&str, &str),
+    title: &str,
+    body: &str,
+) -> Result<IssueRef, GithubError> {
+    create_draft_pr_with(gh, repo, branches, title, body)
+}
+
+/// Opens a draft pull request in `repo` from the branch `branches.1` into
+/// `branches.0` through `runner`, and returns it as gh printed its link.
+/// The body goes on standard input, and each value is joined to its flag
+/// in one argument, so a title starting with a dash stays a title.
+///
+/// # Errors
+///
+/// [`GithubError::Invalid`] for a repo that is not owner/repo, a branch
+/// that is empty, starts with a dash or holds white space, or an empty
+/// title or body; [`GithubError::Run`] or [`GithubError::Failed`] as for
+/// [`comment_with`]; [`GithubError::Answer`] when gh printed no pull
+/// request link.
+pub fn create_draft_pr_with(
+    runner: &impl Runner,
+    repo: &str,
+    branches: (&str, &str),
+    title: &str,
+    body: &str,
+) -> Result<IssueRef, GithubError> {
+    let args = draft_pr_args(repo, branches, title)?;
+    if body.trim().is_empty() {
+        return Err(GithubError::Invalid(
+            "the pull request body is empty".to_owned(),
+        ));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let printed = run_for_output(runner, "gh pr create", &args, body)?;
+    printed
+        .lines()
+        .rev()
+        .find_map(|line| IssueRef::from_url(line.trim()))
+        .ok_or_else(|| GithubError::Answer("gh pr create printed no pull request link".to_owned()))
+}
+
+/// The arguments for `gh pr create`, each value joined to its flag.
+fn draft_pr_args(
+    repo: &str,
+    (base, head): (&str, &str),
+    title: &str,
+) -> Result<Vec<String>, GithubError> {
+    IssueRef::new(repo, 1).check()?;
+    for branch in [base, head] {
+        if branch.is_empty()
+            || branch.starts_with('-')
+            || branch.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(GithubError::Invalid(format!(
+                "{branch:?} is not a branch: it must not be empty, start with a dash or hold white space"
+            )));
+        }
+    }
+    if title.trim().is_empty() || title.chars().any(char::is_control) {
+        return Err(GithubError::Invalid(
+            "the pull request title must be one line of text".to_owned(),
+        ));
+    }
+    Ok(vec![
+        "pr".to_owned(),
+        "create".to_owned(),
+        "--draft".to_owned(),
+        format!("--repo={repo}"),
+        format!("--base={base}"),
+        format!("--head={head}"),
+        format!("--title={title}"),
+        "--body-file=-".to_owned(),
+    ])
+}
+
+/// How a commit's checks stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Checks {
+    /// Every check finished and none failed.
+    Pass,
+    /// At least one check finished and failed, was cancelled or timed out.
+    Fail,
+    /// None yet, or some still to finish.
+    Pending,
+}
+
+/// The checks on commit `sha` in `repo`, as the agent.
+///
+/// # Errors
+///
+/// As [`commit_checks_with`].
+pub fn commit_checks(gh: &AgentGh, repo: &str, sha: &str) -> Result<Checks, GithubError> {
+    commit_checks_with(gh, repo, sha)
+}
+
+/// The check runs on commit `sha` in `repo` through `runner`, read from
+/// `repos/OWNER/REPO/commits/SHA/check-runs`, so a later push to the
+/// branch never changes the answer. GitHub gives each check's latest run.
+/// Commit statuses, the older API, are not read.
+///
+/// # Errors
+///
+/// [`GithubError::Invalid`] for a repo that is not owner/repo or a sha
+/// that is not 40 hex digits; [`GithubError::Run`] or
+/// [`GithubError::Failed`] as for [`comment_with`]; [`GithubError::Answer`]
+/// when gh's answer is not the check runs, or holds more than one page.
+pub fn commit_checks_with(
+    runner: &impl Runner,
+    repo: &str,
+    sha: &str,
+) -> Result<Checks, GithubError> {
+    IssueRef::new(repo, 1).check()?;
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(GithubError::Invalid(format!(
+            "{sha:?} is not a commit's full sha"
+        )));
+    }
+    let endpoint = format!("repos/{repo}/commits/{sha}/check-runs?per_page=100");
+    let printed = run_for_output(runner, "gh api", &["api", "--method=GET", &endpoint], "")?;
+    parse_checks(&printed)
+}
+
+fn parse_checks(printed: &str) -> Result<Checks, GithubError> {
+    let unreadable = || GithubError::Answer("the check runs were not in the answer".to_owned());
+    let answer: Value = serde_json::from_str(printed).map_err(|_| unreadable())?;
+    let runs = answer
+        .get("check_runs")
+        .and_then(Value::as_array)
+        .ok_or_else(unreadable)?;
+    let total = answer
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(unreadable)?;
+    if total != runs.len() as u64 {
+        return Err(GithubError::Answer(format!(
+            "{total} check runs, but only {} in one page",
+            runs.len()
+        )));
+    }
+    let mut pending = runs.is_empty();
+    for run in runs {
+        let status = run.get("status").and_then(Value::as_str);
+        let conclusion = run.get("conclusion").and_then(Value::as_str);
+        match (status, conclusion) {
+            (Some("completed"), Some("success" | "neutral" | "skipped")) => {}
+            (Some("completed"), _) => return Ok(Checks::Fail),
+            _ => pending = true,
+        }
+    }
+    Ok(if pending {
+        Checks::Pending
+    } else {
+        Checks::Pass
+    })
+}
+
 fn run(runner: &impl Runner, command: &str, args: &[&str], stdin: &str) -> Result<(), GithubError> {
+    run_for_output(runner, command, args, stdin).map(drop)
+}
+
+fn run_for_output(
+    runner: &impl Runner,
+    command: &str,
+    args: &[&str],
+    stdin: &str,
+) -> Result<String, GithubError> {
     let ran = runner.run(args, stdin).map_err(GithubError::Run)?;
     match ran.failure {
-        None => Ok(()),
+        None => Ok(ran.stdout),
         Some(status) => Err(GithubError::Failed {
             command: command.to_owned(),
             status,
@@ -494,6 +765,190 @@ mod tests {
             Err(GithubError::Invalid(_))
         ));
         assert_eq!(gh.calls(), Vec::new());
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn a_draft_joins_each_value_to_its_flag_and_sends_the_body_on_standard_input() {
+        let gh = Fake::answering(|| Ok(Ran::printed("https://github.com/o/r/pull/9\n")));
+        let pr =
+            create_draft_pr_with(&gh, "o/r", ("main", "loop/7"), "-x --merge", "note").unwrap();
+        assert_eq!(pr, IssueRef::new("o/r", 9));
+        assert_eq!(
+            gh.calls(),
+            [(
+                strings(&[
+                    "pr",
+                    "create",
+                    "--draft",
+                    "--repo=o/r",
+                    "--base=main",
+                    "--head=loop/7",
+                    "--title=-x --merge",
+                    "--body-file=-",
+                ]),
+                "note".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_bad_draft_never_reaches_gh() {
+        let gh = Fake::answering(|| Ok(Ran::printed("https://github.com/o/r/pull/9")));
+        for (repo, base, head, title, body) in [
+            ("o", "main", "loop/7", "t", "b"),
+            ("o/r", "-main", "loop/7", "t", "b"),
+            ("o/r", "main", "--admin", "t", "b"),
+            ("o/r", "main", "", "t", "b"),
+            ("o/r", "main", "loop 7", "t", "b"),
+            ("o/r", "main", "loop/7", " ", "b"),
+            ("o/r", "main", "loop/7", "a\nb", "b"),
+            ("o/r", "main", "loop/7", "t", "\n"),
+        ] {
+            let err = create_draft_pr_with(&gh, repo, (base, head), title, body).unwrap_err();
+            assert!(matches!(err, GithubError::Invalid(_)), "{err}");
+        }
+        assert_eq!(gh.calls(), Vec::new());
+    }
+
+    #[test]
+    fn a_draft_with_no_link_printed_is_an_error() {
+        let gh = Fake::answering(|| Ok(Ran::printed("Creating pull request\n")));
+        let err = create_draft_pr_with(&gh, "o/r", ("main", "loop/7"), "t", "b").unwrap_err();
+        assert!(matches!(err, GithubError::Answer(_)), "{err}");
+    }
+
+    #[test]
+    fn checks_are_read_for_the_pinned_commit() {
+        let gh = Fake::answering(|| Ok(Ran::printed(r#"{"total_count":0,"check_runs":[]}"#)));
+        assert_eq!(
+            commit_checks_with(&gh, "o/r", SHA).unwrap(),
+            Checks::Pending
+        );
+        let endpoint = format!("repos/o/r/commits/{SHA}/check-runs?per_page=100");
+        assert_eq!(
+            gh.calls(),
+            [(strings(&["api", "--method=GET", &endpoint]), String::new())]
+        );
+        for sha in ["main", "-x", &SHA[1..], &format!("{}g", &SHA[1..])] {
+            assert!(matches!(
+                commit_checks_with(&gh, "o/r", sha),
+                Err(GithubError::Invalid(_))
+            ));
+        }
+    }
+
+    fn checks_of(runs: &[(&str, Option<&str>)]) -> Result<Checks, GithubError> {
+        let runs: Vec<Value> = runs
+            .iter()
+            .map(|(status, conclusion)| serde_json::json!({"status": status, "conclusion": conclusion}))
+            .collect();
+        parse_checks(
+            &serde_json::json!({"total_count": runs.len(), "check_runs": runs}).to_string(),
+        )
+    }
+
+    #[test]
+    fn each_check_state_is_read() {
+        let done = ("completed", Some("success"));
+        assert_eq!(
+            checks_of(&[done, ("completed", Some("skipped"))]).unwrap(),
+            Checks::Pass
+        );
+        assert_eq!(checks_of(&[]).unwrap(), Checks::Pending);
+        assert_eq!(
+            checks_of(&[done, ("in_progress", None)]).unwrap(),
+            Checks::Pending
+        );
+        assert_eq!(
+            checks_of(&[done, ("queued", None)]).unwrap(),
+            Checks::Pending
+        );
+        for conclusion in [
+            "failure",
+            "cancelled",
+            "timed_out",
+            "action_required",
+            "stale",
+            "new",
+        ] {
+            let checks = checks_of(&[("queued", None), ("completed", Some(conclusion))]);
+            assert_eq!(checks.unwrap(), Checks::Fail, "{conclusion}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_or_partial_answer_is_an_error() {
+        for printed in [
+            "",
+            "[]",
+            r#"{"check_runs":[]}"#,
+            r#"{"total_count":101,"check_runs":[]}"#,
+        ] {
+            assert!(
+                matches!(parse_checks(printed), Err(GithubError::Answer(_))),
+                "{printed}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_agents_gh_sets_its_token_and_removes_the_owners() {
+        let gh = AgentGh::new(
+            "agent-test-value".to_owned(),
+            ["PATH", "GIT_CONFIG_COUNT", "GIT_DIR", "GH_TOKEN"].map(OsString::from),
+        )
+        .unwrap();
+        let envs: Vec<(String, Option<String>)> = gh
+            .command()
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let set: Vec<_> = envs.iter().filter(|(_, value)| value.is_some()).collect();
+        assert_eq!(
+            set,
+            [
+                &("GH_PROMPT_DISABLED".to_owned(), Some("1".to_owned())),
+                &("GH_TOKEN".to_owned(), Some("agent-test-value".to_owned())),
+            ]
+        );
+        let mut removed: Vec<_> = envs
+            .iter()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        removed.sort_unstable();
+        assert_eq!(
+            removed,
+            [
+                "GH_ENTERPRISE_TOKEN",
+                "GH_HOST",
+                "GH_REPO",
+                "GITHUB_ENTERPRISE_TOKEN",
+                "GITHUB_TOKEN",
+                "GIT_CONFIG_COUNT",
+                "GIT_DIR",
+            ]
+        );
+        assert!(!format!("{gh:?}").contains("agent-test-value"));
+    }
+
+    #[test]
+    fn the_agents_gh_refuses_a_missing_token_without_echoing_it() {
+        for token in ["", "two words", "line\n"] {
+            let err = AgentGh::new(token.to_owned(), []).unwrap_err();
+            assert!(matches!(err, GithubError::Invalid(_)));
+            if !token.is_empty() {
+                assert!(!err.to_string().contains(token.trim()));
+                assert!(!format!("{err:?}").contains(token.trim()));
+            }
+        }
     }
 
     #[test]

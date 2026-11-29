@@ -169,6 +169,7 @@ dependencies = [
 name = "ostinato-github"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "thiserror",
 ]
 
@@ -185,7 +186,9 @@ dependencies = [
 name = "ostinato-loop"
 version = "0.1.0"
 dependencies = [
+ "ostinato-github",
  "ostinato-project",
+ "ostinato-record",
  "serde_json",
  "thiserror",
 ]
