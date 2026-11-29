@@ -184,6 +184,11 @@ dependencies = [
 [[package]]
 name = "ostinato-loop"
 version = "0.1.0"
+dependencies = [
+ "ostinato-project",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "ostinato-price"
