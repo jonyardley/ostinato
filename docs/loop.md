@@ -136,9 +136,11 @@ pick rules, with Intrada's own parts taken out (hdn#12, decision 2):
 - No open issue blocks it, and it does not carry the needs-owner label.
 
 Today osti checks only the first three before it briefs the builder: the
-issue is open, the owner's label is newer than the body's last edit, and
-the body's author is trusted. The sections, Design, blocker and
-needs-owner rules are lane 3b's (#65).
+issue is open, the latest ready label is the owner's and newer than the
+body's last edit, and everyone who wrote or edited the body is the owner
+or the agent. The sections, Design, blocker and needs-owner rules are lane
+3b's (#65). An issue that fails a check today gets no comment and no
+record line; osti prints the error and stops.
 
 An issue that fails a rule gets one comment listing every rule it failed,
 and no more until the plan or the label changes. Comments, plans and
@@ -223,7 +225,8 @@ error that names the variable. A debug build reads `OSTINATO_LOOP_CLAUDE`
 first, for the tests.
 
 osti reads each session's transcript from `$CLAUDE_CONFIG_DIR/projects`,
-else from `$HOME/.claude/projects`, and so does `osti price`. The session
+else from `$HOME/.claude/projects`; `osti price` searches both, the
+config folder first. The session
 inherits osti's environment, so the two must agree, or osti cannot find
 the session's transcript.
 
@@ -232,10 +235,13 @@ parked or interrupted. It then prices the attempt. When the stop fails,
 osti says so and leaves the attempt unpriced; a builder that finished with
 a hand-over note then gets no draft, and the attempt ends `failed` with no
 park. The attempt is also left unpriced when `claude agents` no longer
-lists the session, so osti cannot learn its full id. When claude cannot start the
-session (it fails, takes too long or prints no id), osti returns early
-without that stop; starting the session then stops every live session in
-the folder and says so.
+lists the session, or the listing fails, when osti had not already
+learnt its full id. When claude cannot start the
+session, osti returns early without that stop. If claude says the folder
+is not trusted, the attempt ends `failed` with no park and osti removes the
+worktree. Otherwise (claude fails, takes too long or prints no id),
+starting the session stops every live session in the folder, and the
+issue parks with `session_failed`, unless `osti loop` was being stopped.
 
 ## Stopping
 
