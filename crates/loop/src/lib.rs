@@ -2,7 +2,9 @@
 //! pick the next. Owned by loop lanes 3a, 3b, 3c, 10 and 11, which fill it
 //! in; docs/loop.md is the design.
 
+pub mod finish;
 pub mod limits;
+pub mod lines;
 pub mod park;
 pub mod session;
 pub mod spend;

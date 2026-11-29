@@ -3,10 +3,16 @@
 //! Owned by lane A (record and write). Every call goes through a [`Runner`],
 //! so tests hand in a fake and never reach GitHub; [`comment`],
 //! [`add_label`] and [`remove_label`] use [`GhCli`], the real gh on `PATH`.
-//! Errors are returned, never panics.
+//! The loop's draft pull request and its checks read go through
+//! [`AgentGh`], gh acting as the agent. Errors are returned, never panics.
 
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+use serde_json::Value;
 
 /// What can go wrong talking to GitHub.
 #[derive(Debug, thiserror::Error)]
@@ -19,6 +25,9 @@ pub enum GithubError {
     /// gh could not be started, or its input or output failed.
     #[error("could not run gh: {0}")]
     Run(#[source] std::io::Error),
+    /// gh ran but its answer was not what was asked for.
+    #[error("gh's answer could not be read: {0}")]
+    Answer(String),
     /// gh ran and failed.
     #[error("{command} failed ({status}): {stderr}")]
     Failed {
@@ -153,15 +162,24 @@ pub struct Ran {
     pub failure: Option<String>,
     /// What it printed on standard error.
     pub stderr: String,
+    /// What it printed on standard output.
+    pub stdout: String,
 }
 
 impl Ran {
     /// A run that succeeded.
     #[must_use]
     pub fn ok() -> Self {
+        Self::printed("")
+    }
+
+    /// A run that succeeded and printed `stdout`.
+    #[must_use]
+    pub fn printed(stdout: impl Into<String>) -> Self {
         Self {
             failure: None,
             stderr: String::new(),
+            stdout: stdout.into(),
         }
     }
 
@@ -171,6 +189,7 @@ impl Ran {
         Self {
             failure: Some(status.into()),
             stderr: stderr.into(),
+            stdout: String::new(),
         }
     }
 }
@@ -193,42 +212,146 @@ pub struct GhCli;
 
 impl Runner for GhCli {
     fn run(&self, args: &[&str], stdin: &str) -> std::io::Result<Ran> {
-        let mut child = Command::new("gh")
-            .args(args)
-            .env("GH_PROMPT_DISABLED", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let input = child.stdin.take();
-        // Write standard input on its own thread while waiting, so a gh that
-        // prints a lot before reading cannot block both sides.
-        let (output, written) = std::thread::scope(|scope| {
-            let writer = scope.spawn(move || match input {
-                Some(mut pipe) => pipe.write_all(stdin.as_bytes()),
-                None => Ok(()),
-            });
-            let output = child.wait_with_output();
-            let written = writer
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("writing to gh failed")));
-            (output, written)
-        });
-        let output = output?;
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !output.status.success() {
-            let status = output.status.code().map_or_else(
-                || "killed by a signal".to_owned(),
-                |code| format!("exit {code}"),
-            );
-            return Ok(Ran::failed(status, stderr));
+        let mut gh = Command::new("gh");
+        gh.env("GH_PROMPT_DISABLED", "1");
+        run_command(gh, args, stdin)
+    }
+}
+
+/// The only variables gh as the agent inherits: what it needs to find
+/// itself, its home and temporary folders, the locale, certificates and
+/// proxies. Every other one, tokens, `GH_HOST`, `GH_REPO`, `GH_CONFIG_DIR`
+/// and every `GIT_` one included, is left behind.
+const AGENT_VARIABLES: [&str; 16] = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+];
+
+/// gh acting as the agent: started from an empty environment with only
+/// [`AGENT_VARIABLES`] copied in, the agent's token as `GH_TOKEN`, and a
+/// fixed working folder outside any session's worktree. The token has no
+/// `Debug` or `Display` of its own, and the command holding it is never
+/// handed out, so no message or log line can print it.
+pub struct AgentGh {
+    token: String,
+    workdir: PathBuf,
+    program: OsString,
+}
+
+impl std::fmt::Debug for AgentGh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentGh")
+            .field("token", &"hidden")
+            .field("workdir", &self.workdir)
+            .field("program", &self.program)
+            .finish()
+    }
+}
+
+impl AgentGh {
+    /// gh as the agent with `token`, run from `workdir`, such as the
+    /// owner's checkout root or the temporary folder, never a session's
+    /// worktree.
+    ///
+    /// # Errors
+    ///
+    /// [`GithubError::Invalid`] for an empty token, or one holding white
+    /// space or a control character, or a working folder that is not an
+    /// absolute path; the message never holds the token.
+    pub fn new(token: String, workdir: impl Into<PathBuf>) -> Result<Self, GithubError> {
+        if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(GithubError::Invalid(
+                "the agent's token is empty or not one word".to_owned(),
+            ));
         }
-        written?;
-        Ok(Ran {
-            failure: None,
-            stderr,
+        let workdir = workdir.into();
+        if !workdir.is_absolute() {
+            return Err(GithubError::Invalid(format!(
+                "gh as the agent needs an absolute working folder, not {}",
+                workdir.display()
+            )));
+        }
+        Ok(Self {
+            token,
+            workdir,
+            program: OsString::from("gh"),
         })
     }
+
+    fn command(&self) -> Command {
+        let mut gh = Command::new(&self.program);
+        gh.env_clear().current_dir(&self.workdir);
+        for name in AGENT_VARIABLES {
+            if let Some(value) = std::env::var_os(name) {
+                gh.env(name, value);
+            }
+        }
+        gh.env("GH_TOKEN", &self.token)
+            .env("GH_PROMPT_DISABLED", "1");
+        gh
+    }
+}
+
+impl Runner for AgentGh {
+    fn run(&self, args: &[&str], stdin: &str) -> std::io::Result<Ran> {
+        run_command(self.command(), args, stdin)
+    }
+}
+
+fn run_command(mut gh: Command, args: &[&str], stdin: &str) -> std::io::Result<Ran> {
+    let mut child = gh
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let input = child.stdin.take();
+    // Write standard input on its own thread while waiting, so a gh that
+    // prints a lot before reading cannot block both sides.
+    let (output, written) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || match input {
+            Some(mut pipe) => pipe.write_all(stdin.as_bytes()),
+            None => Ok(()),
+        });
+        let output = child.wait_with_output();
+        let written = writer
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("writing to gh failed")));
+        (output, written)
+    });
+    let output = output?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        let status = output.status.code().map_or_else(
+            || "killed by a signal".to_owned(),
+            |code| format!("exit {code}"),
+        );
+        return Ok(Ran {
+            failure: Some(status),
+            stderr,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        });
+    }
+    written?;
+    Ok(Ran {
+        failure: None,
+        stderr,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+    })
 }
 
 /// Posts `body` as a comment on the issue through the real gh.
@@ -338,10 +461,457 @@ fn edit_label(
     )
 }
 
+/// The two branches of a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Branches<'a> {
+    /// The branch the pull request merges into, such as `main`.
+    pub base: &'a str,
+    /// The branch holding the work, such as `loop/7`.
+    pub head: &'a str,
+}
+
+/// A draft pull request as opened: where it is, and the commit its head
+/// branch was at, which the checks read is pinned to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DraftPr {
+    /// The pull request.
+    pub pr: IssueRef,
+    /// The full sha of its head commit when it was opened.
+    pub head_sha: String,
+}
+
+/// Opens a draft pull request from `branches.head` into `branches.base`
+/// as the agent.
+///
+/// # Errors
+///
+/// As [`create_draft_pr_with`].
+pub fn create_draft_pr(
+    gh: &AgentGh,
+    repo: &str,
+    branches: Branches<'_>,
+    title: &str,
+    body: &str,
+) -> Result<DraftPr, GithubError> {
+    create_draft_pr_with(gh, repo, branches, title, body)
+}
+
+/// Opens a draft pull request in `repo` from `branches.head` into
+/// `branches.base` through `runner`, then reads its head commit. The body
+/// goes on standard input, and each value is joined to its flag in one
+/// argument, so a title starting with a dash stays a title.
+///
+/// # Errors
+///
+/// [`GithubError::Invalid`] for a repo that is not owner/repo, a branch
+/// that is empty, starts with a dash or holds white space, or an empty
+/// title or body; [`GithubError::Run`] or [`GithubError::Failed`] as for
+/// [`comment_with`]; [`GithubError::Answer`] when gh printed no pull
+/// request link, a link to another repo, or no head sha.
+pub fn create_draft_pr_with(
+    runner: &impl Runner,
+    repo: &str,
+    branches: Branches<'_>,
+    title: &str,
+    body: &str,
+) -> Result<DraftPr, GithubError> {
+    let args = draft_pr_args(repo, branches, title)?;
+    if body.trim().is_empty() {
+        return Err(GithubError::Invalid(
+            "the pull request body is empty".to_owned(),
+        ));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let printed = run_for_output(runner, "gh pr create", &args, body)?;
+    let pr = printed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| line.contains("/pull/"))
+        .find_map(IssueRef::from_url)
+        .ok_or_else(|| {
+            GithubError::Answer("gh pr create printed no pull request link".to_owned())
+        })?;
+    if !pr.repo.eq_ignore_ascii_case(repo) {
+        return Err(GithubError::Answer(format!(
+            "gh pr create printed a link to {}#{}, not to {repo}",
+            pr.repo, pr.number
+        )));
+    }
+    let endpoint = format!("repos/{repo}/pulls/{}", pr.number);
+    let printed = run_for_output(runner, "gh api", &["api", "--method=GET", &endpoint], "")?;
+    let answer: Value = serde_json::from_str(&printed)
+        .map_err(|_| GithubError::Answer("the pull request was not in the answer".to_owned()))?;
+    let head_sha = answer
+        .pointer("/head/sha")
+        .and_then(Value::as_str)
+        .filter(|sha| is_sha(sha))
+        .ok_or_else(|| {
+            GithubError::Answer("the pull request's head sha was not in the answer".to_owned())
+        })?
+        .to_owned();
+    Ok(DraftPr { pr, head_sha })
+}
+
+/// The arguments for `gh pr create`, each value joined to its flag.
+fn draft_pr_args(
+    repo: &str,
+    Branches { base, head }: Branches<'_>,
+    title: &str,
+) -> Result<Vec<String>, GithubError> {
+    IssueRef::new(repo, 1).check()?;
+    check_branch(base)?;
+    check_branch(head)?;
+    if title.trim().is_empty() || title.chars().any(char::is_control) {
+        return Err(GithubError::Invalid(
+            "the pull request title must be one line of text".to_owned(),
+        ));
+    }
+    Ok(vec![
+        "pr".to_owned(),
+        "create".to_owned(),
+        "--draft".to_owned(),
+        format!("--repo={repo}"),
+        format!("--base={base}"),
+        format!("--head={head}"),
+        format!("--title={title}"),
+        "--body-file=-".to_owned(),
+    ])
+}
+
+fn check_branch(branch: &str) -> Result<(), GithubError> {
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(GithubError::Invalid(format!(
+            "{branch:?} is not a branch: it must not be empty, start with a dash or hold white space"
+        )));
+    }
+    Ok(())
+}
+
+fn is_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// How a commit's checks stand against its base branch's required checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Checks {
+    /// Every required check has a successful run or status on the commit,
+    /// and nothing on it failed.
+    Pass,
+    /// A check run or status failed, was cancelled or timed out, or a
+    /// required check was only skipped or neutral.
+    Fail,
+    /// A required check has no result yet, or is still to finish.
+    Pending,
+    /// The base branch's rulesets and protection require no checks, so
+    /// nothing can say the commit passed.
+    NoRequiredChecks,
+}
+
+/// The checks on commit `sha` in `repo`, against `base`'s required
+/// checks, as the agent.
+///
+/// # Errors
+///
+/// As [`commit_checks_with`].
+pub fn commit_checks(
+    gh: &AgentGh,
+    repo: &str,
+    base: &str,
+    sha: &str,
+) -> Result<Checks, GithubError> {
+    commit_checks_with(gh, repo, base, sha)
+}
+
+/// The checks on commit `sha` in `repo` through `runner`. The required
+/// check names come from `base`'s rulesets
+/// (`repos/OWNER/REPO/rules/branches/BASE`) and its classic protection,
+/// read from the branch (`repos/OWNER/REPO/branches/BASE`), each with the
+/// app it is pinned to; the results from the commit's check runs and its
+/// commit statuses, both pinned to `sha`, so a later push never changes
+/// the answer. Any read that fails leaves the required checks unknown and
+/// is an error.
+///
+/// # Errors
+///
+/// [`GithubError::Invalid`] for a repo that is not owner/repo, a base
+/// that is not a plain branch name, or a sha that is not 40 hex digits;
+/// [`GithubError::Run`] or [`GithubError::Failed`] as for [`comment_with`];
+/// [`GithubError::Answer`] when an answer cannot be read, may hold more
+/// than one page, or holds a ruleset rule not judged here.
+pub fn commit_checks_with(
+    runner: &impl Runner,
+    repo: &str,
+    base: &str,
+    sha: &str,
+) -> Result<Checks, GithubError> {
+    IssueRef::new(repo, 1).check()?;
+    check_branch(base)?;
+    if !base
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+    {
+        return Err(GithubError::Invalid(format!(
+            "{base:?} is not a base branch the checks can be read for"
+        )));
+    }
+    if !is_sha(sha) {
+        return Err(GithubError::Invalid(format!(
+            "{sha:?} is not a commit's full sha"
+        )));
+    }
+    let rules = format!("repos/{repo}/rules/branches/{base}?per_page=100");
+    let mut required = Required::new();
+    ruleset_checks(
+        &run_for_output(runner, "gh api", &["api", "--method=GET", &rules], "")?,
+        &mut required,
+    )?;
+    let branch = format!("repos/{repo}/branches/{base}");
+    classic_checks(
+        &run_for_output(runner, "gh api", &["api", "--method=GET", &branch], "")?,
+        &mut required,
+    )?;
+    if required.is_empty() {
+        return Ok(Checks::NoRequiredChecks);
+    }
+    let runs = format!("repos/{repo}/commits/{sha}/check-runs?per_page=100");
+    let runs = run_for_output(runner, "gh api", &["api", "--method=GET", &runs], "")?;
+    let statuses = format!("repos/{repo}/commits/{sha}/status?per_page=100");
+    let statuses = run_for_output(runner, "gh api", &["api", "--method=GET", &statuses], "")?;
+    judge(&required, &runs, &statuses)
+}
+
+/// Each required check: its name, and the app it is pinned to, if any. A
+/// name pinned by two sources is two requirements, each met on its own.
+type Required = BTreeSet<(String, Option<u64>)>;
+
+fn require(required: &mut Required, name: &str, app: Option<&Value>) {
+    let app = app.and_then(Value::as_u64).filter(|app| *app > 0);
+    required.insert((name.to_owned(), app));
+}
+
+fn unreadable(what: &str) -> GithubError {
+    GithubError::Answer(format!("the {what} were not in the answer"))
+}
+
+/// Ruleset rules that never hold back a commit whose checks are done.
+const RULES_WITHOUT_CHECKS: [&str; 13] = [
+    "creation",
+    "update",
+    "deletion",
+    "non_fast_forward",
+    "required_linear_history",
+    "required_signatures",
+    "pull_request",
+    "merge_queue",
+    "commit_message_pattern",
+    "commit_author_email_pattern",
+    "committer_email_pattern",
+    "branch_name_pattern",
+    "tag_name_pattern",
+];
+
+/// The rules read asks for 100 a page and its answer has no count, so a
+/// full page may have more behind it. A rule of a kind not judged here,
+/// required workflows among them, leaves the required checks unknown.
+fn ruleset_checks(printed: &str, required: &mut Required) -> Result<(), GithubError> {
+    let bad = || unreadable("branch rules");
+    let rules: Value = serde_json::from_str(printed).map_err(|_| bad())?;
+    let rules = rules.as_array().ok_or_else(bad)?;
+    if rules.len() >= 100 {
+        return Err(GithubError::Answer(format!(
+            "{} branch rules may be only the first page",
+            rules.len()
+        )));
+    }
+    for rule in rules {
+        let kind = rule.get("type").and_then(Value::as_str).ok_or_else(bad)?;
+        if RULES_WITHOUT_CHECKS.contains(&kind) {
+            continue;
+        }
+        if kind != "required_status_checks" {
+            return Err(GithubError::Answer(format!(
+                "the base branch has a {kind} rule, which the checks are not judged against"
+            )));
+        }
+        let checks = rule
+            .pointer("/parameters/required_status_checks")
+            .and_then(Value::as_array)
+            .ok_or_else(bad)?;
+        for check in checks {
+            let name = check
+                .get("context")
+                .and_then(Value::as_str)
+                .ok_or_else(bad)?;
+            require(required, name, check.get("integration_id"));
+        }
+    }
+    Ok(())
+}
+
+/// The classic protection's required checks, from the branch read, which
+/// any repo reader may make. A protected branch whose required checks are
+/// missing from the answer leaves them unknown.
+fn classic_checks(printed: &str, required: &mut Required) -> Result<(), GithubError> {
+    let bad = || unreadable("required status checks");
+    let branch: Value = serde_json::from_str(printed).map_err(|_| bad())?;
+    if !branch
+        .get("protected")
+        .and_then(Value::as_bool)
+        .ok_or_else(bad)?
+    {
+        return Ok(());
+    }
+    let answer = branch
+        .pointer("/protection/required_status_checks")
+        .ok_or_else(bad)?;
+    let mut pinned = BTreeSet::new();
+    for check in answer
+        .get("checks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = check
+            .get("context")
+            .and_then(Value::as_str)
+            .ok_or_else(bad)?;
+        require(required, name, check.get("app_id"));
+        pinned.insert(name);
+    }
+    for name in answer
+        .get("contexts")
+        .and_then(Value::as_array)
+        .ok_or_else(bad)?
+    {
+        let name = name.as_str().ok_or_else(bad)?;
+        if !pinned.contains(name) {
+            require(required, name, None);
+        }
+    }
+    Ok(())
+}
+
+/// What one check run or commit status says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Passed,
+    Failed,
+    Pending,
+    SkippedOrNeutral,
+}
+
+/// One check run or commit status: its name, the app that posted it (a
+/// commit status has none), and what it says.
+struct Report<'a> {
+    name: &'a str,
+    app: Option<u64>,
+    seen: Seen,
+}
+
+fn one_page<'a>(answer: &'a Value, list: &str, what: &str) -> Result<&'a Vec<Value>, GithubError> {
+    let items = answer
+        .get(list)
+        .and_then(Value::as_array)
+        .ok_or_else(|| unreadable(what))?;
+    let total = answer
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| unreadable(what))?;
+    if total != items.len() as u64 {
+        return Err(GithubError::Answer(format!(
+            "{total} {what}, but only {} in one page",
+            items.len()
+        )));
+    }
+    Ok(items)
+}
+
+/// Every check run and status on the commit, judged against the required
+/// checks. Any failure is a fail, required or not. Each required check
+/// then needs a success, from a check run by its pinned app when it has
+/// one, so a same-named run or status from elsewhere never counts; one
+/// only skipped or neutral is a fail.
+fn judge(required: &Required, runs: &str, statuses: &str) -> Result<Checks, GithubError> {
+    let runs: Value = serde_json::from_str(runs).map_err(|_| unreadable("check runs"))?;
+    let statuses: Value =
+        serde_json::from_str(statuses).map_err(|_| unreadable("commit statuses"))?;
+    let mut reports: Vec<Report<'_>> = Vec::new();
+    for run in one_page(&runs, "check_runs", "check runs")? {
+        let name = run
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| unreadable("check runs"))?;
+        let status = run.get("status").and_then(Value::as_str);
+        let conclusion = run.get("conclusion").and_then(Value::as_str);
+        let seen = match (status, conclusion) {
+            (Some("completed"), Some("success")) => Seen::Passed,
+            (Some("completed"), Some("neutral" | "skipped")) => Seen::SkippedOrNeutral,
+            (Some("completed"), Some(other)) if !matches!(other, "stale" | "action_required") => {
+                Seen::Failed
+            }
+            _ => Seen::Pending,
+        };
+        let app = run.pointer("/app/id").and_then(Value::as_u64);
+        reports.push(Report { name, app, seen });
+    }
+    for status in one_page(&statuses, "statuses", "commit statuses")? {
+        let name = status
+            .get("context")
+            .and_then(Value::as_str)
+            .ok_or_else(|| unreadable("commit statuses"))?;
+        let seen = match status.get("state").and_then(Value::as_str) {
+            Some("success") => Seen::Passed,
+            Some("failure" | "error") => Seen::Failed,
+            _ => Seen::Pending,
+        };
+        reports.push(Report {
+            name,
+            app: None,
+            seen,
+        });
+    }
+    if reports.iter().any(|report| report.seen == Seen::Failed) {
+        return Ok(Checks::Fail);
+    }
+    let mut pending = false;
+    for (name, app) in required {
+        let results: Vec<Seen> = reports
+            .iter()
+            .filter(|report| report.name == name && (app.is_none() || report.app == *app))
+            .map(|report| report.seen)
+            .collect();
+        if results.is_empty() || results.contains(&Seen::Pending) {
+            pending = true;
+        } else if !results.contains(&Seen::Passed) {
+            return Ok(Checks::Fail);
+        }
+    }
+    Ok(if pending {
+        Checks::Pending
+    } else {
+        Checks::Pass
+    })
+}
+
 fn run(runner: &impl Runner, command: &str, args: &[&str], stdin: &str) -> Result<(), GithubError> {
+    run_for_output(runner, command, args, stdin).map(drop)
+}
+
+fn run_for_output(
+    runner: &impl Runner,
+    command: &str,
+    args: &[&str],
+    stdin: &str,
+) -> Result<String, GithubError> {
     let ran = runner.run(args, stdin).map_err(GithubError::Run)?;
     match ran.failure {
-        None => Ok(()),
+        None => Ok(ran.stdout),
         Some(status) => Err(GithubError::Failed {
             command: command.to_owned(),
             status,
@@ -357,17 +927,20 @@ mod tests {
 
     type Call = (Vec<String>, String);
 
+    type Answer = Box<dyn Fn(&str) -> std::io::Result<Ran>>;
+
     /// A gh that remembers what it was asked and answers as told.
     struct Fake {
         calls: RefCell<Vec<Call>>,
-        answer: fn() -> std::io::Result<Ran>,
+        answer: Answer,
     }
 
     impl Fake {
-        fn answering(answer: fn() -> std::io::Result<Ran>) -> Self {
+        /// Answers each call from its last argument.
+        fn answering(answer: impl Fn(&str) -> std::io::Result<Ran> + 'static) -> Self {
             Self {
                 calls: RefCell::new(Vec::new()),
-                answer,
+                answer: Box::new(answer),
             }
         }
 
@@ -381,7 +954,7 @@ mod tests {
             self.calls
                 .borrow_mut()
                 .push((strings(args), stdin.to_owned()));
-            (self.answer)()
+            (self.answer)(args.last().copied().unwrap_or_default())
         }
     }
 
@@ -391,7 +964,7 @@ mod tests {
 
     #[test]
     fn a_comment_sends_its_body_on_standard_input() {
-        let gh = Fake::answering(|| Ok(Ran::ok()));
+        let gh = Fake::answering(|_| Ok(Ran::ok()));
         let issue = IssueRef::new("jonyardley/intrada", 2806);
         let body = "**Ostinato: built**\n\nIt's \"done\"; `$(rm -rf /)` stays text.";
         comment_with(&gh, &issue, body).unwrap();
@@ -414,7 +987,7 @@ mod tests {
 
     #[test]
     fn labels_are_added_and_removed() {
-        let gh = Fake::answering(|| Ok(Ran::ok()));
+        let gh = Fake::answering(|_| Ok(Ran::ok()));
         let issue = IssueRef::new("o/r", 7);
         add_label_with(&gh, &issue, "needs-owner").unwrap();
         remove_label_with(&gh, &issue, "in-flight").unwrap();
@@ -444,7 +1017,7 @@ mod tests {
 
     #[test]
     fn a_failing_gh_is_an_error_with_its_message() {
-        let gh = Fake::answering(|| Ok(Ran::failed("exit 1", "HTTP 404: Not Found\n")));
+        let gh = Fake::answering(|_| Ok(Ran::failed("exit 1", "HTTP 404: Not Found\n")));
         let err = comment_with(&gh, &IssueRef::new("o/r", 1), "hi").unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -456,14 +1029,14 @@ mod tests {
 
     #[test]
     fn a_gh_that_will_not_start_is_an_error() {
-        let gh = Fake::answering(|| Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        let gh = Fake::answering(|_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
         let err = remove_label_with(&gh, &IssueRef::new("o/r", 1), "x").unwrap_err();
         assert!(matches!(err, GithubError::Run(_)), "{err}");
     }
 
     #[test]
     fn bad_requests_never_reach_gh() {
-        let gh = Fake::answering(|| Ok(Ran::ok()));
+        let gh = Fake::answering(|_| Ok(Ran::ok()));
         for issue in [
             IssueRef::new("intrada", 1),
             IssueRef::new("o/r", 0),
@@ -494,6 +1067,628 @@ mod tests {
             Err(GithubError::Invalid(_))
         ));
         assert_eq!(gh.calls(), Vec::new());
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn draft_answer(last: &str) -> Ran {
+        if last == "repos/o/r/pulls/9" {
+            Ran::printed(format!(r#"{{"number":9,"head":{{"sha":"{SHA}"}}}}"#))
+        } else {
+            Ran::printed("https://github.com/O/R/pull/9\n")
+        }
+    }
+
+    const MAIN: Branches<'static> = Branches {
+        base: "main",
+        head: "loop/7",
+    };
+
+    #[test]
+    fn a_draft_joins_each_value_to_its_flag_and_returns_its_head_sha() {
+        let gh = Fake::answering(|last| Ok(draft_answer(last)));
+        let draft = create_draft_pr_with(&gh, "o/r", MAIN, "-x --merge", "note").unwrap();
+        assert_eq!(draft.pr, IssueRef::new("O/R", 9));
+        assert_eq!(draft.head_sha, SHA);
+        assert_eq!(
+            gh.calls(),
+            [
+                (
+                    strings(&[
+                        "pr",
+                        "create",
+                        "--draft",
+                        "--repo=o/r",
+                        "--base=main",
+                        "--head=loop/7",
+                        "--title=-x --merge",
+                        "--body-file=-",
+                    ]),
+                    "note".to_owned()
+                ),
+                (
+                    strings(&["api", "--method=GET", "repos/o/r/pulls/9"]),
+                    String::new()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bad_draft_never_reaches_gh() {
+        let gh = Fake::answering(|last| Ok(draft_answer(last)));
+        for (repo, base, head, title, body) in [
+            ("o", "main", "loop/7", "t", "b"),
+            ("o/r", "-main", "loop/7", "t", "b"),
+            ("o/r", "main", "--admin", "t", "b"),
+            ("o/r", "main", "", "t", "b"),
+            ("o/r", "main", "loop 7", "t", "b"),
+            ("o/r", "main", "loop/7", " ", "b"),
+            ("o/r", "main", "loop/7", "a\nb", "b"),
+            ("o/r", "main", "loop/7", "t", "\n"),
+        ] {
+            let err =
+                create_draft_pr_with(&gh, repo, Branches { base, head }, title, body).unwrap_err();
+            assert!(matches!(err, GithubError::Invalid(_)), "{err}");
+        }
+        assert_eq!(gh.calls(), Vec::new());
+    }
+
+    #[test]
+    fn a_draft_link_must_be_a_pull_request_in_the_repo() {
+        for printed in [
+            "Creating pull request\n",
+            "https://github.com/o/r/issues/9\n",
+            "https://github.com/o/other/pull/9\n",
+            "https://github.com/x/r/pull/9\n",
+        ] {
+            let printed = printed.to_owned();
+            let gh = Fake::answering(move |_| Ok(Ran::printed(printed.clone())));
+            let err = create_draft_pr_with(&gh, "o/r", MAIN, "t", "b").unwrap_err();
+            assert!(matches!(err, GithubError::Answer(_)), "{err}");
+            assert_eq!(gh.calls().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_draft_with_no_head_sha_is_an_error() {
+        for answer in ["{}", r#"{"head":{"sha":"main"}}"#, "not json"] {
+            let gh = Fake::answering(move |last| {
+                Ok(Ran::printed(if last == "repos/o/r/pulls/9" {
+                    answer
+                } else {
+                    "https://github.com/o/r/pull/9"
+                }))
+            });
+            let err = create_draft_pr_with(&gh, "o/r", MAIN, "t", "b").unwrap_err();
+            assert!(matches!(err, GithubError::Answer(_)), "{err}");
+        }
+    }
+
+    fn rules(names: &[&str]) -> String {
+        let checks: Vec<Value> = names
+            .iter()
+            .map(|name| serde_json::json!({"context": name}))
+            .collect();
+        serde_json::json!([
+            {"type": "deletion"},
+            {"type": "required_status_checks", "parameters": {
+                "strict_required_status_checks_policy": false,
+                "required_status_checks": checks,
+            }},
+        ])
+        .to_string()
+    }
+
+    fn runs(runs: &[(&str, &str, Option<&str>)]) -> String {
+        let runs: Vec<Value> = runs
+            .iter()
+            .map(|(name, status, conclusion)| {
+                serde_json::json!({"name": name, "status": status, "conclusion": conclusion})
+            })
+            .collect();
+        serde_json::json!({"total_count": runs.len(), "check_runs": runs}).to_string()
+    }
+
+    fn statuses(statuses: &[(&str, &str)]) -> String {
+        let statuses: Vec<Value> = statuses
+            .iter()
+            .map(|(context, state)| serde_json::json!({"context": context, "state": state}))
+            .collect();
+        serde_json::json!({"state": "pending", "total_count": statuses.len(), "statuses": statuses})
+            .to_string()
+    }
+
+    fn judged(
+        required: &[&str],
+        check_runs: &[(&str, &str, Option<&str>)],
+        commit_statuses: &[(&str, &str)],
+    ) -> Checks {
+        let required = required
+            .iter()
+            .map(|name| ((*name).to_owned(), None))
+            .collect();
+        judge(&required, &runs(check_runs), &statuses(commit_statuses)).unwrap()
+    }
+
+    #[test]
+    fn checks_pass_only_when_every_required_check_succeeded() {
+        let check = ("check", "completed", Some("success"));
+        let lint = ("lint", "completed", Some("success"));
+        assert_eq!(judged(&["check"], &[check, lint], &[]), Checks::Pass);
+        assert_eq!(
+            judged(&["check"], &[], &[("check", "success")]),
+            Checks::Pass
+        );
+        assert_eq!(
+            judged(&["check", "pr-body"], &[check], &[("pr-body", "success")]),
+            Checks::Pass
+        );
+        assert_eq!(judged(&["check"], &[lint], &[]), Checks::Pending);
+        assert_eq!(judged(&["check"], &[], &[]), Checks::Pending);
+        assert_eq!(
+            judged(&["check", "pr-body"], &[check], &[]),
+            Checks::Pending
+        );
+        assert_eq!(
+            judged(&["check"], &[check], &[("check", "pending")]),
+            Checks::Pending
+        );
+        for (status, conclusion) in [
+            ("in_progress", None),
+            ("queued", None),
+            ("completed", Some("stale")),
+            ("completed", Some("action_required")),
+        ] {
+            assert_eq!(
+                judged(&["check"], &[lint, ("check", status, conclusion)], &[]),
+                Checks::Pending,
+                "{status} {conclusion:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_skipped_or_neutral_required_check_never_passes() {
+        for conclusion in ["skipped", "neutral"] {
+            let only = ("check", "completed", Some(conclusion));
+            assert_eq!(
+                judged(&["check"], &[only], &[]),
+                Checks::Fail,
+                "{conclusion}"
+            );
+            let other = ("lint", "completed", Some(conclusion));
+            assert_eq!(
+                judged(&["check"], &[other], &[]),
+                Checks::Pending,
+                "{conclusion}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_failed_run_or_status_fails() {
+        for conclusion in [
+            "failure",
+            "cancelled",
+            "timed_out",
+            "startup_failure",
+            "new",
+        ] {
+            let failed = ("lint", "completed", Some(conclusion));
+            assert_eq!(
+                judged(&["check"], &[("check", "queued", None), failed], &[]),
+                Checks::Fail,
+                "{conclusion}"
+            );
+        }
+        let check = ("check", "completed", Some("success"));
+        for state in ["failure", "error"] {
+            assert_eq!(
+                judged(&["check"], &[check], &[("check", state)]),
+                Checks::Fail,
+                "{state}"
+            );
+            assert_eq!(
+                judged(&["check"], &[check], &[("deploy", state)]),
+                Checks::Fail,
+                "{state}"
+            );
+        }
+    }
+
+    const RULES: &str = "repos/o/r/rules/branches/main?per_page=100";
+    const CLASSIC: &str = "repos/o/r/branches/main";
+
+    fn protected(required_status_checks: &str) -> String {
+        format!(
+            r#"{{"name":"main","protected":true,"protection":{{"enabled":true,"required_status_checks":{required_status_checks}}}}}"#
+        )
+    }
+
+    const NOT_PROTECTED: &str = r#"{"name":"main","protected":false}"#;
+
+    fn endpoints(gh: &Fake) -> Vec<String> {
+        gh.calls()
+            .into_iter()
+            .filter_map(|(args, _)| args.last().cloned())
+            .collect()
+    }
+
+    /// gh failing on an API error, which prints GitHub's answer.
+    fn gh_error(status: &str, message: &str) -> Ran {
+        Ran {
+            failure: Some("exit 1".to_owned()),
+            stderr: format!("gh: {message} (HTTP {status})\n"),
+            stdout: serde_json::json!({"message": message, "status": status}).to_string(),
+        }
+    }
+
+    #[test]
+    fn a_branch_read_that_fails_leaves_the_checks_unknown() {
+        for (status, message) in [
+            ("403", "Resource not accessible by integration"),
+            ("404", "Not Found"),
+            ("404", "Branch not found"),
+            ("404", "Branch not protected"),
+            ("500", "Server Error"),
+        ] {
+            let gh = Fake::answering(move |last| {
+                Ok(if last == RULES {
+                    Ran::printed(rules(&["check"]))
+                } else if last == CLASSIC {
+                    gh_error(status, message)
+                } else {
+                    Ran::printed(runs(&[("check", "completed", Some("success"))]))
+                })
+            });
+            let err = commit_checks_with(&gh, "o/r", "main", SHA).unwrap_err();
+            assert!(matches!(err, GithubError::Failed { .. }), "{status} {err}");
+            assert_eq!(endpoints(&gh), [RULES, CLASSIC]);
+        }
+    }
+
+    fn pinned_runs(runs: &[(&str, u64)]) -> String {
+        let runs: Vec<Value> = runs
+            .iter()
+            .map(|(name, app)| {
+                serde_json::json!({"name": name, "status": "completed", "conclusion": "success", "app": {"id": app}})
+            })
+            .collect();
+        serde_json::json!({"total_count": runs.len(), "check_runs": runs}).to_string()
+    }
+
+    #[test]
+    fn a_check_pinned_to_an_app_passes_only_by_that_apps_run() {
+        let mut required = Required::new();
+        ruleset_checks(
+            r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"check","integration_id":15368}]}}]"#,
+            &mut required,
+        )
+        .unwrap();
+        classic_checks(
+            &protected(
+                r#"{"contexts":["check","pr-body"],"checks":[{"context":"check","app_id":15368},{"context":"pr-body","app_id":null}]}"#,
+            ),
+            &mut required,
+        )
+        .unwrap();
+        assert_eq!(
+            required,
+            [
+                ("check".to_owned(), Some(15368)),
+                ("pr-body".to_owned(), None),
+            ]
+            .into()
+        );
+        let pr_body = statuses(&[("pr-body", "success")]);
+        let judged = |runs: &str, statuses: &str| judge(&required, runs, statuses).unwrap();
+        assert_eq!(
+            judged(&pinned_runs(&[("check", 15368)]), &pr_body),
+            Checks::Pass
+        );
+        assert_eq!(
+            judged(&pinned_runs(&[("check", 999)]), &pr_body),
+            Checks::Pending
+        );
+        assert_eq!(
+            judged(
+                &runs(&[]),
+                &statuses(&[("check", "success"), ("pr-body", "success")])
+            ),
+            Checks::Pending
+        );
+        assert_eq!(
+            judged(
+                &pinned_runs(&[("check", 15368), ("pr-body", 999)]),
+                &statuses(&[])
+            ),
+            Checks::Pass
+        );
+    }
+
+    #[test]
+    fn a_name_pinned_to_two_apps_needs_a_success_from_each() {
+        let mut required = Required::new();
+        ruleset_checks(
+            r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"check","integration_id":15368}]}},{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"check","integration_id":777}]}}]"#,
+            &mut required,
+        )
+        .unwrap();
+        classic_checks(
+            &protected(r#"{"contexts":["check"],"checks":[{"context":"check","app_id":999}]}"#),
+            &mut required,
+        )
+        .unwrap();
+        assert_eq!(required.len(), 3);
+        let none = statuses(&[]);
+        let judged = |runs: &str| judge(&required, runs, &none).unwrap();
+        for one in [15368, 777, 999] {
+            assert_eq!(
+                judged(&pinned_runs(&[("check", one)])),
+                Checks::Pending,
+                "{one}"
+            );
+        }
+        assert_eq!(
+            judged(&pinned_runs(&[("check", 15368), ("check", 999)])),
+            Checks::Pending
+        );
+        assert_eq!(
+            judged(&pinned_runs(&[
+                ("check", 15368),
+                ("check", 777),
+                ("check", 999)
+            ])),
+            Checks::Pass
+        );
+    }
+
+    #[test]
+    fn a_ruleset_rule_not_judged_here_or_a_full_page_leaves_the_checks_unknown() {
+        for kind in [
+            "workflows",
+            "code_scanning",
+            "required_deployments",
+            "file_path_restriction",
+        ] {
+            let printed =
+                format!(r#"[{{"type":"deletion"}},{{"type":"{kind}","parameters":{{}}}}]"#);
+            let err = ruleset_checks(&printed, &mut Required::new()).unwrap_err();
+            assert!(matches!(err, GithubError::Answer(_)), "{kind} {err}");
+        }
+        let full =
+            serde_json::json!(vec![serde_json::json!({"type": "deletion"}); 100]).to_string();
+        let err = ruleset_checks(&full, &mut Required::new()).unwrap_err();
+        assert!(matches!(err, GithubError::Answer(_)), "{err}");
+        let short =
+            serde_json::json!(vec![serde_json::json!({"type": "deletion"}); 99]).to_string();
+        ruleset_checks(&short, &mut Required::new()).unwrap();
+        let gh = Fake::answering(|last| {
+            Ok(Ran::printed(if last == RULES {
+                r#"[{"type":"workflows","parameters":{"workflows":[]}}]"#.to_owned()
+            } else {
+                NOT_PROTECTED.to_owned()
+            }))
+        });
+        let err = commit_checks_with(&gh, "o/r", "main", SHA).unwrap_err();
+        assert!(matches!(err, GithubError::Answer(_)), "{err}");
+        assert_eq!(endpoints(&gh), [RULES]);
+    }
+
+    #[test]
+    fn a_protected_branch_without_its_required_checks_in_the_answer_is_an_error() {
+        for printed in [
+            r#"{"name":"main","protected":true}"#,
+            r#"{"name":"main","protected":true,"protection":{"enabled":true}}"#,
+            r#"{"name":"main","protection":{"enabled":false}}"#,
+            &protected(r#"{"enforcement_level":"non_admins","checks":[]}"#),
+        ] {
+            let err = classic_checks(printed, &mut Required::new()).unwrap_err();
+            assert!(matches!(err, GithubError::Answer(_)), "{printed} {err}");
+        }
+    }
+
+    #[test]
+    fn no_required_checks_is_its_own_answer_and_reads_no_further() {
+        let gh = Fake::answering(|last| {
+            Ok(Ran::printed(if last == RULES {
+                "[]".to_owned()
+            } else {
+                NOT_PROTECTED.to_owned()
+            }))
+        });
+        assert_eq!(
+            commit_checks_with(&gh, "o/r", "main", SHA).unwrap(),
+            Checks::NoRequiredChecks
+        );
+        assert_eq!(endpoints(&gh), [RULES, CLASSIC]);
+        let no_checks = Fake::answering(|last| {
+            Ok(Ran::printed(if last == RULES {
+                "[]".to_owned()
+            } else {
+                protected(r#"{"enforcement_level":"off","contexts":[],"checks":[]}"#)
+            }))
+        });
+        assert_eq!(
+            commit_checks_with(&no_checks, "o/r", "main", SHA).unwrap(),
+            Checks::NoRequiredChecks
+        );
+        assert_eq!(endpoints(&no_checks), [RULES, CLASSIC]);
+        let skipped = Fake::answering(|last| {
+            Ok(if last == RULES {
+                Ran::printed(rules(&[]))
+            } else if last == CLASSIC {
+                Ran::printed(NOT_PROTECTED)
+            } else {
+                Ran::printed(runs(&[("check", "completed", Some("skipped"))]))
+            })
+        });
+        assert_eq!(
+            commit_checks_with(&skipped, "o/r", "main", SHA).unwrap(),
+            Checks::NoRequiredChecks
+        );
+    }
+
+    #[test]
+    fn required_checks_come_from_rulesets_and_classic_protection() {
+        let gh = Fake::answering(|last| {
+            Ok(Ran::printed(if last == RULES {
+                rules(&["check"])
+            } else if last == CLASSIC {
+                protected(
+                    r#"{"enforcement_level":"non_admins","contexts":["pr-body"],"checks":[{"context":"pr-body","app_id":null}]}"#,
+                )
+            } else if last.ends_with("/check-runs?per_page=100") {
+                runs(&[("check", "completed", Some("success"))])
+            } else {
+                statuses(&[("pr-body", "success")])
+            }))
+        });
+        assert_eq!(
+            commit_checks_with(&gh, "o/r", "main", SHA).unwrap(),
+            Checks::Pass
+        );
+        assert_eq!(
+            endpoints(&gh),
+            [
+                RULES.to_owned(),
+                CLASSIC.to_owned(),
+                format!("repos/o/r/commits/{SHA}/check-runs?per_page=100"),
+                format!("repos/o/r/commits/{SHA}/status?per_page=100"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_branch_read_that_gh_cannot_make_is_an_error() {
+        let gh = Fake::answering(|last| {
+            Ok(if last == RULES {
+                Ran::printed("[]")
+            } else {
+                Ran::failed("exit 1", "HTTP 502: Bad Gateway\n")
+            })
+        });
+        let err = commit_checks_with(&gh, "o/r", "main", SHA).unwrap_err();
+        assert!(matches!(err, GithubError::Failed { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_bad_checks_read_never_reaches_gh() {
+        let gh = Fake::answering(|_| Ok(Ran::printed("[]")));
+        for (base, sha) in [
+            ("main", "main"),
+            ("main", "-x"),
+            ("main", &SHA[1..]),
+            ("main", &format!("{}g", &SHA[1..])),
+            ("-main", SHA),
+            ("main?x=1", SHA),
+            ("ma in", SHA),
+        ] {
+            assert!(
+                matches!(
+                    commit_checks_with(&gh, "o/r", base, sha),
+                    Err(GithubError::Invalid(_))
+                ),
+                "{base} {sha}"
+            );
+        }
+        assert_eq!(gh.calls(), Vec::new());
+    }
+
+    #[test]
+    fn an_unreadable_or_partial_answer_is_an_error() {
+        let required: Required = [("check".to_owned(), None)].into();
+        let none = statuses(&[]);
+        for printed in [
+            "",
+            "[]",
+            r#"{"check_runs":[]}"#,
+            r#"{"total_count":101,"check_runs":[]}"#,
+            r#"{"total_count":1,"check_runs":[{"status":"queued"}]}"#,
+        ] {
+            assert!(
+                matches!(
+                    judge(&required, printed, &none),
+                    Err(GithubError::Answer(_))
+                ),
+                "{printed}"
+            );
+        }
+        let no_runs = runs(&[]);
+        for printed in ["{}", r#"{"total_count":2,"statuses":[]}"#] {
+            assert!(
+                matches!(
+                    judge(&required, &no_runs, printed),
+                    Err(GithubError::Answer(_))
+                ),
+                "{printed}"
+            );
+        }
+        for printed in ["{}", r#"[{"type":"required_status_checks"}]"#] {
+            assert!(matches!(
+                ruleset_checks(printed, &mut Required::new()),
+                Err(GithubError::Answer(_))
+            ));
+        }
+        assert!(matches!(
+            classic_checks("{}", &mut Required::new()),
+            Err(GithubError::Answer(_))
+        ));
+    }
+
+    fn workdir() -> PathBuf {
+        std::env::temp_dir().canonicalize().unwrap()
+    }
+
+    #[test]
+    fn the_agents_gh_starts_from_an_empty_environment_in_its_own_folder() {
+        assert!(
+            std::env::var_os("CARGO_PKG_NAME").is_some(),
+            "cargo sets this for tests, so it shows inherited variables are left behind"
+        );
+        let mut gh = AgentGh::new("agent-test-value".to_owned(), workdir()).unwrap();
+        gh.program = OsString::from("/usr/bin/env");
+        let printed = gh.run(&[], "").unwrap().stdout;
+        let mut names: Vec<&str> = printed
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        names.sort_unstable();
+        for name in &names {
+            assert!(
+                AGENT_VARIABLES.contains(name) || ["GH_TOKEN", "GH_PROMPT_DISABLED"].contains(name),
+                "{name} was inherited"
+            );
+        }
+        assert!(printed.contains("GH_TOKEN=agent-test-value\n"));
+        assert!(printed.contains("GH_PROMPT_DISABLED=1\n"));
+        gh.program = OsString::from("/bin/pwd");
+        let printed = gh.run(&[], "").unwrap().stdout;
+        assert_eq!(PathBuf::from(printed.trim()), workdir());
+    }
+
+    #[test]
+    fn no_public_type_prints_the_token() {
+        let gh = AgentGh::new("agent-test-value".to_owned(), workdir()).unwrap();
+        for printed in [format!("{gh:?}"), format!("{gh:#?}")] {
+            assert!(!printed.contains("agent-test-value"), "{printed}");
+        }
+    }
+
+    #[test]
+    fn the_agents_gh_refuses_a_missing_token_without_echoing_it() {
+        for token in ["", "two words", "line\n"] {
+            let err = AgentGh::new(token.to_owned(), workdir()).unwrap_err();
+            assert!(matches!(err, GithubError::Invalid(_)));
+            if !token.is_empty() {
+                assert!(!err.to_string().contains(token.trim()));
+                assert!(!format!("{err:?}").contains(token.trim()));
+            }
+        }
+        let err = AgentGh::new("agent-test-value".to_owned(), "relative").unwrap_err();
+        assert!(matches!(err, GithubError::Invalid(_)));
+        assert!(!err.to_string().contains("agent-test-value"));
     }
 
     #[test]
