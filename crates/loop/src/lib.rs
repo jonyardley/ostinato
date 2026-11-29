@@ -4,6 +4,7 @@
 
 pub mod limits;
 pub mod park;
+pub mod session;
 pub mod spend;
 pub mod start;
 pub mod trust;
