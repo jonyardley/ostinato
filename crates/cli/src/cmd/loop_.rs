@@ -1,9 +1,8 @@
 //! `osti loop` and `osti loop stop`: owned by lanes 3a and 3b, in Rust.
 //! docs/loop.md is the design. `osti loop --issue N` prepares one issue's
 //! guarded builder session with `ostinato_loop::start`, refusing at the
-//! first step that fails, then starts and watches the session until it
-//! finishes or parks. Opening the draft is the second half of part 2b3 of
-//! #64. Bare `osti loop` and `osti loop stop` are not built yet.
+//! first step that fails, then runs the session until it finishes or
+//! parks. Bare `osti loop` and `osti loop stop` are not built yet.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -35,19 +34,15 @@ use serde_json::Value;
 use super::CmdResult;
 use crate::{LoopAction, LoopArgs};
 
-/// Name the programs run in place of gh, osti, claude and security, read
-/// only by a debug build, for the tests.
+/// Programs run in place of gh, osti, claude and security; debug builds only.
 const GH_VAR: &str = "OSTINATO_LOOP_GH";
 const OSTI_VAR: &str = "OSTINATO_LOOP_OSTI";
 const CLAUDE_TEST_VAR: &str = "OSTINATO_LOOP_CLAUDE";
 const SECURITY_VAR: &str = "OSTINATO_LOOP_SECURITY";
 
-/// Seconds between looks at the session, and how long ago it counts as
-/// started, read only by a debug build, so tests reach a limit at once.
 const POLL_VAR: &str = "OSTINATO_LOOP_POLL_SECS";
 const STARTED_AGO_VAR: &str = "OSTINATO_LOOP_STARTED_AGO";
 
-/// The absolute path of the claude program itself, set once by the owner.
 const CLAUDE_VAR: &str = "OSTINATO_CLAUDE";
 
 /// The variables that aim git at another repository or index. The project
@@ -63,8 +58,6 @@ const REPO_VARS: [&str; 4] = [
 // One answer, so the text checked is the text briefed.
 const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } } } } }";
 
-/// The step the second half of part 2b3 of #64 builds: the builder
-/// finished with a hand-over note and was stopped.
 #[derive(Debug)]
 pub struct DraftNotBuilt;
 
@@ -194,8 +187,6 @@ fn start(issue: u64) -> CmdResult {
     builder(&park_in, &command, &claude, &dirs, &limits)
 }
 
-/// Starts the builder's session, watches it to an outcome, stops it, and
-/// acts on the outcome.
 fn builder(
     park_in: &ParkIn<'_>,
     command: &SessionCommand,
@@ -249,7 +240,6 @@ fn builder(
     Err(format!("{said}{stopped}").into())
 }
 
-/// Makes the issue's worktree, or says why not.
 fn make(worktree: &Worktree, issue: u64) -> Result<(), String> {
     worktree
         .make(OsStr::new("git"), "origin/main")
@@ -264,7 +254,6 @@ fn make(worktree: &Worktree, issue: u64) -> Result<(), String> {
         })
 }
 
-/// The record lines for one attempt at one issue.
 struct Log {
     path: PathBuf,
     run: String,
@@ -304,8 +293,6 @@ impl Log {
         })
     }
 
-    /// Refuses the run at the spend limit, writing a run that stopped
-    /// there; otherwise starts the run and the attempt.
     fn begin(&self, project: &str, limits: &Limits) -> Result<(), Box<dyn Error>> {
         let spend = spend_gate(
             &read_spend(&self.path, now(), SPEND_WINDOW_HOURS),
@@ -355,7 +342,6 @@ impl Log {
         Ok(())
     }
 
-    /// Ends an attempt that stopped before its session ran, and the run.
     fn failed(&self, why: String) -> String {
         let lines = [
             attempt_ended(
@@ -373,7 +359,6 @@ impl Log {
     }
 }
 
-/// What a park needs once the session has started.
 struct ParkIn<'a> {
     log: &'a Log,
     settings: &'a ostinato_project::Settings,
@@ -383,9 +368,7 @@ struct ParkIn<'a> {
 }
 
 impl ParkIn<'_> {
-    /// Writes the park and the run's end to the record first, then labels
-    /// the issue and asks the question as the agent, and says what
-    /// happened.
+    // Error text holds local paths and child output, so the public comment gets only the fixed question.
     fn park(&self, code: ParkCode, detail: Option<&str>, sessions: &[String]) -> String {
         let log = self.log;
         let (mut lines, stop) = park_lines(
@@ -411,7 +394,7 @@ impl ParkIn<'_> {
                 if let Err(err) = add_label_with(&agent, &issue, label) {
                     problems.push(format!("could not add the {label} label: {err}"));
                 }
-                if let Err(err) = comment_with(&agent, &issue, &code.question(detail)) {
+                if let Err(err) = comment_with(&agent, &issue, &code.question(None)) {
                     problems.push(format!("could not post the question: {err}"));
                 }
             }
@@ -446,9 +429,6 @@ struct Watch<'a> {
 }
 
 impl Watch<'_> {
-    /// Polls the session until it ends or a limit stops it, riding out a
-    /// few failed looks in a row, and names the session by its transcript
-    /// id once it has seen one.
     fn run(&self) -> (Watched, Vec<String>) {
         let every = Duration::from_secs(debug_number(POLL_VAR).map_or(30, i64::unsigned_abs));
         let mut sessions = Vec::new();
@@ -502,7 +482,6 @@ impl Watch<'_> {
     }
 }
 
-/// Keeps the Mac awake while osti runs, when caffeinate is there.
 struct Awake(Option<Child>);
 
 impl Awake {
@@ -540,7 +519,6 @@ fn now() -> i64 {
         .unwrap_or_default()
 }
 
-/// The whole number `var` holds, read only by a debug build.
 fn debug_number(var: &str) -> Option<i64> {
     std::env::var(var)
         .ok()
@@ -548,8 +526,6 @@ fn debug_number(var: &str) -> Option<i64> {
         .and_then(|value| value.parse().ok())
 }
 
-/// The claude program from `OSTINATO_CLAUDE`, or in a debug build
-/// `OSTINATO_LOOP_CLAUDE`, checked before anything is made.
 fn claude_program() -> Result<PathBuf, String> {
     let set = |var: &str| std::env::var_os(var).filter(|value| !value.is_empty());
     let path = set(CLAUDE_TEST_VAR)

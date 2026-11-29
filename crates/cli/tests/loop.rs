@@ -6,8 +6,8 @@
 //! temporary folder, with stand-in gh, osti, claude and security scripts
 //! that log each call to one file and save their environment. Its origin
 //! is the project's GitHub URL, which git rewrites to the repo itself.
-//! Every `GIT_` variable is cleared, the record and Claude Code's folder
-//! are the world's own, and the folder is removed when the test ends.
+//! Every `GIT_` variable is cleared, and the folder is removed when the
+//! test ends.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -81,9 +81,7 @@ const STARTED: &str = "echo 'backgrounded · 0a1b2c3d · issue-7'";
 const NOTE: &str = "mkdir -p .ostinato && echo 'Built it.' > .ostinato/handover.md";
 const SESSION: &str = "0a1b2c3d-0000-4000-8000-000000000002";
 
-/// What each stand-in does, as a line of shell. `agents` names the entries
-/// of fixtures/session/agents.json that `claude agents` lists on each
-/// call, the last repeating, moved to the issue's worktree as `0a1b2c3d`.
+/// What each stand-in does, as shell; `agents` names fixture entries, one per call.
 struct Fakes {
     id: &'static str,
     branch: &'static str,
@@ -112,7 +110,6 @@ impl Default for Fakes {
     }
 }
 
-/// A Fakes whose session starts with no note and is listed as `agents`.
 fn session(agents: &'static [&'static str]) -> Fakes {
     Fakes {
         start: STARTED.to_owned(),
@@ -208,9 +205,6 @@ impl World {
             .join("records/jonyardley__handwritten-daily-notes.jsonl")
     }
 
-    /// The record's lines, each as its event and its attempt, reason,
-    /// outcome, stop and sessions, after checking the record against the
-    /// format.
     fn lines(&self) -> Result<Vec<String>, Box<dyn Error>> {
         if !self.record().exists() {
             return Ok(Vec::new());
@@ -249,7 +243,8 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
         &format!(
             "echo \"gh $*\" >> '{d}/calls'\ncase \"$1 $2\" in\n\
              'api users/ostinato-agent') env > '{d}/gh-env'; {};;\n\
-             'repo view') {};;\n'api graphql') {};;\n\
+             'repo view') env >> '{d}/gh-env'; {};;\n\
+             'api graphql') env >> '{d}/gh-env'; {};;\n\
              'issue edit') env > '{d}/agent-env';;\n'issue comment') cat > '{d}/comment';;\n\
              *) exit 9;;\nesac",
             fakes.id, fakes.branch, fakes.plan
@@ -284,8 +279,6 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
     )
 }
 
-/// Writes what `claude agents` lists on each call: the fixture entries
-/// named, moved to the issue's worktree.
 fn agents(dir: &Path, names: &[&str]) -> TestResult {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/session/agents.json");
     let all: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(fixture)?)?;
@@ -321,8 +314,7 @@ fn main() {
 }
 "#;
 
-/// A compiled program that runs the script `OSTINATO_TEST_CLAUDE_SCRIPT`
-/// names, built once per test run, since osti refuses a script as claude.
+// osti refuses a script as claude, so a compiled program runs the world's script.
 fn claude_shim() -> Result<PathBuf, Box<dyn Error>> {
     static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     BUILT
@@ -473,9 +465,6 @@ fn refused(run: &Run, said: &str, never: &str) {
     assert!(!run.calls.contains(never), "{}", run.calls);
 }
 
-/// Checks the run started the session, saw it finish with a hand-over
-/// note, stopped it, and stopped before the draft, leaving the worktree,
-/// the branch and an open attempt.
 fn drafted(world: &World, run: &Run) -> TestResult {
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert!(
@@ -1026,9 +1015,6 @@ fn loop_issue_skips_other_labels_events_but_not_a_bad_ready_event() -> TestResul
 
 const LIMITS: &str = "\n[limits]\nsilence_minutes = 1\nsession_hours = 1\n";
 
-/// Checks the run parked with `code`, wrote `lines`, labelled the issue
-/// and asked the question as the agent, stopped the session and left the
-/// worktree and branch.
 fn parked(world: &World, run: &Run, code: ParkCode, lines: &[&str]) -> TestResult {
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     let said = format!("handwritten-daily-notes#7 parked with {}", code.as_str());
@@ -1057,9 +1043,7 @@ fn parked(world: &World, run: &Run, code: ParkCode, lines: &[&str]) -> TestResul
     );
     assert!(!agent.contains("owner-token"), "{agent}");
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
-    let question = code.question(None);
-    let (situation, _) = question.split_once(". ").ok_or("no situation")?;
-    assert!(comment.starts_with(situation), "{comment}");
+    assert_eq!(comment, code.question(None));
     Ok(())
 }
 
@@ -1161,7 +1145,13 @@ fn loop_issue_parks_a_session_that_fails_to_start() -> TestResult {
     assert!(run.stderr.contains("it broke"), "{}", run.stderr);
     assert!(run.calls.contains("claude stop 0a1b2c3d"), "{}", run.calls);
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
-    assert!(comment.contains("it broke"), "{comment}");
+    assert!(!comment.contains("it broke"), "{comment}");
+    assert!(
+        !comment.contains(&*world.dir.to_string_lossy()),
+        "{comment}"
+    );
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(record.contains("it broke"), "{record}");
     Ok(())
 }
 
@@ -1242,5 +1232,34 @@ fn loop_issue_says_when_it_cannot_act_as_the_agent() -> TestResult {
     );
     assert!(!run.calls.contains("issue edit"), "{}", run.calls);
     assert_eq!(world.lines()?, ended("no_draft", "parked", None));
+    Ok(())
+}
+
+#[test]
+fn loop_issue_rides_out_three_missing_looks_then_parks_with_no_process() -> TestResult {
+    let world = world("missing", &session(&["issue-7"]), TOML)?;
+    for file in ["agents-1.json", "agents-last.json"] {
+        std::fs::write(world.dir.join(file), "[]")?;
+    }
+    let run = run_in(&world, &[])?;
+    parked(
+        &world,
+        &run,
+        ParkCode::NoProcess,
+        &[
+            "run_started",
+            "picked attempt=1",
+            "parked attempt=1 reason=no_process",
+            "attempt_ended attempt=1 outcome=parked",
+            "run_ended attempts=1",
+        ],
+    )?;
+    assert_eq!(
+        run.calls.matches("claude agents").count(),
+        4,
+        "{}",
+        run.calls
+    );
+    assert!(run.calls.contains("claude stop 0a1b2c3d"), "{}", run.calls);
     Ok(())
 }
