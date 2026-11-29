@@ -1581,9 +1581,13 @@ fn loop_issue_closes_the_attempt_when_it_is_killed() -> TestResult {
 }
 
 fn branch_head(world: &World) -> Result<String, Box<dyn Error>> {
+    commit_of(world, "refs/heads/loop/7")
+}
+
+fn commit_of(world: &World, name: &str) -> Result<String, Box<dyn Error>> {
     let mut command = Command::new("git");
     command
-        .args(["rev-parse", "refs/heads/loop/7"])
+        .args(["rev-parse", name])
         .current_dir(world.checkout())
         .stdin(Stdio::null());
     clear_git_vars(&mut command);
@@ -1700,8 +1704,26 @@ fn loop_issue_parks_before_the_draft_on_a_commit_that_would_close_an_issue() -> 
 }
 
 #[test]
-fn loop_issue_parks_before_the_draft_when_the_branch_is_not_pushed() -> TestResult {
-    let world = world("unpushed", &Fakes::default(), TOML)?;
+fn loop_issue_reads_closing_keywords_past_a_planted_origin_main() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\n{COMMIT} -m 'Add it' -m 'Fixes #7'\ngit tag origin/main\n\
+             {COMMIT} -m 'Add more'\n{STARTED}"
+        ),
+        ..Fakes::default()
+    };
+    let (world, run) = run("planted", &fakes)?;
+    let closing = commit_of(&world, "refs/heads/loop/7~1")?;
+    let asked = format!(
+        "The builder's commits {} on `loop/7` hold a closing keyword",
+        closing.get(..12).ok_or("no commit")?
+    );
+    no_draft(&world, &run, &asked)
+}
+
+/// A world whose origin is a bare clone of its checkout, taken before the run.
+fn bare_origin(name: &str, fakes: &Fakes) -> Result<World, Box<dyn Error>> {
+    let world = world(name, fakes, TOML)?;
     let checkout = world.checkout();
     let bare = world.dir.join("origin.git");
     git(
@@ -1730,10 +1752,31 @@ fn loop_issue_parks_before_the_draft_when_the_branch_is_not_pushed() -> TestResu
             ORIGIN,
         ],
     )?;
+    Ok(world)
+}
+
+const NOT_PUSHED: &str = "did not push its last commit to `loop/7` on GitHub";
+
+#[test]
+fn loop_issue_parks_before_the_draft_when_the_branch_is_not_pushed() -> TestResult {
+    let world = bare_origin("unpushed", &Fakes::default())?;
     let run = run_in(&world, &[])?;
-    no_draft(
-        &world,
-        &run,
-        "did not push its last commit to `loop/7` on GitHub",
-    )
+    no_draft(&world, &run, NOT_PUSHED)
+}
+
+#[test]
+fn loop_issue_parks_as_not_pushed_when_the_branch_is_ahead_of_origin() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\n{COMMIT} -m 'Add it'\ngit push --quiet origin HEAD:refs/heads/loop/7\n\
+             {COMMIT} -m 'Add more' -m 'Fixes #7'\n{STARTED}"
+        ),
+        ..Fakes::default()
+    };
+    let world = bare_origin("ahead", &fakes)?;
+    let run = run_in(&world, &[])?;
+    no_draft(&world, &run, NOT_PUSHED)?;
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(!comment.contains("closing keyword"), "{comment}");
+    Ok(())
 }
