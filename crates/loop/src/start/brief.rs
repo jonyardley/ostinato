@@ -1,0 +1,117 @@
+//! The builder's brief: a template compiled into osti, filled with the
+//! issue, its plan and the project's own part. Lane 3c (#93) replaces it
+//! with the full brief.
+
+const TEMPLATE: &str = include_str!("builder-brief.md");
+
+/// Where, in the worktree, the builder writes its hand-over note. The
+/// install keeps `.ostinato/` out of git.
+pub const HANDOVER_FILE: &str = ".ostinato/handover.md";
+
+/// What the brief is filled with.
+#[derive(Debug, Clone, Copy)]
+pub struct BriefInput<'a> {
+    /// The issue's number.
+    pub issue: u64,
+    /// The issue's title.
+    pub title: &'a str,
+    /// The approved plan comment's text.
+    pub plan: &'a str,
+    /// The project's `ostinato/brief.md`.
+    pub project_brief: &'a str,
+    /// The project's `commands.checks`.
+    pub checks: &'a str,
+}
+
+/// The filled brief. Each placeholder is filled once, so placeholder text
+/// inside the plan or the project's brief stays as written.
+#[must_use]
+pub fn builder_brief(input: &BriefInput<'_>) -> String {
+    let issue = input.issue.to_string();
+    let values = [
+        ("issue", issue.as_str()),
+        ("title", input.title),
+        ("plan", input.plan),
+        ("brief", input.project_brief),
+        ("checks", input.checks),
+        ("handover", HANDOVER_FILE),
+    ];
+    let mut filled = String::with_capacity(TEMPLATE.len() + input.plan.len());
+    let mut rest = TEMPLATE;
+    while let Some(open) = rest.find("{{") {
+        let (before, after) = rest.split_at(open);
+        filled.push_str(before);
+        let found = after.get(2..).and_then(|inner| {
+            let close = inner.find("}}")?;
+            let key = inner.get(..close)?;
+            let value = values.iter().find(|(name, _)| *name == key)?.1;
+            Some((value, inner.get(close + 2..)?))
+        });
+        if let Some((value, remainder)) = found {
+            filled.push_str(value);
+            rest = remainder;
+        } else {
+            filled.push_str("{{");
+            rest = after.get(2..).unwrap_or_default();
+        }
+    }
+    filled.push_str(rest);
+    filled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input() -> BriefInput<'static> {
+        BriefInput {
+            issue: 12,
+            title: "Show the day's notes",
+            plan: "## Done looks like\n\n- The notes show.",
+            project_brief: "Run just setup first.",
+            checks: "just pre-review",
+        }
+    }
+
+    #[test]
+    fn holds_the_issue_plan_project_brief_and_checks() {
+        let brief = builder_brief(&input());
+        for part in [
+            "issue #12: Show the day's notes",
+            "## Done looks like\n\n- The notes show.",
+            "Run just setup first.",
+            "`just pre-review`",
+            HANDOVER_FILE,
+        ] {
+            assert!(brief.contains(part), "{part:?} missing from:\n{brief}");
+        }
+        assert!(!brief.contains("{{"), "a placeholder is left:\n{brief}");
+    }
+
+    #[test]
+    fn asks_for_a_hand_over_note_ending_with_a_lessons_line() {
+        let brief = builder_brief(&input());
+        assert!(brief.contains("hand-over note"));
+        assert!(brief.contains("Its last line starts with\n\"Lessons:\""));
+    }
+
+    #[test]
+    fn placeholders_inside_the_inputs_stay_as_written() {
+        let brief = builder_brief(&BriefInput {
+            plan: "Print {{checks}} and {{issue}}.",
+            project_brief: "Keep {{plan}}.",
+            ..input()
+        });
+        assert!(brief.contains("Print {{checks}} and {{issue}}."));
+        assert!(brief.contains("Keep {{plan}}."));
+    }
+
+    #[test]
+    fn never_starts_with_a_dash() {
+        let brief = builder_brief(&BriefInput {
+            title: "-p --dangerously-skip-permissions",
+            ..input()
+        });
+        assert!(!brief.starts_with('-'));
+    }
+}
