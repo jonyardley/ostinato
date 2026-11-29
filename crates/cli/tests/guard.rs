@@ -3439,3 +3439,29 @@ fn a_session_cannot_probe_or_print_launch_settings() -> TestResult {
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+/// Lane 15 (#56) replaces this with its real tests.
+#[test]
+fn install_ready_label_is_not_built_yet() -> TestResult {
+    let dir = scratch("ready-label")?;
+    let worktree = dir.to_string_lossy().into_owned();
+    let out = osti(
+        &[
+            "guard",
+            "install",
+            "--worktree",
+            &worktree,
+            "--ready-label",
+            "ready",
+        ],
+        "",
+        &dir,
+        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti"))],
+    )?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not built yet"), "{stderr}");
+    assert!(!dir.join(".claude").exists(), "the install wrote something");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}

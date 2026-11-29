@@ -1,0 +1,3 @@
+//! The loop, in Rust: start, watch and finish one attempt at an issue, then
+//! pick the next. Owned by loop lanes 3a, 3b, 3c, 10 and 11, which fill it
+//! in; docs/loop.md is the design. Empty until lane 3a starts.

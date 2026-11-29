@@ -79,3 +79,38 @@ fn check_file_wins_over_the_loops_project() -> TestResult {
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     Ok(())
 }
+
+/// Checks clap refuses `args` as a usage error (exit 2) saying `says`.
+fn refused_at_parse(args: &[&str], says: &str) -> TestResult {
+    let out = osti(args, "", &[])?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+    assert!(stderr.contains(says), "{args:?}: {stderr}");
+    Ok(())
+}
+
+#[test]
+fn an_empty_ready_label_is_refused_at_parse() -> TestResult {
+    refused_at_parse(
+        &[
+            "guard",
+            "install",
+            "--worktree",
+            "/nonexistent/osti-worktree",
+            "--ready-label",
+            "",
+        ],
+        "the ready label is empty",
+    )
+}
+
+#[test]
+fn a_project_not_owner_slash_repo_is_refused_at_parse() -> TestResult {
+    for project in ["intrada", "/intrada", "jonyardley/", "a/b/c", ""] {
+        refused_at_parse(
+            &["spend", "--project", project, "--hours", "24"],
+            "expected OWNER/REPO",
+        )?;
+    }
+    Ok(())
+}

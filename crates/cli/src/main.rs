@@ -37,6 +37,9 @@ enum Command {
     Loop(LoopArgs),
     /// Work with the project's `ostinato/` folder.
     Project(ProjectArgs),
+    /// Sum what a project's loop sessions cost over the last few hours,
+    /// from its run record.
+    Spend(SpendArgs),
 }
 
 /// `osti write <event>`: the flags every event shares, then the event.
@@ -263,6 +266,10 @@ pub enum GuardAction {
         /// names the osti instead.
         #[arg(long)]
         force: bool,
+        /// The project's ready label, written into the session marker so
+        /// the guard refuses a session adding it.
+        #[arg(long, value_name = "NAME", value_parser = parse_ready_label)]
+        ready_label: Option<String>,
     },
     /// Print the full `--settings` value a loop starts a session in this
     /// worktree with: hooks kept on, and the sandbox block.
@@ -282,9 +289,14 @@ pub enum GuardAction {
 
 /// `osti loop` runs the loop; `osti loop stop` stops it.
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct LoopArgs {
     #[command(subcommand)]
     pub action: Option<LoopAction>,
+    /// Build this one issue, by number, rather than picking the next ready
+    /// one.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub issue: Option<u64>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -310,6 +322,17 @@ pub enum ProjectAction {
         #[arg(long)]
         working_tree: bool,
     },
+}
+
+/// `osti spend --project OWNER/REPO --hours N`.
+#[derive(Debug, Args)]
+pub struct SpendArgs {
+    /// The project whose record to read, as owner/repo.
+    #[arg(long, value_name = "OWNER/REPO", value_parser = parse_owner_repo)]
+    pub project: String,
+    /// How many hours back to sum, from now.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub hours: u32,
 }
 
 /// `osti report`.
@@ -387,6 +410,24 @@ fn parse_field(text: &str) -> Result<(String, String), String> {
     Ok((key.to_owned(), value.to_owned()))
 }
 
+/// Reads `--ready-label`: any text but none.
+fn parse_ready_label(text: &str) -> Result<String, String> {
+    if text.is_empty() {
+        return Err("the ready label is empty".to_owned());
+    }
+    Ok(text.to_owned())
+}
+
+/// Reads an `OWNER/REPO` project: one slash, text either side.
+fn parse_owner_repo(text: &str) -> Result<String, String> {
+    match text.split_once('/') {
+        Some((owner, repo)) if !owner.is_empty() && !repo.is_empty() && !repo.contains('/') => {
+            Ok(text.to_owned())
+        }
+        _ => Err(format!("expected OWNER/REPO, got {text:?}")),
+    }
+}
+
 /// The exit code that makes Claude Code refuse a tool call. It refuses on
 /// no other code, so the guard hook leaves with this on every failure.
 const HOOK_REFUSE: u8 = 2;
@@ -426,6 +467,7 @@ fn main() -> ExitCode {
         Command::Check(args) => cmd::check::run(&args),
         Command::Loop(args) => cmd::loop_::run(&args),
         Command::Project(args) => cmd::project::run(&args),
+        Command::Spend(args) => cmd::spend::run(&args),
     };
     match result {
         Ok(code) => code,
@@ -771,15 +813,89 @@ mod tests {
         let bare = Cli::try_parse_from(["osti", "loop"]).unwrap();
         assert!(matches!(
             bare.command,
-            Command::Loop(LoopArgs { action: None })
+            Command::Loop(LoopArgs { action: None, .. })
         ));
         let stop = Cli::try_parse_from(["osti", "loop", "stop"]).unwrap();
         assert!(matches!(
             stop.command,
             Command::Loop(LoopArgs {
-                action: Some(LoopAction::Stop)
+                action: Some(LoopAction::Stop),
+                ..
             })
         ));
+    }
+
+    #[test]
+    fn loop_takes_one_issue() {
+        let Command::Loop(LoopArgs { action, issue }) =
+            Cli::try_parse_from(["osti", "loop", "--issue", "64"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected loop");
+        };
+        assert!(action.is_none());
+        assert_eq!(issue, Some(64));
+        for bad in [
+            &["osti", "loop", "--issue"][..],
+            &["osti", "loop", "--issue", "0"],
+            &["osti", "loop", "--issue", "x"],
+            &["osti", "loop", "--issue", "64", "stop"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn spend_takes_a_project_and_hours() {
+        let Command::Spend(SpendArgs { project, hours }) = Cli::try_parse_from([
+            "osti",
+            "spend",
+            "--project",
+            "jonyardley/intrada",
+            "--hours",
+            "24",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected spend");
+        };
+        assert_eq!(project, "jonyardley/intrada");
+        assert_eq!(hours, 24);
+        for bad in [
+            &["osti", "spend", "--hours", "24"][..],
+            &["osti", "spend", "--project", "o/r"],
+            &["osti", "spend", "--project", "o/r", "--hours", "0"],
+            &["osti", "spend", "--project", "o/r", "--hours", "-1"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn guard_install_takes_a_ready_label() {
+        let Command::Guard(GuardArgs {
+            action: Some(GuardAction::Install { ready_label, .. }),
+        }) = Cli::try_parse_from([
+            "osti",
+            "guard",
+            "install",
+            "--worktree",
+            "/tmp/w",
+            "--ready-label",
+            "ready",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected guard install");
+        };
+        assert_eq!(ready_label.as_deref(), Some("ready"));
+        assert!(
+            Cli::try_parse_from(["osti", "guard", "--ready-label", "ready"]).is_err(),
+            "the ready label belongs to install only"
+        );
     }
 
     #[test]

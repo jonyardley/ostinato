@@ -13,7 +13,12 @@ pub mod loop_;
 pub mod price;
 pub mod project;
 pub mod report;
+pub mod spend;
 pub mod write;
+
+/// The loop crate, linked ahead of lane 3a (#64), which calls it from
+/// `loop_.rs`.
+use ostinato_loop as _;
 
 /// What every subcommand returns.
 pub type CmdResult = Result<std::process::ExitCode, Box<dyn std::error::Error>>;
