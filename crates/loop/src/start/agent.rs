@@ -4,27 +4,40 @@
 
 use ostinato_project::Settings;
 
-/// The variables, and their values, that tell `osti guard install` who the
-/// project's sessions act as: the Keychain item from `[agent_token]`, and
-/// `agent` as the commit name, with GitHub's no-reply address for it as the
-/// commit email, since project.toml holds no email.
+/// What `osti guard install` runs with: the variables to set, and those to
+/// remove from the inherited shell first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AgentEnv {
+    /// The variables, and their values, to set.
+    pub set: Vec<(&'static str, String)>,
+    /// The variables to remove.
+    pub remove: Vec<&'static str>,
+}
+
+/// The environment that tells `osti guard install` who the project's
+/// sessions act as: the Keychain item from `[agent_token]`, and `agent` as
+/// the commit name with `email`, which the caller supplies, as the commit
+/// email. It removes `OSTINATO_AGENT`, which the install refuses alongside
+/// the others when it is `none`, and `OSTINATO_GUARD_SECURITY`, which would
+/// swap the Keychain program.
 #[must_use]
-pub fn agent_env(settings: &Settings) -> Vec<(&'static str, String)> {
-    vec![
-        (
-            "OSTINATO_AGENT_KEYCHAIN_SERVICE",
-            settings.agent_token.keychain_service.clone(),
-        ),
-        (
-            "OSTINATO_AGENT_KEYCHAIN_ACCOUNT",
-            settings.agent_token.keychain_account.clone(),
-        ),
-        ("OSTINATO_AGENT_NAME", settings.agent.clone()),
-        (
-            "OSTINATO_AGENT_EMAIL",
-            format!("{}@users.noreply.github.com", settings.agent),
-        ),
-    ]
+pub fn agent_env(settings: &Settings, email: &str) -> AgentEnv {
+    AgentEnv {
+        set: vec![
+            (
+                "OSTINATO_AGENT_KEYCHAIN_SERVICE",
+                settings.agent_token.keychain_service.clone(),
+            ),
+            (
+                "OSTINATO_AGENT_KEYCHAIN_ACCOUNT",
+                settings.agent_token.keychain_account.clone(),
+            ),
+            ("OSTINATO_AGENT_NAME", settings.agent.clone()),
+            ("OSTINATO_AGENT_EMAIL", email.to_owned()),
+        ],
+        remove: vec!["OSTINATO_AGENT", "OSTINATO_GUARD_SECURITY"],
+    }
 }
 
 #[cfg(test)]
@@ -46,9 +59,13 @@ mod tests {
     }
 
     #[test]
-    fn names_the_keychain_item_and_the_commit_identity() {
+    fn names_the_keychain_item_and_the_commit_identity_with_the_given_email() {
+        let env = agent_env(
+            &settings(),
+            "123456+ostinato-agent@users.noreply.github.com",
+        );
         assert_eq!(
-            agent_env(&settings()),
+            env.set,
             vec![
                 (
                     "OSTINATO_AGENT_KEYCHAIN_SERVICE",
@@ -58,9 +75,21 @@ mod tests {
                 ("OSTINATO_AGENT_NAME", "ostinato-agent".to_owned()),
                 (
                     "OSTINATO_AGENT_EMAIL",
-                    "ostinato-agent@users.noreply.github.com".to_owned()
+                    "123456+ostinato-agent@users.noreply.github.com".to_owned()
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn removes_the_agent_switch_and_the_keychain_program_from_the_shell() {
+        let env = agent_env(&settings(), "a@example.com");
+        assert_eq!(
+            env.remove,
+            vec!["OSTINATO_AGENT", "OSTINATO_GUARD_SECURITY"]
+        );
+        for (name, _) in &env.set {
+            assert!(!env.remove.contains(name), "{name} is both set and removed");
+        }
     }
 }

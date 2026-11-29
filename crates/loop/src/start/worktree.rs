@@ -1,5 +1,5 @@
 //! The issue's worktree: `.claude/worktrees/<repo>-<N>` in the project's
-//! checkout, on a new branch `loop/<N>` from origin/main.
+//! checkout, on a new branch `loop/<N>` from a base the caller names.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,16 @@ pub enum WorktreeError {
     /// git could not be run.
     #[error("could not run git: {0}")]
     Spawn(#[source] std::io::Error),
+    /// The worktree's folder is already there, as a parked attempt leaves
+    /// it; reusing it is #94.
+    #[error("the worktree folder {0} is already there")]
+    FolderExists(PathBuf),
+    /// The branch is already there, as a parked attempt leaves it.
+    #[error("the branch {0} is already there")]
+    BranchExists(String),
+    /// The base starts with a dash, so git would read it as an option.
+    #[error("the base {0:?} starts with a dash")]
+    BadBase(String),
     /// git ran and failed.
     #[error("git worktree add failed ({status}): {stderr}")]
     Failed {
@@ -58,35 +68,63 @@ impl Worktree {
     }
 
     /// Makes the worktree with `git` (the program, `git` outside the
-    /// tests), from origin/main as the checkout last fetched it.
+    /// tests), from `base`, such as `origin/main` just after a fetch.
     ///
     /// # Errors
     ///
-    /// [`WorktreeError`] when git cannot run or fails, for example because
-    /// the folder or the branch is already there.
-    pub fn make(&self, git: &OsStr) -> Result<(), WorktreeError> {
-        let mut command = Command::new(git);
-        command
-            .arg("-C")
-            .arg(&self.checkout)
+    /// [`WorktreeError`] when the folder or the branch is already there,
+    /// when `base` starts with a dash, or when git cannot run or fails.
+    pub fn make(&self, git: &OsStr, base: &str) -> Result<(), WorktreeError> {
+        if base.starts_with('-') {
+            return Err(WorktreeError::BadBase(base.to_owned()));
+        }
+        if std::fs::symlink_metadata(&self.path).is_ok() {
+            return Err(WorktreeError::FolderExists(self.path.clone()));
+        }
+        let branch_ref = format!("refs/heads/{}", self.branch);
+        let found = self
+            .git(git)
+            .args(["show-ref", "--verify", "--quiet", &branch_ref])
+            .output()
+            .map_err(WorktreeError::Spawn)?;
+        match found.status.code() {
+            Some(0) => return Err(WorktreeError::BranchExists(self.branch.clone())),
+            Some(1) => {}
+            _ => return Err(failed(&found)),
+        }
+        let output = self
+            .git(git)
             .args(["worktree", "add", "--no-track", "-b", &self.branch])
             .arg(&self.path)
-            .arg("origin/main");
-        // A hook's GIT_DIR would aim git elsewhere, as crates/guard/src/git.rs says.
+            .arg(base)
+            .output()
+            .map_err(WorktreeError::Spawn)?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(failed(&output))
+        }
+    }
+
+    /// git, run in the checkout with every `GIT_` variable cleared: a
+    /// hook's `GIT_DIR` would aim it elsewhere, as crates/guard/src/git.rs
+    /// says.
+    fn git(&self, git: &OsStr) -> Command {
+        let mut command = Command::new(git);
+        command.arg("-C").arg(&self.checkout);
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("GIT_") {
                 command.env_remove(key);
             }
         }
-        let output = command.output().map_err(WorktreeError::Spawn)?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(WorktreeError::Failed {
-                status: output.status,
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            })
-        }
+        command
+    }
+}
+
+fn failed(output: &std::process::Output) -> WorktreeError {
+    WorktreeError::Failed {
+        status: output.status,
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
     }
 }
 
@@ -180,7 +218,7 @@ mod tests {
             ],
         );
         let worktree = Worktree::for_issue(&dir, "o/repo", 7);
-        worktree.make(OsStr::new("git")).unwrap();
+        worktree.make(OsStr::new("git"), "origin/main").unwrap();
         assert_eq!(git(&worktree.path, &["rev-parse", "HEAD"]), main);
         assert_eq!(git(&worktree.path, &["branch", "--show-current"]), "loop/7");
         assert_eq!(
@@ -194,10 +232,52 @@ mod tests {
     fn a_second_make_for_the_same_issue_fails() {
         let dir = checkout("again");
         let worktree = Worktree::for_issue(&dir, "o/repo", 8);
-        worktree.make(OsStr::new("git")).unwrap();
-        let err = worktree.make(OsStr::new("git")).unwrap_err();
-        assert!(matches!(err, WorktreeError::Failed { .. }), "{err:?}");
+        worktree.make(OsStr::new("git"), "origin/main").unwrap();
+        let err = worktree.make(OsStr::new("git"), "origin/main").unwrap_err();
+        assert!(matches!(err, WorktreeError::FolderExists(_)), "{err:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_branch_left_by_a_parked_attempt_is_named() {
+        let dir = checkout("branch");
+        let worktree = Worktree::for_issue(&dir, "o/repo", 10);
+        worktree.make(OsStr::new("git"), "origin/main").unwrap();
+        git(
+            &dir,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                worktree.path.to_str().unwrap(),
+            ],
+        );
+        let err = worktree.make(OsStr::new("git"), "origin/main").unwrap_err();
+        assert!(
+            matches!(&err, WorktreeError::BranchExists(branch) if branch == "loop/10"),
+            "{err:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn makes_the_worktree_from_the_base_it_is_given() {
+        let dir = checkout("base");
+        git(&dir, &["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+        let trunk = git(&dir, &["rev-parse", "origin/trunk"]);
+        git(&dir, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let worktree = Worktree::for_issue(&dir, "o/repo", 11);
+        worktree.make(OsStr::new("git"), "origin/trunk").unwrap();
+        assert_eq!(git(&worktree.path, &["rev-parse", "HEAD"]), trunk);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_base_that_starts_with_a_dash_is_refused() {
+        let err = Worktree::for_issue(Path::new("/nowhere"), "o/repo", 1)
+            .make(OsStr::new("git"), "--orphan")
+            .unwrap_err();
+        assert!(matches!(err, WorktreeError::BadBase(_)), "{err:?}");
     }
 
     #[test]
@@ -205,7 +285,7 @@ mod tests {
         let dir = checkout("no-main");
         git(&dir, &["update-ref", "-d", "refs/remotes/origin/main"]);
         let err = Worktree::for_issue(&dir, "o/repo", 9)
-            .make(OsStr::new("git"))
+            .make(OsStr::new("git"), "origin/main")
             .unwrap_err();
         match err {
             WorktreeError::Failed { stderr, .. } => assert_ne!(stderr, ""),
@@ -217,7 +297,7 @@ mod tests {
     #[test]
     fn a_git_that_cannot_run_fails() {
         let err = Worktree::for_issue(Path::new("/nowhere"), "o/repo", 1)
-            .make(OsStr::new("/nonexistent/osti-test-git"))
+            .make(OsStr::new("/nonexistent/osti-test-git"), "origin/main")
             .unwrap_err();
         assert!(matches!(err, WorktreeError::Spawn(_)), "{err:?}");
     }

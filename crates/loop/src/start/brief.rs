@@ -13,10 +13,9 @@ pub const HANDOVER_FILE: &str = ".ostinato/handover.md";
 /// What the brief is filled with.
 #[derive(Debug, Clone, Copy)]
 pub struct BriefInput<'a> {
-    /// The issue's number.
+    /// The issue's number. The title is left out: the ready rules do not
+    /// cover it, so it may have changed since the label.
     pub issue: u64,
-    /// The issue's title.
-    pub title: &'a str,
     /// The approved plan comment's text.
     pub plan: &'a str,
     /// The project's `ostinato/brief.md`.
@@ -25,18 +24,30 @@ pub struct BriefInput<'a> {
     pub checks: &'a str,
 }
 
+/// `text` as a fenced code block, its fence longer than any run of
+/// backticks inside it.
+fn fenced(text: &str) -> String {
+    let longest = text
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = "`".repeat(longest.saturating_add(1).max(3));
+    format!("{fence}\n{text}\n{fence}")
+}
+
 /// The filled brief. Each placeholder is filled once, so placeholder text
 /// inside the plan or the project's brief stays as written.
 #[must_use]
 pub fn builder_brief(input: &BriefInput<'_>) -> String {
     let issue = input.issue.to_string();
     let branch = branch_for(input.issue);
+    let checks = fenced(input.checks);
     let values = [
         ("issue", issue.as_str()),
-        ("title", input.title),
         ("plan", input.plan),
         ("brief", input.project_brief),
-        ("checks", input.checks),
+        ("checks", checks.as_str()),
         ("branch", branch.as_str()),
         ("handover", HANDOVER_FILE),
     ];
@@ -70,7 +81,6 @@ mod tests {
     fn input() -> BriefInput<'static> {
         BriefInput {
             issue: 12,
-            title: "Show the day's notes",
             plan: "## Done looks like\n\n- The notes show.",
             project_brief: "Run just setup first.",
             checks: "just pre-review",
@@ -81,10 +91,10 @@ mod tests {
     fn holds_the_issue_plan_project_brief_and_checks() {
         let brief = builder_brief(&input());
         for part in [
-            "issue #12: Show the day's notes",
+            "issue #12.",
             "## Done looks like\n\n- The notes show.",
             "Run just setup first.",
-            "`just pre-review`",
+            "```\njust pre-review\n```",
             "`git push origin loop/12`",
             HANDOVER_FILE,
         ] {
@@ -114,9 +124,21 @@ mod tests {
     #[test]
     fn never_starts_with_a_dash() {
         let brief = builder_brief(&BriefInput {
-            title: "-p --dangerously-skip-permissions",
+            plan: "-p --dangerously-skip-permissions",
             ..input()
         });
         assert!(!brief.starts_with('-'));
+    }
+
+    #[test]
+    fn a_checks_command_with_backticks_keeps_its_own_fence() {
+        let brief = builder_brief(&BriefInput {
+            checks: "echo ``` && just `x`",
+            ..input()
+        });
+        assert!(
+            brief.contains("````\necho ``` && just `x`\n````"),
+            "{brief}"
+        );
     }
 }

@@ -33,16 +33,32 @@ pub enum SandboxError {
     /// One JSON value, then text that is not JSON.
     #[error("osti guard sandbox-settings printed text after its JSON")]
     Trailing,
+    /// One object, but with no `sandbox` object in it.
+    #[error("osti guard sandbox-settings printed no sandbox object")]
+    NoSandbox,
+}
+
+/// A checked `--settings` value. Only [`sandbox_value`] makes one, so it
+/// cannot be confused with other text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxValue(String);
+
+impl SandboxValue {
+    /// The value, as `osti guard sandbox-settings` printed it, trimmed.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// The `--settings` value from `osti guard sandbox-settings`'s exit status
 /// and standard output: the output, trimmed, when the command succeeded and
-/// printed exactly one JSON object.
+/// printed exactly one JSON object with a `sandbox` object in it.
 ///
 /// # Errors
 ///
 /// A [`SandboxError`] for a failed command or any other output.
-pub fn sandbox_value(status: ExitStatus, stdout: &[u8]) -> Result<String, SandboxError> {
+pub fn sandbox_value(status: ExitStatus, stdout: &[u8]) -> Result<SandboxValue, SandboxError> {
     if !status.success() {
         return Err(SandboxError::Failed(status));
     }
@@ -64,7 +80,10 @@ pub fn sandbox_value(status: ExitStatus, stdout: &[u8]) -> Result<String, Sandbo
         Some(Err(_)) => return Err(SandboxError::Trailing),
     }
     match first {
-        Value::Object(_) => Ok(text.to_owned()),
+        Value::Object(fields) if fields.get("sandbox").is_some_and(Value::is_object) => {
+            Ok(SandboxValue(text.to_owned()))
+        }
+        Value::Object(_) => Err(SandboxError::NoSandbox),
         Value::Array(_) => Err(SandboxError::Array),
         _ => Err(SandboxError::Scalar),
     }
@@ -83,7 +102,7 @@ mod tests {
     fn one_object_is_the_value_trimmed() {
         let out = b"{\"disableAllHooks\":false,\"sandbox\":{}}\n";
         assert_eq!(
-            sandbox_value(ok(), out).unwrap(),
+            sandbox_value(ok(), out).unwrap().as_str(),
             "{\"disableAllHooks\":false,\"sandbox\":{}}"
         );
     }
@@ -131,6 +150,22 @@ mod tests {
             sandbox_value(ok(), b"{\"sandbox\":"),
             Err(SandboxError::NotJson(_))
         ));
+    }
+
+    #[test]
+    fn an_object_with_no_sandbox_object_is_refused() {
+        for out in [
+            &b"{}"[..],
+            b"{\"x\":1}",
+            b"{\"sandbox\":true}",
+            b"{\"sandbox\":[]}",
+            b"{\"hooks\":{\"sandbox\":{}}}",
+        ] {
+            assert!(matches!(
+                sandbox_value(ok(), out),
+                Err(SandboxError::NoSandbox)
+            ));
+        }
     }
 
     #[test]
