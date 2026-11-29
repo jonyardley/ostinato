@@ -276,6 +276,13 @@ A project supplies one folder, `ostinato/`, at its root.
    `[labels]`.
 5. Protect main with a ruleset that has no bypass, so the agent account
    cannot merge or push there.
+6. Set `OSTINATO_CLAUDE` to the absolute path of the claude program
+   itself before `osti loop`. osti refuses a relative path and a script or
+   shell shim (a file starting `#!`), such as a terminal app's wrapper on
+   PATH; a symlink to the real program passes. Unset, osti names the
+   variable in its error. Keep `CLAUDE_CONFIG_DIR` the same for osti and
+   the session, or osti cannot find the session's transcript
+   ([docs/loop.md](docs/loop.md), The claude program and its sessions).
 
 ## Using it
 
