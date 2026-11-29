@@ -208,7 +208,7 @@ fn make(park_in: &ParkIn<'_>) -> Result<(), String> {
             let why = format!("could not make the worktree for #{issue}: {err}");
             return Err(park_in.park(
                 ParkCode::NoWorktree,
-                None,
+                Opened::Not,
                 None,
                 Some(&why),
                 &[],
@@ -278,7 +278,7 @@ fn builder(
             return Err(park_in
                 .park(
                     ParkCode::SessionFailed,
-                    None,
+                    Opened::Not,
                     None,
                     Some(&err.to_string()),
                     &[],
@@ -318,7 +318,7 @@ fn builder(
             Err(err) => {
                 let said = park_in.park(
                     ParkCode::NoDraft,
-                    None,
+                    Opened::Not,
                     None,
                     Some(&err.to_string()),
                     &sessions,
@@ -328,7 +328,7 @@ fn builder(
             }
         },
         Watched::Park(code, detail) => {
-            let said = park_in.park(code, None, None, detail.as_deref(), &sessions, &priced);
+            let said = park_in.park(code, Opened::Not, None, detail.as_deref(), &sessions, &priced);
             format!("{said}{stopped}")
         }
         Watched::Interrupted => log.ended(
@@ -389,33 +389,41 @@ fn unresolved(id: &SessionId, why: &str) {
 }
 
 /// The fixed words a public comment uses for the leftovers: names only, no
-/// local path. With a draft open, the branch on GitHub stays, since
-/// deleting it would close the draft.
-fn leftovers(worktree: &Worktree, draft: Option<u64>) -> String {
+/// local path. A draft that may be open keeps its branch on GitHub, since
+/// deleting the branch would close an unreviewed draft.
+fn leftovers(worktree: &Worktree, opened: Opened) -> String {
     let folder = worktree
         .path
         .strip_prefix(&worktree.checkout)
         .unwrap_or(&worktree.path)
         .display();
-    if let Some(pr) = draft {
-        return format!(
-            "The draft pull request #{pr} and its branch `{}` on GitHub are left open for \
-             review. Before adding the ready label again, remove the worktree `{folder}` and the \
-             branch `{}` in the checkout, or the next run cannot start.",
-            worktree.branch, worktree.branch
-        );
+    let branch = &worktree.branch;
+    match opened {
+        Opened::Draft(pr) => format!(
+            "The draft pull request #{pr} is left open for review. Before adding the ready \
+             label again, close the draft, delete the branch `{branch}` on GitHub, and remove \
+             the worktree `{folder}` and the branch `{branch}` in the checkout, or the next run \
+             cannot start."
+        ),
+        Opened::Unknown => format!(
+            "Before adding the ready label again, remove the worktree `{folder}` and the branch \
+             `{branch}` in the checkout, or the next run cannot start."
+        ),
+        Opened::Not => format!(
+            "Before adding the ready label again, remove the worktree `{folder}` in the checkout \
+             and the branch `{branch}`, there and on GitHub, or the next run cannot start."
+        ),
     }
-    format!(
-        "Before adding the ready label again, remove the worktree `{folder}` in the checkout \
-         and the branch `{}`, there and on GitHub, or the next run cannot start.",
-        worktree.branch
-    )
 }
 
 // The draft and the wait for its CI
 
 const NOT_OPENED: &str = "osti could not open the draft pull request for this issue. Should the \
                           loop try again, or will you open it by hand?";
+
+const MAY_BE_OPEN: &str = "osti asked GitHub to open the draft pull request for this issue but \
+                           could not read the answer, so a draft may be open. Will you look for \
+                           it on GitHub and review it or close it by hand?";
 
 /// What the builder left: the issue's title, its note, and the sessions behind them.
 struct Built<'a> {
@@ -432,15 +440,6 @@ enum Opened {
     Not,
     Unknown,
     Draft(u64),
-}
-
-impl Opened {
-    fn number(self) -> Option<u64> {
-        match self {
-            Self::Draft(pr) => Some(pr),
-            Self::Not | Self::Unknown => None,
-        }
-    }
 }
 
 /// The fixed question for a draft whose commits osti could not confirm on GitHub.
@@ -467,7 +466,7 @@ impl ParkIn<'_> {
             return Err(self
                 .park(
                     code,
-                    opened.number(),
+                    opened,
                     Some(asked),
                     Some(detail),
                     built.sessions,
@@ -493,7 +492,7 @@ impl ParkIn<'_> {
             )),
         };
         if let Some(told) = told {
-            let comment = format!("{told}\n\n{}", leftovers(self.worktree, opened.number()));
+            let comment = format!("{told}\n\n{}", leftovers(self.worktree, opened));
             for problem in self.tell(Some(&self.settings.labels.needs_owner), &comment) {
                 why.push_str("; ");
                 why.push_str(&problem);
@@ -541,7 +540,7 @@ impl ParkIn<'_> {
             Ok(draft) => draft,
             Err(err) => {
                 let why = format!("could not open the draft: {err}");
-                return park(Opened::Unknown, ParkCode::NoDraft, NOT_OPENED, &why);
+                return park(Opened::Unknown, ParkCode::NoDraft, MAY_BE_OPEN, &why);
             }
         };
         let pr = draft.pr.number;
@@ -561,8 +560,10 @@ impl ParkIn<'_> {
             let why = format!("osti opened the draft #{pr}, but {err}");
             return park(opened, ParkCode::NeedsDecision, &asked, &why);
         }
-        if draft.head_sha != head {
-            let why = format!("draft #{pr} is at {}, not {head}", draft.head_sha);
+        if let Ok(sha) = &draft.head_sha
+            && *sha != head
+        {
+            let why = format!("draft #{pr} is at {sha}, not {head}");
             return park(opened, ParkCode::NeedsDecision, &unconfirmed(pr), &why);
         }
         if let Err(why) = self.github_commits(&agent, pr, &head) {
@@ -583,27 +584,27 @@ impl ParkIn<'_> {
     ) -> CmdResult {
         let opened = Opened::Draft(pr);
         if waited == Ok(CiResult::Passed) {
-            let moved = match pr_head_with(agent, &self.settings.project, pr) {
-                Ok(now) if now.sha == head => None,
-                Ok(now) => Some(format!("draft #{pr} moved from {head} to {}", now.sha)),
-                Err(err) => Some(format!("could not read draft #{pr}'s head again: {err}")),
+            let (what, why) = match pr_head_with(agent, &self.settings.project, pr) {
+                Ok(now) if now.sha == head => return self.passed(built, pr),
+                Ok(now) => (
+                    "its branch moved while osti waited",
+                    format!("draft #{pr} moved from {head} to {}", now.sha),
+                ),
+                Err(err) => (
+                    "osti could not read its branch again",
+                    format!("could not read draft #{pr}'s head again: {err}"),
+                ),
             };
-            return match moved {
-                None => self.passed(built, pr),
-                Some(why) => {
-                    let asked = format!(
-                        "CI passed on the draft pull request #{pr}, but its branch moved while \
-                         osti waited, so osti did not record it as done. The draft is left \
-                         open: review it or close it by hand."
-                    );
-                    self.stop_or_park(
-                        built,
-                        interrupt,
-                        opened,
-                        (ParkCode::NeedsDecision, &asked, &why),
-                    )
-                }
-            };
+            let asked = format!(
+                "CI passed on the draft pull request #{pr}, but {what}, so osti did not record \
+                 it as done. The draft is left open: review it or close it by hand."
+            );
+            return self.stop_or_park(
+                built,
+                interrupt,
+                opened,
+                (ParkCode::NeedsDecision, &asked, &why),
+            );
         }
         let (code, why, detail) = ci_park(waited);
         let asked = format!("osti opened the draft pull request #{pr}. {why}");
@@ -728,22 +729,30 @@ impl ParkIn<'_> {
         Ok(head)
     }
 
-    /// Reads the draft's own commits from GitHub as the agent: they must
-    /// end at `head`, all be listed, and close no issue.
+    /// Reads the draft's own commits from GitHub as the agent: the head
+    /// must be `head` before and after the pages are read, and the commits
+    /// must all be listed, include `head`, and close no issue.
     fn github_commits(&self, agent: &AgentGh, pr: u64, head: &str) -> Result<(), String> {
         let project = &self.settings.project;
+        let read_head = || {
+            let now = pr_head_with(agent, project, pr)
+                .map_err(|err| format!("could not read draft #{pr}'s head: {err}"))?;
+            if now.sha == head {
+                Ok(now)
+            } else {
+                Err(format!("draft #{pr} is at {}, not {head}", now.sha))
+            }
+        };
+        let before = read_head()?;
         let listed = pr_commits_with(agent, project, pr)
             .map_err(|err| format!("could not read draft #{pr}'s commits: {err}"))?;
-        let now = pr_head_with(agent, project, pr)
-            .map_err(|err| format!("could not read draft #{pr}'s head: {err}"))?;
-        if now.sha != head {
-            return Err(format!("draft #{pr} is at {}, not {head}", now.sha));
-        }
+        let after = read_head()?;
         let count = u64::try_from(listed.len()).unwrap_or(u64::MAX);
-        if count != now.commits || listed.last().map(|commit| commit.sha.as_str()) != Some(head) {
+        let has_head = listed.iter().any(|commit| commit.sha == head);
+        if count != before.commits || count != after.commits || !has_head {
             return Err(format!(
-                "draft #{pr} lists {count} commits ending elsewhere, but holds {} ending at {head}",
-                now.commits
+                "draft #{pr} lists {count} commits, with {head} among them: {has_head}, but holds {}",
+                before.commits
             ));
         }
         let commits: Vec<Commit> = listed
@@ -984,12 +993,12 @@ struct ParkIn<'a> {
 impl ParkIn<'_> {
     // Error text holds local paths and child output, so the public comment gets only fixed words.
     /// `asked`, when given, is osti's own fixed question, which replaces
-    /// the code's on the issue and in the record. `draft` is the open
-    /// draft's number, if any.
+    /// the code's on the issue and in the record. `opened` is where the
+    /// draft stands.
     fn park(
         &self,
         code: ParkCode,
-        draft: Option<u64>,
+        opened: Opened,
         asked: Option<&str>,
         detail: Option<&str>,
         sessions: &[String],
@@ -1008,7 +1017,7 @@ impl ParkIn<'_> {
         lines.push(run_ended(log.stamp(), 1, stop));
         let mut problems: Vec<String> = log.write(&lines).err().into_iter().collect();
         let asked = asked.map_or_else(|| code.question(None), str::to_owned);
-        let question = format!("{asked}\n\n{}", leftovers(self.worktree, draft));
+        let question = format!("{asked}\n\n{}", leftovers(self.worktree, opened));
         problems.extend(self.tell(Some(&self.settings.labels.needs_owner), &question));
         let mut said = if code == ParkCode::NoWorktree {
             format!("{} parked with {}", log.item, code.as_str())
@@ -1035,7 +1044,7 @@ impl ParkIn<'_> {
         let comment = format!(
             "osti found the worktree or the branch of an earlier attempt at this issue, so it \
              did not start. {}",
-            leftovers(self.worktree, None)
+            leftovers(self.worktree, Opened::Not)
         );
         let mut said = format!(
             "{err}, left by an earlier attempt at #{}; remove the worktree {} and the branch {} \
@@ -1534,15 +1543,14 @@ fn git_in(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
     command.output()
 }
 
-/// git as [`git_in`], but for reading what the builder session could
-/// write: replace refs and grafts are ignored, so its history reads as
-/// GitHub holds it.
+// The GitHub commit list is the real gate; reading past local replace refs, grafts and commit graphs is extra protection.
 fn git_untrusted(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
     let mut command = Command::new("git");
     command
         .arg("-C")
         .arg(dir)
         .arg("--no-replace-objects")
+        .args(["-c", "core.commitGraph=false"])
         .args(args)
         .stdin(Stdio::null());
     clear_git_vars(&mut command);

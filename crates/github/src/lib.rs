@@ -477,8 +477,9 @@ pub struct Branches<'a> {
 pub struct DraftPr {
     /// The pull request.
     pub pr: IssueRef,
-    /// The full sha of its head commit when it was opened.
-    pub head_sha: String,
+    /// The full sha of its head commit when it was opened, or why it
+    /// could not be read once the pull request was open.
+    pub head_sha: Result<String, String>,
 }
 
 /// Opens a draft pull request from `branches.head` into `branches.base`
@@ -498,7 +499,9 @@ pub fn create_draft_pr(
 }
 
 /// Opens a draft pull request in `repo` from `branches.head` into
-/// `branches.base` through `runner`, then reads its head commit. The body
+/// `branches.base` through `runner`, then reads its head commit; once
+/// the pull request is open, a head that cannot be read is kept as the
+/// reason in [`DraftPr::head_sha`], so its number is never lost. The body
 /// goes on standard input, and each value is joined to its flag in one
 /// argument, so a title starting with a dash stays a title.
 ///
@@ -507,8 +510,8 @@ pub fn create_draft_pr(
 /// [`GithubError::Invalid`] for a repo that is not owner/repo, a branch
 /// that is empty, starts with a dash or holds white space, or an empty
 /// title or body; [`GithubError::Run`] or [`GithubError::Failed`] as for
-/// [`comment_with`]; [`GithubError::Answer`] when gh printed no pull
-/// request link, a link to another repo, or no head sha.
+/// [`comment_with`] for `gh pr create`; [`GithubError::Answer`] when gh
+/// printed no pull request link or a link to another repo.
 pub fn create_draft_pr_with(
     runner: &impl Runner,
     repo: &str,
@@ -539,18 +542,9 @@ pub fn create_draft_pr_with(
             pr.repo, pr.number
         )));
     }
-    let endpoint = format!("repos/{repo}/pulls/{}", pr.number);
-    let printed = run_for_output(runner, "gh api", &["api", "--method=GET", &endpoint], "")?;
-    let answer: Value = serde_json::from_str(&printed)
-        .map_err(|_| GithubError::Answer("the pull request was not in the answer".to_owned()))?;
-    let head_sha = answer
-        .pointer("/head/sha")
-        .and_then(Value::as_str)
-        .filter(|sha| is_sha(sha))
-        .ok_or_else(|| {
-            GithubError::Answer("the pull request's head sha was not in the answer".to_owned())
-        })?
-        .to_owned();
+    let head_sha = pr_head_with(runner, repo, pr.number)
+        .map(|head| head.sha)
+        .map_err(|err| err.to_string());
     Ok(DraftPr { pr, head_sha })
 }
 
@@ -1182,7 +1176,9 @@ mod tests {
 
     fn draft_answer(last: &str) -> Ran {
         if last == "repos/o/r/pulls/9" {
-            Ran::printed(format!(r#"{{"number":9,"head":{{"sha":"{SHA}"}}}}"#))
+            Ran::printed(format!(
+                r#"{{"number":9,"head":{{"sha":"{SHA}"}},"commits":1}}"#
+            ))
         } else {
             Ran::printed("https://github.com/O/R/pull/9\n")
         }
@@ -1198,7 +1194,7 @@ mod tests {
         let gh = Fake::answering(|last| Ok(draft_answer(last)));
         let draft = create_draft_pr_with(&gh, "o/r", MAIN, "-x --merge", "note").unwrap();
         assert_eq!(draft.pr, IssueRef::new("O/R", 9));
-        assert_eq!(draft.head_sha, SHA);
+        assert_eq!(draft.head_sha.as_deref(), Ok(SHA));
         assert_eq!(
             gh.calls(),
             [
@@ -1260,8 +1256,8 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_with_no_head_sha_is_an_error() {
-        for answer in ["{}", r#"{"head":{"sha":"main"}}"#, "not json"] {
+    fn a_draft_with_no_head_sha_keeps_its_number() {
+        for answer in ["{}", r#"{"head":{"sha":"main"},"commits":1}"#, "not json"] {
             let gh = Fake::answering(move |last| {
                 Ok(Ran::printed(if last == "repos/o/r/pulls/9" {
                     answer
@@ -1269,9 +1265,20 @@ mod tests {
                     "https://github.com/o/r/pull/9"
                 }))
             });
-            let err = create_draft_pr_with(&gh, "o/r", MAIN, "t", "b").unwrap_err();
-            assert!(matches!(err, GithubError::Answer(_)), "{err}");
+            let draft = create_draft_pr_with(&gh, "o/r", MAIN, "t", "b").unwrap();
+            assert_eq!(draft.pr, IssueRef::new("o/r", 9));
+            assert!(draft.head_sha.is_err(), "{answer}");
         }
+        let gh = Fake::answering(|last| {
+            if last == "repos/o/r/pulls/9" {
+                Err(std::io::Error::other("network down"))
+            } else {
+                Ok(Ran::printed("https://github.com/o/r/pull/9"))
+            }
+        });
+        let draft = create_draft_pr_with(&gh, "o/r", MAIN, "t", "b").unwrap();
+        assert_eq!(draft.pr, IssueRef::new("o/r", 9));
+        assert!(draft.head_sha.is_err());
     }
 
     fn rules(names: &[&str]) -> String {
