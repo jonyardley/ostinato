@@ -852,10 +852,10 @@ given more than once, and a name the marker already holds is not added
 again. An existing marker is kept byte for byte, bytes that are not
 UTF-8 included; a name must be one word, with no spaces or line breaks.
 When the worktree has no marker of its own but a folder above it has
-one, the new marker, with or without `--default-branch`, starts from that one's `default_branch` lines, and
+one, the new marker, with or without `--default-branch`, starts from that one's `default_branch` and `ready_label` lines, and
 only those (its other lines may hold anything): the guard reads only the
 nearest marker, so a new one that left them out would stop protecting
-the branches they name. The lines are copied at install time: a
+the branches and labels they name. The lines are copied at install time: a
 `default_branch` line added above later is not seen by this worktree.
 The marker above is looked for in the folders
 the guard's own search walks, and the lines are read and added by the
