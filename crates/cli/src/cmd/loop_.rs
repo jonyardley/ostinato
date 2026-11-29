@@ -2,19 +2,23 @@
 //! docs/loop.md is the design. `osti loop --issue N` prepares one issue's
 //! guarded builder session with `ostinato_loop::start`, refusing at the
 //! first step that fails, then runs the session until it finishes or
-//! parks. Bare `osti loop` and `osti loop stop` are not built yet.
+//! parks, then opens the draft as the agent and waits for its CI. Bare `osti loop` and `osti loop stop` are not built yet.
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ostinato_github::{IssueRef, add_label_with, comment_with};
-use ostinato_loop::finish::{POLL_ERRORS_TOLERATED, agent_gh};
+use ostinato_github::{
+    AgentGh, Branches, IssueRef, add_label_with, comment_with, commit_checks, create_draft_pr,
+};
+use ostinato_loop::finish::{
+    CiResult, Clock, Commit, POLL_ERRORS_TOLERATED, agent_gh, closing_commits, draft_body,
+    draft_event, draft_title, wait_for_ci,
+};
 use ostinato_loop::interrupt::Interrupt;
 use ostinato_loop::limits::{Limits, SPEND_WINDOW_HOURS};
 use ostinato_loop::lines::{
@@ -32,7 +36,7 @@ use ostinato_loop::trust::{self, Act, IssueFacts, Labelled};
 use ostinato_loop::watch::{HandOver, SessionState, SessionTimes, Verdict, decide};
 use ostinato_project::CheckOptions;
 use ostinato_record::{
-    Event, Line, Outcome, RecordError, append, read_spend, record_path, records_dir,
+    Event, Line, Outcome, RecordError, append, format_utc, read_spend, record_path, records_dir,
 };
 use serde_json::Value;
 
@@ -47,6 +51,15 @@ const SECURITY_VAR: &str = "OSTINATO_LOOP_SECURITY";
 
 const POLL_VAR: &str = "OSTINATO_LOOP_POLL_SECS";
 const STARTED_AGO_VAR: &str = "OSTINATO_LOOP_STARTED_AGO";
+const CI_POLL_VAR: &str = "OSTINATO_LOOP_CI_POLL_SECS";
+const CI_LIMIT_VAR: &str = "OSTINATO_LOOP_CI_LIMIT_SECS";
+
+/// How often osti reads the draft's checks, and for how long at most.
+const CI_POLL_SECS: i64 = 60;
+const CI_LIMIT_SECS: i64 = 60 * 60;
+
+/// The branch drafts merge into; the project file is read from it too.
+const BASE: &str = "main";
 
 const CLAUDE_VAR: &str = "OSTINATO_CLAUDE";
 
@@ -61,18 +74,7 @@ const REPO_VARS: [&str; 4] = [
 ];
 
 // One answer, so the text checked is the text briefed.
-const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } } } } }";
-
-#[derive(Debug)]
-pub struct DraftNotBuilt;
-
-impl fmt::Display for DraftNotBuilt {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("opening the draft is not built yet (#64, part 2b3)")
-    }
-}
-
-impl Error for DraftNotBuilt {}
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } } } } }";
 
 /// Runs `osti loop`.
 pub fn run(args: &LoopArgs) -> CmdResult {
@@ -139,7 +141,7 @@ fn start(issue: u64) -> CmdResult {
         )
         .into());
     }
-    let plan = trusted_plan(&gh, settings, issue)?;
+    let (plan, title) = trusted_plan(&gh, settings, issue)?;
     let limits = Limits::from_settings(&settings.limits)?;
     let dirs = ClaudeDirs::for_user()?;
 
@@ -186,7 +188,7 @@ fn start(issue: u64) -> CmdResult {
         interrupt: &interrupt,
         every: poll_every(),
     };
-    builder(&park_in, &command, watch)
+    builder(&park_in, &command, watch, &title)
 }
 
 /// Makes the worktree and writes `picked`, or says why not: a leftover
@@ -203,7 +205,13 @@ fn make(park_in: &ParkIn<'_>) -> Result<(), String> {
         Err(err) => {
             log.pick()?;
             let why = format!("could not make the worktree for #{issue}: {err}");
-            return Err(park_in.park(ParkCode::NoWorktree, Some(&why), &[], &BTreeMap::new()));
+            return Err(park_in.park(
+                ParkCode::NoWorktree,
+                None,
+                Some(&why),
+                &[],
+                &BTreeMap::new(),
+            ));
         }
     }
     Ok(())
@@ -229,7 +237,12 @@ fn accounts(settings: &ostinato_project::Settings) -> Result<(), String> {
     Ok(())
 }
 
-fn builder(park_in: &ParkIn<'_>, command: &SessionCommand, mut watch: Watch<'_>) -> CmdResult {
+fn builder(
+    park_in: &ParkIn<'_>,
+    command: &SessionCommand,
+    mut watch: Watch<'_>,
+    title: &str,
+) -> CmdResult {
     let (log, worktree, issue) = (park_in.log, park_in.worktree, park_in.log.issue);
     let none = BTreeMap::new();
     if watch.interrupt.raised() {
@@ -261,7 +274,13 @@ fn builder(park_in: &ParkIn<'_>, command: &SessionCommand, mut watch: Watch<'_>)
         }
         Err(err) => {
             return Err(park_in
-                .park(ParkCode::SessionFailed, Some(&err.to_string()), &[], &none)
+                .park(
+                    ParkCode::SessionFailed,
+                    None,
+                    Some(&err.to_string()),
+                    &[],
+                    &none,
+                )
                 .into());
         }
     };
@@ -276,17 +295,27 @@ fn builder(park_in: &ParkIn<'_>, command: &SessionCommand, mut watch: Watch<'_>)
     );
     let said = match outcome {
         Watched::Finished => match read_handover(&worktree.path) {
+            Ok(handover) if stopped.is_empty() => {
+                let built = Built {
+                    title,
+                    note: &handover,
+                    sessions: &sessions,
+                    priced: &priced,
+                };
+                return park_in.draft(&built, watch.interrupt);
+            }
             Ok(_) => log.ended(
                 Outcome::Failed,
                 &sessions,
                 &priced,
                 format!(
-                    "#{issue}'s builder finished with a hand-over note, but {DraftNotBuilt}; {left}"
+                    "#{issue}'s builder finished with a hand-over note, but osti opened no draft; {left}"
                 ),
             ),
             Err(err) => {
                 let said = park_in.park(
                     ParkCode::NoDraft,
+                    None,
                     Some(&err.to_string()),
                     &sessions,
                     &priced,
@@ -295,7 +324,7 @@ fn builder(park_in: &ParkIn<'_>, command: &SessionCommand, mut watch: Watch<'_>)
             }
         },
         Watched::Park(code, detail) => {
-            let said = park_in.park(code, detail.as_deref(), &sessions, &priced);
+            let said = park_in.park(code, None, detail.as_deref(), &sessions, &priced);
             format!("{said}{stopped}")
         }
         Watched::Interrupted => log.ended(
@@ -368,6 +397,281 @@ fn leftovers(worktree: &Worktree) -> String {
          and the branch `{}`, there and on GitHub, or the next run cannot start.",
         worktree.branch
     )
+}
+
+// The draft and the wait for its CI
+
+const NOT_OPENED: &str = "osti could not open the draft pull request for this issue. Should the \
+                          loop try again, or will you open it by hand?";
+
+/// What the builder left: the issue's title, its note, and the sessions behind them.
+struct Built<'a> {
+    title: &'a str,
+    note: &'a str,
+    sessions: &'a [String],
+    priced: &'a BTreeMap<String, f64>,
+}
+
+impl ParkIn<'_> {
+    /// Checks the builder's branch, opens the draft as the agent and waits
+    /// for CI on its head commit.
+    fn draft(&self, built: &Built<'_>, interrupt: &Interrupt) -> CmdResult {
+        let (log, settings) = (self.log, self.settings);
+        let park = |code, asked: &str, detail: &str| -> CmdResult {
+            Err(self
+                .park(
+                    code,
+                    Some(asked),
+                    Some(detail),
+                    built.sessions,
+                    built.priced,
+                )
+                .into())
+        };
+        let head = match self.pushed_head() {
+            Ok(head) => head,
+            Err((asked, detail)) => return park(ParkCode::NoDraft, &asked, &detail),
+        };
+        let token = &settings.agent_token;
+        let agent = match agent_gh(
+            self.security,
+            (&token.keychain_service, &token.keychain_account),
+            Duration::from_secs(30),
+            self.checkout,
+        ) {
+            Ok(agent) => agent,
+            Err(err) => {
+                let why = format!("could not act as the agent: {err}");
+                return park(ParkCode::NoDraft, NOT_OPENED, &why);
+            }
+        };
+        let branches = Branches {
+            base: BASE,
+            head: &self.worktree.branch,
+        };
+        let title = draft_title(log.issue, built.title);
+        let body = draft_body(built.note);
+        let draft = match create_draft_pr(&agent, &settings.project, branches, &title, &body) {
+            Ok(draft) => draft,
+            Err(err) => {
+                let why = format!("could not open the draft: {err}");
+                return park(ParkCode::NoDraft, NOT_OPENED, &why);
+            }
+        };
+        let pr = draft.pr.number;
+        let event = draft_event(
+            &settings.project,
+            log.issue,
+            &draft.pr,
+            log.attempt,
+            built.sessions.to_vec(),
+        );
+        if let Err(err) = log.write(&[Line::new(format_utc(now()), log.run.as_str(), event)]) {
+            let why = format!("osti opened the draft #{pr}, but {err}");
+            return Err(log
+                .ended(Outcome::Failed, built.sessions, built.priced, why)
+                .into());
+        }
+        if draft.head_sha != head {
+            let asked = format!(
+                "osti opened the draft pull request #{pr}, but its last commit is not the one \
+                 osti checked, so it did not wait for CI. Can you check the branch and take it \
+                 from here?"
+            );
+            let why = format!("draft #{pr} is at {}, not {head}", draft.head_sha);
+            return park(ParkCode::NeedsDecision, &asked, &why);
+        }
+        let waited = self.wait(&agent, &draft.head_sha, interrupt);
+        if interrupt.raised() {
+            let why = format!(
+                "osti loop was stopped while it waited for CI on draft #{pr}; the draft, the \
+                 worktree {} and the branch {} are left as they are",
+                self.worktree.path.display(),
+                self.worktree.branch
+            );
+            return Err(log
+                .ended(Outcome::Cancelled, built.sessions, built.priced, why)
+                .into());
+        }
+        if waited == Ok(CiResult::Passed) {
+            return self.passed(built, pr);
+        }
+        let (code, why, detail) = ci_park(waited);
+        park(
+            code,
+            &format!("osti opened the draft pull request #{pr}. {why}"),
+            &detail,
+        )
+    }
+}
+
+/// The park code, fixed question and detail for a CI wait that did not pass.
+fn ci_park(waited: Result<CiResult, String>) -> (ParkCode, &'static str, String) {
+    match waited {
+        Ok(CiResult::Failed) => (
+            ParkCode::FailedRounds,
+            "CI failed on its last commit, and the loop has no fix round yet. Should the \
+                 plan change, or should someone take this by hand?",
+            "CI failed".to_owned(),
+        ),
+        Ok(CiResult::NoRequiredChecks) => (
+            ParkCode::NeedsDecision,
+            "main requires no checks the agent can read, so nothing can say it passed. \
+                 Should main require the project's checks?",
+            "main requires no checks".to_owned(),
+        ),
+        Ok(_) => (
+            ParkCode::Waiting,
+            "CI had not finished on its last commit when osti stopped waiting. Should the \
+                 loop try again, or will you take it from here?",
+            "CI did not finish in time".to_owned(),
+        ),
+        Err(err) => (
+            ParkCode::Waiting,
+            "osti could not read CI on its last commit. Should the loop try again, or will \
+                 you take it from here?",
+            err,
+        ),
+    }
+}
+
+impl ParkIn<'_> {
+    /// The head of the builder's branch, once its commits close no issue
+    /// and it is on GitHub as it is here; or the fixed question and the
+    /// detail for why not.
+    fn pushed_head(&self) -> Result<String, (String, String)> {
+        let (checkout, branch) = (self.checkout, &self.worktree.branch);
+        let unreadable = |why: String| (NOT_OPENED.to_owned(), why);
+        let local = format!("refs/heads/{branch}");
+        let local = checked(
+            git_in(checkout, &["rev-parse", "--verify", &local]),
+            "git rev-parse",
+        )
+        .map_err(unreadable)?;
+        let range = format!("origin/{BASE}..{local}");
+        let log = checked(
+            git_in(checkout, &["log", "-z", "--format=%H%x00%B", &range]),
+            "git log",
+        )
+        .map_err(unreadable)?;
+        let commits = commits(&log);
+        if commits.is_empty() {
+            let asked = format!(
+                "The builder finished with a hand-over note but made no commits on `{branch}`, \
+                 so osti opened no draft. Should the loop try again, or does the plan need a \
+                 change?"
+            );
+            return Err((asked, format!("{range} holds no commits")));
+        }
+        let closing: Vec<&str> = closing_commits(&commits)
+            .iter()
+            .map(|commit| commit.sha.get(..12).unwrap_or(&commit.sha))
+            .collect();
+        if !closing.is_empty() {
+            let shas = closing.join(", ");
+            let asked = format!(
+                "The builder's commits {shas} on `{branch}` hold a closing keyword before an \
+                 issue reference, which would close that issue on merge, so osti opened no \
+                 draft. Should the loop try again, or will you reword them by hand?"
+            );
+            return Err((asked, format!("commits {shas} would close an issue")));
+        }
+        let remote = checked(
+            git_in(
+                checkout,
+                &["ls-remote", "origin", &format!("refs/heads/{branch}")],
+            ),
+            "git ls-remote",
+        )
+        .map_err(unreadable)?;
+        let pushed = remote.split_whitespace().next().unwrap_or("nothing");
+        if pushed != local {
+            let asked = format!(
+                "The builder finished with a hand-over note but did not push its last commit \
+                 to `{branch}` on GitHub, so osti opened no draft. Should the loop try again?"
+            );
+            return Err((
+                asked,
+                format!("origin's {branch} is at {pushed}, not {local}"),
+            ));
+        }
+        Ok(local)
+    }
+
+    /// Reads the draft's checks on `sha` until CI answers, the limit, or a
+    /// signal, which ends the wait at once.
+    fn wait(&self, agent: &AgentGh, sha: &str, interrupt: &Interrupt) -> Result<CiResult, String> {
+        let every = ci_secs(CI_POLL_VAR, CI_POLL_SECS).max(Duration::from_secs(1));
+        let limit = ci_secs(CI_LIMIT_VAR, CI_LIMIT_SECS);
+        let clock = Stoppable {
+            start: Instant::now(),
+            interrupt,
+        };
+        wait_for_ci(&clock, limit, every, || {
+            if interrupt.raised() {
+                return Err("osti loop was stopped".to_owned());
+            }
+            commit_checks(agent, &self.settings.project, BASE, sha).map_err(|err| err.to_string())
+        })
+        .map_err(|err| err.to_string())
+    }
+
+    fn passed(&self, built: &Built<'_>, pr: u64) -> CmdResult {
+        let log = self.log;
+        log.write(&[
+            attempt_ended(
+                log.stamp(),
+                log.attempt(built.sessions),
+                Outcome::Draft,
+                built.priced,
+            ),
+            run_ended(log.stamp(), 1, None),
+        ])?;
+        eprintln!(
+            "osti loop: {}'s draft pull request #{pr} passed CI; the worktree {} and the branch \
+             {} stay for the owner",
+            log.item,
+            self.worktree.path.display(),
+            self.worktree.branch
+        );
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+/// The commits in `git log -z --format=%H%x00%B`'s output.
+fn commits(log: &str) -> Vec<Commit> {
+    let mut parts = log.split('\0');
+    let mut commits = Vec::new();
+    while let Some(sha) = parts.next() {
+        let sha = sha.trim();
+        if !sha.is_empty() {
+            commits.push(Commit {
+                sha: sha.to_owned(),
+                message: parts.next().unwrap_or_default().to_owned(),
+            });
+        }
+    }
+    commits
+}
+
+fn ci_secs(var: &str, default: i64) -> Duration {
+    Duration::from_secs(debug_number(var).unwrap_or(default).unsigned_abs())
+}
+
+/// The CI wait's clock, whose pause ends early on a signal.
+struct Stoppable<'a> {
+    start: Instant,
+    interrupt: &'a Interrupt,
+}
+
+impl Clock for Stoppable<'_> {
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn sleep(&self, every: Duration) {
+        pause(self.interrupt, every);
+    }
 }
 
 struct Log {
@@ -498,9 +802,12 @@ struct ParkIn<'a> {
 
 impl ParkIn<'_> {
     // Error text holds local paths and child output, so the public comment gets only fixed words.
+    /// `asked`, when given, is osti's own fixed question, which replaces
+    /// the code's on the issue and in the record.
     fn park(
         &self,
         code: ParkCode,
+        asked: Option<&str>,
         detail: Option<&str>,
         sessions: &[String],
         priced: &BTreeMap<String, f64>,
@@ -508,9 +815,17 @@ impl ParkIn<'_> {
         let log = self.log;
         let (mut lines, stop) =
             park_lines(log.stamp(), log.attempt(sessions), code, detail, priced);
+        if let Some(asked) = asked {
+            for line in &mut lines {
+                if let Event::Parked { question, .. } = &mut line.event {
+                    asked.clone_into(question);
+                }
+            }
+        }
         lines.push(run_ended(log.stamp(), 1, stop));
         let mut problems: Vec<String> = log.write(&lines).err().into_iter().collect();
-        let question = format!("{}\n\n{}", code.question(None), leftovers(self.worktree));
+        let asked = asked.map_or_else(|| code.question(None), str::to_owned);
+        let question = format!("{asked}\n\n{}", leftovers(self.worktree));
         problems.extend(self.tell(Some(&self.settings.labels.needs_owner), &question));
         let mut said = if code == ParkCode::NoWorktree {
             format!("{} parked with {}", log.item, code.as_str())
@@ -638,14 +953,7 @@ impl Watch<'_> {
     }
 
     fn pause(&self) {
-        let until = Instant::now() + self.every;
-        while !self.interrupt.raised() {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return;
-            }
-            std::thread::sleep(left.min(Duration::from_millis(200)));
-        }
+        pause(self.interrupt, self.every);
     }
 
     fn poll(&self, id: &SessionId) -> Look {
@@ -701,6 +1009,18 @@ impl Watch<'_> {
 
 fn poll_every() -> Duration {
     Duration::from_secs(debug_number(POLL_VAR).map_or(30, i64::unsigned_abs))
+}
+
+/// Waits for `every`, or until a signal is caught.
+fn pause(interrupt: &Interrupt, every: Duration) {
+    let until = Instant::now() + every;
+    while !interrupt.raised() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(200)));
+    }
 }
 
 struct Awake(Option<Child>);
@@ -763,11 +1083,12 @@ fn claude_program() -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// The issue's plan text and title, once its text is trusted.
 fn trusted_plan(
     gh: &OsStr,
     settings: &ostinato_project::Settings,
     issue: u64,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let (owner, name) = settings
         .project
         .split_once('/')
@@ -786,7 +1107,7 @@ fn trusted_plan(
     ];
     let read: Vec<&str> = read.iter().map(String::as_str).collect();
     let json = answer(gh, &read, "the issue's plan text")?;
-    let (plan, facts) =
+    let (plan, title, facts) =
         issue_facts(&json).map_err(|why| format!("could not read the issue's plan text: {why}"))?;
     trust::check(
         &facts,
@@ -798,10 +1119,10 @@ fn trusted_plan(
     if plan.is_empty() {
         return Err("GitHub gave nothing for the issue's plan text".into());
     }
-    Ok(plan)
+    Ok((plan, title))
 }
 
-fn issue_facts(json: &str) -> Result<(String, IssueFacts), String> {
+fn issue_facts(json: &str) -> Result<(String, String, IssueFacts), String> {
     let all: Value = serde_json::from_str(json).map_err(|err| err.to_string())?;
     let issue = all
         .pointer("/data/repository/issue")
@@ -867,7 +1188,11 @@ fn issue_facts(json: &str) -> Result<(String, IssueFacts), String> {
             })
             .collect(),
     };
-    Ok((text(issue, "/body")?.trim().to_owned(), facts))
+    Ok((
+        text(issue, "/body")?.trim().to_owned(),
+        text(issue, "/title")?,
+        facts,
+    ))
 }
 
 /// Refuses a linked worktree, inside which the issue's worktree would nest.
