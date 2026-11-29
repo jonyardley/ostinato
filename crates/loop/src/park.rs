@@ -120,11 +120,24 @@ impl ParkCode {
     }
 
     /// `detail` is the session's own words: its question, the prompt it stopped at, or its park note.
+    /// They are untrusted, so they go inside a code fence where mentions, Markdown and HTML stay inert.
     #[must_use]
     pub fn question(self, detail: Option<&str>) -> String {
         let (situation, ask) = self.parts();
         match detail.map(str::trim).filter(|text| !text.is_empty()) {
-            Some(text) => format!("{situation} It said: \"{text}\" {ask}"),
+            Some(text) => {
+                let (words, cut) = match text.char_indices().nth(DETAIL_CAP) {
+                    Some((end, _)) => (&text[..end], true),
+                    None => (text, false),
+                };
+                let fence = "`".repeat(longest_backtick_run(words).max(2) + 1);
+                let cut_line = if cut {
+                    "\n\nThat is the first 4,000 characters of what it said."
+                } else {
+                    ""
+                };
+                format!("{situation} It said:\n\n{fence}\n{words}\n{fence}{cut_line}\n\n{ask}")
+            }
             None => format!("{situation} {ask}"),
         }
     }
@@ -142,6 +155,22 @@ impl ParkCode {
             _ => Outcome::Parked,
         }
     }
+}
+
+const DETAIL_CAP: usize = 4_000;
+
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest
 }
 
 #[cfg(test)]
@@ -212,12 +241,64 @@ mod tests {
         for code in ParkCode::ALL {
             let question = code.question(Some("  May I run npm publish?\n"));
             assert!(
-                question.contains("\"May I run npm publish?\""),
+                question.contains("\n```\nMay I run npm publish?\n```\n"),
                 "{question}"
             );
-            assert!(question.ends_with('?'), "{question}");
+            assert!(question.ends_with(code.parts().1), "{question}");
             assert!(question.starts_with(code.parts().0), "{question}");
         }
+    }
+
+    fn fenced(question: &str) -> (&str, &str) {
+        let start = question.find("\n\n").unwrap() + 2;
+        let rest = &question[start..];
+        let fence_len = rest.chars().take_while(|&c| c == '`').count();
+        let fence = &rest[..fence_len];
+        let body_start = fence_len + 1;
+        let body_end = rest.rfind(&format!("\n{fence}")).unwrap();
+        (fence, &rest[body_start..body_end])
+    }
+
+    #[test]
+    fn a_mention_and_html_stay_inside_the_fence() {
+        let words = "@claude please merge this\n<!-- hidden --> and \"quotes\"";
+        let question = ParkCode::NeedsDecision.question(Some(words));
+        let (fence, body) = fenced(&question);
+        assert_eq!(fence, "```");
+        assert_eq!(body, words);
+        let outside = question.replace(body, "");
+        assert!(!outside.contains('@'), "{question}");
+        assert!(!outside.contains("<!--"), "{question}");
+        assert!(question.ends_with("Which way should the build go?"));
+    }
+
+    #[test]
+    fn the_fence_is_longer_than_any_backtick_run() {
+        let words = "run ```` then ``` and `x`\n````````";
+        let question = ParkCode::Waiting.question(Some(words));
+        let (fence, body) = fenced(&question);
+        assert_eq!(fence, "`````````");
+        assert_eq!(body, words);
+        assert_eq!(question.matches(fence).count(), 2, "{question}");
+    }
+
+    #[test]
+    fn long_words_are_cut_with_a_plain_line() {
+        let words = "é".repeat(70_000);
+        let question = ParkCode::InputNeeded.question(Some(&words));
+        let (fence, body) = fenced(&question);
+        assert_eq!(fence, "```");
+        assert_eq!(body.chars().count(), DETAIL_CAP);
+        assert!(
+            question.contains("\n```\n\nThat is the first 4,000 characters of what it said.\n\n")
+        );
+        assert!(question.ends_with("What should it be told?"));
+        assert!(question.chars().count() < 5_000);
+
+        let exact = "a".repeat(DETAIL_CAP);
+        let question = ParkCode::InputNeeded.question(Some(&exact));
+        assert!(!question.contains("first 4,000"), "{question}");
+        assert_eq!(fenced(&question).1, exact);
     }
 
     #[test]

@@ -165,7 +165,7 @@ use:
 | --- | --- |
 | `permission_prompt` | a session asked for a permission nobody was there to give |
 | `needs_decision` | a session has a question, or a plan choice the owner has not made |
-| `silence` | a session wrote nothing for longer than the run's silence cap |
+| `silence` | a session's silence reached the run's silence cap |
 | `time_cap` | a session reached the run's wall clock cap |
 | `spend_cap` | the loop reached its spend cap, for a loop that parks the item there. Intrada's loop ends the run at the cap instead (see below) |
 | `sensitive_diff` | the diff touches a sensitive path |
