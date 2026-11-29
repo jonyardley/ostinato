@@ -413,11 +413,19 @@ struct Built<'a> {
 }
 
 impl ParkIn<'_> {
-    /// Checks the builder's branch, opens the draft as the agent and waits
-    /// for CI on its head commit.
+    /// Checks the builder's branch, opens the draft as the agent and waits for its CI.
     fn draft(&self, built: &Built<'_>, interrupt: &Interrupt) -> CmdResult {
         let (log, settings) = (self.log, self.settings);
         let park = |code, asked: &str, detail: &str| -> CmdResult {
+            if interrupt.raised() {
+                let why = format!(
+                    "osti loop was stopped while it finished #{}: {detail}",
+                    log.issue
+                );
+                return Err(log
+                    .ended(Outcome::Cancelled, built.sessions, built.priced, why)
+                    .into());
+            }
             Err(self
                 .park(
                     code,
@@ -449,6 +457,13 @@ impl ParkIn<'_> {
             base: BASE,
             head: &self.worktree.branch,
         };
+        if interrupt.raised() {
+            return park(
+                ParkCode::NoDraft,
+                NOT_OPENED,
+                "stopped before the draft opened",
+            );
+        }
         let title = draft_title(log.issue, built.title);
         let body = draft_body(built.note);
         let draft = match create_draft_pr(&agent, &settings.project, branches, &title, &body) {
@@ -482,6 +497,18 @@ impl ParkIn<'_> {
             return park(ParkCode::NeedsDecision, &asked, &why);
         }
         let waited = self.wait(&agent, &draft.head_sha, interrupt);
+        self.settle(built, pr, waited, interrupt)
+    }
+
+    /// Ends the attempt on what the CI wait found: passed, stopped or parked.
+    fn settle(
+        &self,
+        built: &Built<'_>,
+        pr: u64,
+        waited: Result<CiResult, String>,
+        interrupt: &Interrupt,
+    ) -> CmdResult {
+        let log = self.log;
         if interrupt.raised() {
             let why = format!(
                 "osti loop was stopped while it waited for CI on draft #{pr}; the draft, the \
@@ -497,11 +524,15 @@ impl ParkIn<'_> {
             return self.passed(built, pr);
         }
         let (code, why, detail) = ci_park(waited);
-        park(
-            code,
-            &format!("osti opened the draft pull request #{pr}. {why}"),
-            &detail,
-        )
+        Err(self
+            .park(
+                code,
+                Some(&format!("osti opened the draft pull request #{pr}. {why}")),
+                Some(&detail),
+                built.sessions,
+                built.priced,
+            )
+            .into())
     }
 }
 
@@ -536,24 +567,66 @@ fn ci_park(waited: Result<CiResult, String>) -> (ParkCode, &'static str, String)
 }
 
 impl ParkIn<'_> {
-    /// The head of the builder's branch, once its commits close no issue
-    /// and it is on GitHub as it is here; or the fixed question and the
-    /// detail for why not.
+    /// The pushed head of the builder's branch once its commits close no issue, or why not.
     fn pushed_head(&self) -> Result<String, (String, String)> {
         let (checkout, branch) = (self.checkout, &self.worktree.branch);
         let unreadable = |why: String| (NOT_OPENED.to_owned(), why);
-        let local = format!("refs/heads/{branch}");
-        let local = checked(
-            git_in(checkout, &["rev-parse", "--verify", &local]),
-            "git rev-parse",
+        let git = |args: &[&str], what: &str| checked(git_in(checkout, args), what);
+        let sha = |name: &str| {
+            git(
+                &["rev-parse", "--verify", &format!("{name}^{{commit}}")],
+                "git rev-parse",
+            )
+            .map_err(unreadable)
+        };
+        let local = sha(&format!("refs/heads/{branch}"))?;
+        let remote = git(
+            &["ls-remote", "origin", &format!("refs/heads/{branch}")],
+            "git ls-remote",
         )
         .map_err(unreadable)?;
-        let range = format!("origin/{BASE}..{local}");
-        let log = checked(
-            git_in(checkout, &["log", "-z", "--format=%H%x00%B", &range]),
-            "git log",
+        let pushed = remote
+            .split_whitespace()
+            .next()
+            .unwrap_or("nothing")
+            .to_owned();
+        if pushed != local {
+            let asked = format!(
+                "The builder finished with a hand-over note but did not push its last commit \
+                 to `{branch}` on GitHub, so osti opened no draft. Should the loop try again?"
+            );
+            return Err((
+                asked,
+                format!("origin's {branch} is at {pushed}, not {local}"),
+            ));
+        }
+        // The session can write this repo's refs, so both are fetched afresh by full name.
+        let (base_ref, head_ref) = (
+            format!("refs/remotes/origin/{BASE}"),
+            format!("refs/remotes/origin/{branch}"),
+        );
+        git(
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "origin",
+                &format!("+refs/heads/{BASE}:{base_ref}"),
+                &format!("+refs/heads/{branch}:{head_ref}"),
+            ],
+            "git fetch",
         )
         .map_err(unreadable)?;
+        let (base, head) = (sha(&base_ref)?, sha(&head_ref)?);
+        if head != pushed {
+            return Err((
+                NOT_OPENED.to_owned(),
+                format!("origin's {branch} moved from {pushed} to {head} while osti read it"),
+            ));
+        }
+        let range = format!("{base}..{head}");
+        let log =
+            git(&["log", "-z", "--format=%H%x00%B", &range], "git log").map_err(unreadable)?;
         let commits = commits(&log);
         if commits.is_empty() {
             let asked = format!(
@@ -576,30 +649,10 @@ impl ParkIn<'_> {
             );
             return Err((asked, format!("commits {shas} would close an issue")));
         }
-        let remote = checked(
-            git_in(
-                checkout,
-                &["ls-remote", "origin", &format!("refs/heads/{branch}")],
-            ),
-            "git ls-remote",
-        )
-        .map_err(unreadable)?;
-        let pushed = remote.split_whitespace().next().unwrap_or("nothing");
-        if pushed != local {
-            let asked = format!(
-                "The builder finished with a hand-over note but did not push its last commit \
-                 to `{branch}` on GitHub, so osti opened no draft. Should the loop try again?"
-            );
-            return Err((
-                asked,
-                format!("origin's {branch} is at {pushed}, not {local}"),
-            ));
-        }
-        Ok(local)
+        Ok(head)
     }
 
-    /// Reads the draft's checks on `sha` until CI answers, the limit, or a
-    /// signal, which ends the wait at once.
+    /// Reads the draft's checks on `sha` until CI answers, the limit, or a signal.
     fn wait(&self, agent: &AgentGh, sha: &str, interrupt: &Interrupt) -> Result<CiResult, String> {
         let every = ci_secs(CI_POLL_VAR, CI_POLL_SECS).max(Duration::from_secs(1));
         let limit = ci_secs(CI_LIMIT_VAR, CI_LIMIT_SECS);
