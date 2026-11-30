@@ -39,7 +39,7 @@ use ostinato_project::CheckOptions;
 use ostinato_record::{
     Event, Line, Outcome, RecordError, append, format_utc, read_spend, record_path, records_dir,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::CmdResult;
 use crate::{LoopAction, LoopArgs};
@@ -475,7 +475,7 @@ impl ParkIn<'_> {
                 .into());
         }
         let log = self.log;
-        let mut why = format!(
+        let why = format!(
             "osti loop was stopped while it finished #{}: {detail}",
             log.issue
         );
@@ -491,16 +491,13 @@ impl ParkIn<'_> {
                  not finish checking it. The draft is left open: review it or close it by hand."
             )),
         };
+        let mut untold = Told::default();
         if let Some(told) = told {
             let comment = format!("{told}\n\n{}", leftovers(self.worktree, opened));
-            for problem in self.tell(Some(&self.settings.labels.needs_owner), &comment) {
-                why.push_str("; ");
-                why.push_str(&problem);
-            }
+            untold = self.tell(Some(&self.settings.labels.needs_owner), &comment);
         }
-        Err(log
-            .ended(Outcome::Cancelled, built.sessions, built.priced, why)
-            .into())
+        let ended = log.ended(Outcome::Cancelled, built.sessions, built.priced, why);
+        Err(not_told(&untold, ended).into())
     }
 
     /// Checks the builder's branch, opens the draft as the agent and waits for its CI.
@@ -1015,10 +1012,17 @@ impl ParkIn<'_> {
             }
         }
         lines.push(run_ended(log.stamp(), 1, stop));
-        let mut problems: Vec<String> = log.write(&lines).err().into_iter().collect();
         let asked = asked.map_or_else(|| code.question(None), str::to_owned);
         let question = format!("{asked}\n\n{}", leftovers(self.worktree, opened));
-        problems.extend(self.tell(Some(&self.settings.labels.needs_owner), &question));
+        let untold = self.tell(Some(&self.settings.labels.needs_owner), &question);
+        if !untold.reached {
+            for line in &mut lines {
+                if matches!(line.event, Event::Parked { .. }) {
+                    *line = line.clone().with_extra(unannounced());
+                }
+            }
+        }
+        let problems = log.write(&lines).err();
         let mut said = if code == ParkCode::NoWorktree {
             format!("{} parked with {}", log.item, code.as_str())
         } else {
@@ -1034,7 +1038,7 @@ impl ParkIn<'_> {
             said.push_str("; ");
             said.push_str(&part);
         }
-        said
+        not_told(&untold, said)
     }
 
     /// A worktree or branch left by an earlier attempt: no attempt starts,
@@ -1053,21 +1057,18 @@ impl ParkIn<'_> {
             self.worktree.path.display(),
             self.worktree.branch
         );
-        let problems = log
-            .write(&[run_ended(log.stamp(), 0, None)])
-            .err()
-            .into_iter()
-            .chain(self.tell(None, &comment));
-        for part in problems {
+        let untold = self.tell(None, &comment);
+        if let Err(err) = log.write(&[run_ended(log.stamp(), 0, None)]) {
             said.push_str("; ");
-            said.push_str(&part);
+            said.push_str(&err);
         }
-        said
+        not_told(&untold, said)
     }
 
     /// Adds `label`, if any, and posts `comment` as the agent; says what failed.
-    fn tell(&self, label: Option<&str>, comment: &str) -> Vec<String> {
+    fn tell(&self, label: Option<&str>, comment: &str) -> Told {
         let mut problems = Vec::new();
+        let mut reached = false;
         let token = &self.settings.agent_token;
         let issue = IssueRef::new(&self.settings.project, self.log.issue);
         match agent_gh(
@@ -1083,12 +1084,60 @@ impl ParkIn<'_> {
                 {
                     problems.push(format!("could not add the {label} label: {err}"));
                 }
-                if let Err(err) = comment_with(&agent, &issue, comment) {
-                    problems.push(format!("could not post the comment: {err}"));
+                match comment_with(&agent, &issue, comment) {
+                    Ok(()) => reached = true,
+                    Err(err) => problems.push(format!("could not post the comment: {err}")),
                 }
             }
         }
-        problems
+        Told { problems, reached }
+    }
+}
+
+/// The `parked` line's extra field for a park the issue does not show.
+fn unannounced() -> Map<String, Value> {
+    let mut extra = Map::new();
+    extra.insert("unannounced".to_owned(), Value::String("true".to_owned()));
+    extra
+}
+
+/// What telling the owner on the issue managed: `reached` once the comment posted.
+struct Told {
+    problems: Vec<String>,
+    reached: bool,
+}
+
+impl Default for Told {
+    fn default() -> Self {
+        Self {
+            problems: Vec::new(),
+            reached: true,
+        }
+    }
+}
+
+/// `said`, led by a one-line warning naming what failed when telling the owner did.
+fn not_told(told: &Told, said: String) -> String {
+    if told.problems.is_empty() {
+        return said;
+    }
+    let failed = told
+        .problems
+        .iter()
+        .map(|problem| {
+            problem
+                .lines()
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if told.reached {
+        format!("the comment reached the owner, but {failed}\n{said}")
+    } else {
+        format!("the owner has not been told: {failed}\n{said}")
     }
 }
 
@@ -1642,6 +1691,43 @@ mod tests {
         ] {
             assert!(!is_login(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_message_leads_with_the_owner_not_told_only_when_telling_failed() {
+        assert_eq!(not_told(&Told::default(), "parked".to_owned()), "parked");
+        let untold = Told {
+            problems: vec!["a".to_owned(), "b".to_owned()],
+            reached: false,
+        };
+        let said = not_told(&untold, "parked".to_owned());
+        assert_eq!(said, "the owner has not been told: a; b\nparked");
+    }
+
+    #[test]
+    fn a_label_only_failure_gets_the_weaker_warning() {
+        let unlabelled = Told {
+            problems: vec!["could not add the label".to_owned()],
+            reached: true,
+        };
+        let said = not_told(&unlabelled, "parked".to_owned());
+        assert_eq!(
+            said,
+            "the comment reached the owner, but could not add the label\nparked"
+        );
+    }
+
+    #[test]
+    fn a_multi_line_failure_keeps_the_warning_on_one_line() {
+        let untold = Told {
+            problems: vec!["gh: no\n  such repo\n".to_owned()],
+            reached: false,
+        };
+        let said = not_told(&untold, "parked".to_owned());
+        assert_eq!(
+            said,
+            "the owner has not been told: gh: no such repo\nparked"
+        );
     }
 
     #[test]
