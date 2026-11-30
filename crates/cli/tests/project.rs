@@ -135,7 +135,6 @@ fn osti(dir: &Path, args: &[&str]) -> Result<Output, Box<dyn Error>> {
     osti_with(dir, args, &[])
 }
 
-/// Runs the check with `env` set after every `GIT_` variable is cleared.
 fn osti_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Output, Box<dyn Error>> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_osti"));
     command
@@ -590,8 +589,8 @@ fn runs_from_a_subfolder() -> TestResult {
 const BAD_GIT_VARS: &[(&str, &str)] = &[
     ("GIT_OBJECT_DIRECTORY", "/nonexistent"),
     ("GIT_CONFIG_COUNT", "1"),
-    ("GIT_CONFIG_KEY_0", "core.repositoryformatversion"),
-    ("GIT_CONFIG_VALUE_0", "99"),
+    ("GIT_CONFIG_KEY_0", "core.abbrev"),
+    ("GIT_CONFIG_VALUE_0", "bogus"),
 ];
 
 #[test]
