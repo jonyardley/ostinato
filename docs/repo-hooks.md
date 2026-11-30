@@ -68,8 +68,10 @@ strict checks above do not run on them:
 ## Where it runs from
 
 - `just install-hooks` (scripts/install-hooks.sh) builds the tool with
-  `cargo install --locked` in a fresh temporary folder, never the
-  checkout's target/, then puts it in `~/.local/share/ostinato/bin`,
+  `cargo install --locked` in a fresh folder under
+  `~/.local/share/ostinato`, never the checkout's target/ or TMPDIR,
+  which a sandboxed session can write. It then puts the tool in
+  `~/.local/share/ostinato/bin`,
   copies the pre-commit hook to `~/.local/share/ostinato/hooks` and points
   git's `core.hooksPath` there. Nothing goes live until the build
   succeeds, and the hooks path is set last. The hook runs that copy and
