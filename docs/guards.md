@@ -233,7 +233,14 @@ Marking ready, merging and pushing to a default branch:
 - `gh pr ready`, in any spelling: with `-R` or `--repo` anywhere, a full
   path to gh, quotes inside the words, after `;`, `&&` or `|`, inside `if`,
   braces or a `case` arm. `--undo` too: the draft state is the owner's.
-- `gh pr merge`, with any flags, `--auto` included.
+- `gh pr merge`, with any flags, `--auto` included. The agent never turns
+  on auto-merge: with it on, a pull request merges by itself the moment
+  the owner approves it, including one the owner meant to hold. The
+  `enablePullRequestAutoMerge` mutation is refused too, and the
+  repository setting that allows auto-merge is off today (decided 30 Nov
+  2026, #126). When the standing exception for loop pull requests needs
+  auto-merge, the risk check work (#75) turns it on by its own route,
+  never with the agent's token.
 - `gh api` writes, except to a short allow list. Reads (GET, the default
   with no fields) go anywhere. A write (any method but GET, or fields or
   `--input` with no method) may go only to an issue (create or edit), an
@@ -293,17 +300,6 @@ Marking ready, merging and pushing to a default branch:
   place does not say whether it is a recipe.
 - A command name, a gh subcommand or a git subcommand built from a
   variable, a substitution or a pattern.
-
-The agent never turns on auto-merge. With it on, a pull request merges by
-itself the moment the owner approves it, including one the owner meant to
-approve and hold. The guard refuses `gh pr merge --auto` and the
-`enablePullRequestAutoMerge` mutation, and the repository setting that
-allows auto-merge is off today (decided 30 Nov 2026, #126). When the
-standing exception for loop pull requests needs auto-merge, the risk check
-work (#75) turns it on by its own route, never with the agent's token.
-Known limit: the guard covers only loop sessions, so once the setting is
-on, the agent's token could still turn on auto-merge from outside a
-session. #75 owns that route.
 
 Hiding what runs:
 
@@ -2058,6 +2054,10 @@ guard, and GitHub's rulesets, stop it.
   on disk. The guard does not refuse those, since
   honest sessions run them; the token's scope (`public_repo`) and expiry
   bound the harm.
+- The agent's token outside an Ostinato session. The guard runs only in
+  an Ostinato session, so once the auto-merge setting is on, the token
+  could turn on auto-merge from anywhere else, an interactive session
+  included. #75 owns that route.
 - A comment, label or review that a merge bot or workflow acts on (an
   automerge label, a bot command in a comment) can merge out of sight;
   the guard allows comments and labels.
