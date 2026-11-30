@@ -192,7 +192,7 @@ fn a_valid_folder_passes() -> TestResult {
     assert_eq!(
         stdout,
         format!(
-            "ostinato/ is valid, read from origin/main at {commit} (local copy, not fetched).\n"
+            "ostinato/ is valid, read from origin/main at {commit} (local copy, not fetched; run git fetch first if main has moved).\n"
         )
     );
     Ok(())
@@ -607,7 +607,7 @@ fn a_bad_git_object_directory_and_config_do_not_reach_project_check() -> TestRes
     assert_eq!(
         String::from_utf8(out.stdout)?,
         format!(
-            "ostinato/ is valid, read from origin/main at {commit} (local copy, not fetched).\n"
+            "ostinato/ is valid, read from origin/main at {commit} (local copy, not fetched; run git fetch first if main has moved).\n"
         )
     );
     Ok(())

@@ -243,6 +243,54 @@ worktree. Otherwise (claude fails, takes too long or prints no id),
 starting the session stops every live session in the folder, and the
 issue parks with `session_failed`, unless `osti loop` was being stopped.
 
+## First run
+
+Each command reads its settings from environment variables.
+docs/guards.md, Telling the install, says what each agent variable does.
+
+| Variable | Example | Needed by |
+| --- | --- | --- |
+| `OSTINATO_CLAUDE` | `/Users/you/.local/bin/claude` | `osti loop` |
+| `OSTINATO_AGENT_KEYCHAIN_SERVICE` | `ostinato-hdn-loop` | `osti guard install`, `osti guard probe` |
+| `OSTINATO_AGENT_KEYCHAIN_ACCOUNT` | `ostinato-agent` | `osti guard install`, `osti guard probe` |
+| `OSTINATO_AGENT_EMAIL` | `123456+ostinato-agent@users.noreply.github.com`, where the number is the agent account's GitHub id | `osti guard install`, `osti guard probe` |
+| `OSTINATO_AGENT_NAME` | `ostinato-agent`; optional, the account when unset | `osti guard install`, `osti guard probe` |
+
+`osti loop` needs only `OSTINATO_CLAUDE`. It reads the agent's Keychain
+service, account and name from `ostinato/project.toml`, asks GitHub for
+the account's id to build the email, and sets all four on the
+`osti guard install`, `osti guard probe` and `osti guard sandbox-settings`
+it runs for each issue. The agent variables are for the guard commands
+run by hand.
+
+`osti guard probe` does not read `OSTINATO_CLAUDE`. It runs `claude` from
+`PATH`, by hand and in the probe `osti loop` runs, so `claude` must be on
+the `PATH` of whoever runs osti.
+
+Before `osti project check`, run `git fetch` in the project's main
+checkout. The check reads the local copy of origin/main and does not
+fetch, so it cannot tell whether main has moved since.
+
+To probe by hand, from the project's main checkout, with the agent
+variables set:
+
+    git fetch
+    git worktree add -b osti-probe PATH origin/main
+    osti guard install --worktree PATH
+    osti guard probe --worktree PATH
+    git worktree remove --force PATH
+    git branch -D osti-probe
+
+If an earlier probe left an `osti-probe` branch, delete it first with
+`git branch -D osti-probe`. The probe reads `ostinato/project.toml` from
+origin/main of the directory it runs in, so run it from the main
+checkout, not from inside the worktree. It leaves the worktree behind,
+which the last two lines remove. `--force` is there because
+`osti guard install` writes `.claude/settings.local.json`, and git
+refuses to remove a worktree holding an untracked file.
+`osti loop` makes its own worktree for each issue and does not need these
+steps.
+
 ## Stopping
 
 Two kinds of stop (hdn#12, decision 5).

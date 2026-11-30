@@ -2478,10 +2478,15 @@ fn install_without_agent_settings_fails_and_writes_nothing() -> TestResult {
     )?;
     assert_ne!(out.status.code(), Some(0));
     let said = String::from_utf8(out.stderr)?;
-    assert!(
-        said.contains(SERVICE_VAR) && said.contains("OSTINATO_AGENT=none"),
-        "{said}"
-    );
+    for want in [
+        SERVICE_VAR,
+        ACCOUNT_VAR,
+        EMAIL_VAR,
+        "OSTINATO_AGENT=none",
+        "docs/loop.md in the Ostinato repository, First run",
+    ] {
+        assert!(said.contains(want), "{want}: {said}");
+    }
     assert!(!dir.join(".claude").exists());
 
     // Half the settings fail too, naming what is missing.
