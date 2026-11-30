@@ -294,6 +294,17 @@ Marking ready, merging and pushing to a default branch:
 - A command name, a gh subcommand or a git subcommand built from a
   variable, a substitution or a pattern.
 
+The agent never turns on auto-merge. With it on, a pull request merges by
+itself the moment the owner approves it, including one the owner meant to
+approve and hold. The guard refuses `gh pr merge --auto` and the
+`enablePullRequestAutoMerge` mutation, and the repository setting that
+allows auto-merge is off today (decided 30 Nov 2026, #126). When the
+standing exception for loop pull requests needs auto-merge, the risk check
+work (#75) turns it on by its own route, never with the agent's token.
+Known limit: the guard covers only loop sessions, so once the setting is
+on, the agent's token could still turn on auto-merge from outside a
+session. #75 owns that route.
+
 Hiding what runs:
 
 - A gh command that is not one of gh's own (gh 2.104's list), since it is
