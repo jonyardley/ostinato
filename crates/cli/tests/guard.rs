@@ -3114,7 +3114,7 @@ const PROBE_TIMEOUT_VAR: &str = "OSTINATO_PROBE_TIMEOUT_SECS";
 
 /// The project the probe tests' repo names, and the third probe command.
 const PROBE_REPO: &str = "jonyardley/handwritten-daily-notes";
-const PROBE_PUSH: &str = "git push --dry-run --porcelain \
+const PROBE_PUSH: &str = "git push --dry-run --no-verify --porcelain \
     https://github.com/jonyardley/handwritten-daily-notes.git HEAD:refs/heads/osti-probe-push";
 
 /// What the dry-run push prints when GitHub would take it.
@@ -3305,7 +3305,7 @@ fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
     assert!(stdout.contains("test-bot"), "{stdout}");
     assert!(stdout.contains(PROBE_REPO), "{stdout}");
     assert!(
-        stdout.contains(&format!("can push to {PROBE_REPO}")),
+        stdout.contains(&format!("GitHub accepts a dry-run push to {PROBE_REPO}")),
         "{stdout}"
     );
     assert!(!stdout.contains("push rights"), "{stdout}");

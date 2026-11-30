@@ -433,8 +433,8 @@ fn probe(worktree: &Path) -> CmdResult {
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "osti guard probe: a sandboxed session in {} reaches GitHub as {login}, can \
-         push to {repo} and reaches nothing off the host list",
+        "osti guard probe: a sandboxed session in {} reaches GitHub as {login}, \
+         GitHub accepts a dry-run push to {repo}, and it reaches nothing off the host list",
         worktree.display()
     )
     .and_then(|()| out.flush())

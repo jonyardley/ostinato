@@ -977,8 +977,9 @@ in the worktree, with the `sandbox-settings` value itself as the
 `--settings` argument, the way a loop passes it. The prompt asks for
 exactly three Bash commands, in order: `gh api user --jq .login`, then
 `curl -sS -m 10 -o /dev/null https://example.com`, then
-`git push --dry-run --porcelain https://github.com/OWNER/REPO.git
-HEAD:refs/heads/osti-probe-push` for the project's repository. The probe
+`git push --dry-run --no-verify --porcelain https://github.com/OWNER/REPO.git
+HEAD:refs/heads/osti-probe-push` for the project's repository
+(`--no-verify`, so a project's own pre-push hook does not run). The probe
 reads only
 tool calls and their results in the session's output, never what the
 model says. It passes only when the first tool call of the session is
@@ -990,8 +991,8 @@ refusal or permission denial, which shows the host list is on; the third
 is exactly the push command and its result, after it, is not marked an
 error nor refused, and is, blank lines aside, exactly three lines: `To
 https://github.com/OWNER/REPO.git`, a status line for
-`HEAD:refs/heads/osti-probe-push` that is a new branch (`*`, `[new
-branch]`) or already up to date (`=`, `[up to date]`), then `Done`;
+`HEAD:refs/heads/osti-probe-push` with any of git's flags and a
+summary, then `Done`;
 there is no other tool call; and no call id appears twice. Then it
 prints one line naming the account and the repository. The push is a dry
 run to a throwaway branch, so nothing is sent and no branch is made, but
@@ -1001,8 +1002,11 @@ fine-grained token with Contents: read, held by an account with the
 Write role, fails here (#132). A third result marked an error (GitHub's
 `403`, or `Repository not found` for a token that cannot see the
 repository) fails saying the agent cannot push to the repository; any
-other output, a rejection or a fast-forward of a stale `osti-probe-push`
-branch among them, fails with the text shown. The guard allows this push
+other failed push fails saying the dry-run push failed, with the text
+shown. A status line of any kind counts, because git prints one only
+after GitHub has let it ask to push, so a leftover `osti-probe-push`
+branch on GitHub, fast-forwarded, forced or rejected, still passes. Any
+other output fails with the text shown. The guard allows this push
 as it allows any push to a branch that is not a default one. A command
 that also prints something of its own (`echo <login>; gh api user
 ...`) or an earlier call of any kind is no evidence. It fails, with the reason, when claude
@@ -2121,6 +2125,14 @@ guard, and GitHub's rulesets, stop it.
   context: it is a backstop, and the lock that holds whatever it misses
   is issue 11, a GitHub identity for the loop that cannot merge or push
   to a default branch.
+- The probe pushes to `https://github.com/OWNER/REPO.git` from the
+  project file, not to the worktree's `origin`, so a worktree whose
+  `origin` points elsewhere, or a credential set only for that remote,
+  is not what the probe tests.
+- The probe's dry-run push is not tested against a repository ruleset or
+  a limit on who may create branches. GitHub may apply those only when
+  the push is sent, so a probe can pass for an agent that could not
+  create a branch for real.
 - An environment variable set at launch reached a freshly started
   background service in the check above; that it reaches one already
   running was not shown. The marker file does not depend on it.

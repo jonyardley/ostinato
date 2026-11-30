@@ -52,7 +52,7 @@ pub fn probe_repo_command(repo: &str) -> Result<String, String> {
     };
     match repo.split_once('/') {
         Some((owner, name)) if plain(owner) && plain(name) => Ok(format!(
-            "git push --dry-run --porcelain https://github.com/{repo}.git \
+            "git push --dry-run --no-verify --porcelain https://github.com/{repo}.git \
                  HEAD:{PROBE_PUSH_REF}"
         )),
         _ => Err(format!(
@@ -367,11 +367,20 @@ pub fn probe_check(stream: &str, account: &str, repo: &str) -> Result<String, St
         ));
     }
     if is_error {
-        return Err(format!(
-            "the agent cannot push to the repository {repo}, `{push}` failed in the \
-             session: {}",
-            text.trim()
-        ));
+        let denied = text.contains("error: 403") || text.contains("Repository not found");
+        return Err(if denied {
+            format!(
+                "the agent cannot push to the repository {repo}, `{push}` failed in the \
+                 session: {}",
+                text.trim()
+            )
+        } else {
+            format!(
+                "the dry-run push failed, so push access to the repository {repo} is not \
+                 shown, `{push}` in the session printed: {}",
+                text.trim()
+            )
+        });
     }
     if push_accepted(text, repo) {
         Ok(login.to_owned())
@@ -386,9 +395,9 @@ pub fn probe_check(stream: &str, account: &str, repo: &str) -> Result<String, St
 
 /// Whether a dry-run push's `--porcelain` output shows GitHub would take
 /// it: exactly the `To` line for `repo`, one status line for
-/// [`PROBE_PUSH_REF`] as a new branch or already up to date, then `Done`,
-/// blank lines aside. Any other status, a rejection or a fast-forward of
-/// a stale branch among them, is no evidence.
+/// [`PROBE_PUSH_REF`], then `Done`, blank lines aside. Any status counts,
+/// a rejection of a leftover branch among them, because git prints one
+/// only after GitHub has let it ask to push.
 fn push_accepted(text: &str, repo: &str) -> bool {
     let lines: Vec<&str> = text
         .lines()
@@ -396,12 +405,25 @@ fn push_accepted(text: &str, repo: &str) -> bool {
         .filter(|line| !line.is_empty())
         .collect();
     let to = format!("To https://github.com/{repo}.git");
-    let new = format!("*\tHEAD:{PROBE_PUSH_REF}\t[new branch]");
-    let same = format!("=\tHEAD:{PROBE_PUSH_REF}\t[up to date]");
     matches!(
         lines.as_slice(),
-        [first, status, "Done"] if *first == to && (*status == new || *status == same)
+        [first, status, "Done"] if *first == to && probe_status(status)
     )
+}
+
+/// Whether `line` is a porcelain status line for the probe's ref: one of
+/// git's flags, a tab, `HEAD:` and [`PROBE_PUSH_REF`], a tab, then a
+/// summary.
+fn probe_status(line: &str) -> bool {
+    let refspec = format!("HEAD:{PROBE_PUSH_REF}");
+    match line.split('\t').collect::<Vec<_>>().as_slice() {
+        [flag, spec, summary] => {
+            matches!(*flag, " " | "+" | "-" | "*" | "!" | "=")
+                && *spec == refspec
+                && !summary.trim().is_empty()
+        }
+        _ => false,
+    }
 }
 
 /// The first non-empty line of a tool result's text, trimmed.
@@ -759,9 +781,22 @@ mod tests {
             check(&repo(&ACCEPTED.replace('\n', "\r\n"), false), "bot").unwrap(),
             "bot"
         );
+        for status in [
+            " \tHEAD:refs/heads/osti-probe-push\tab12cd3..ef45ab6",
+            "+\tHEAD:refs/heads/osti-probe-push\tab12cd3...ef45ab6 (forced update)",
+            "!\tHEAD:refs/heads/osti-probe-push\t[rejected] (non-fast-forward)",
+        ] {
+            let leftover =
+                ACCEPTED.replace("*\tHEAD:refs/heads/osti-probe-push\t[new branch]", status);
+            assert_eq!(
+                check(&repo(&leftover, false), "bot").unwrap(),
+                "bot",
+                "{status}"
+            );
+        }
         assert_eq!(
             push_command(),
-            "git push --dry-run --porcelain \
+            "git push --dry-run --no-verify --porcelain \
              https://github.com/jonyardley/handwritten-daily-notes.git \
              HEAD:refs/heads/osti-probe-push"
         );
@@ -896,6 +931,18 @@ mod tests {
     }
 
     #[test]
+    fn names_any_other_failed_push_neutrally() {
+        let offline = "Exit code 128\nfatal: unable to access \
+            'https://github.com/jonyardley/handwritten-daily-notes.git/': Could not resolve \
+            host: github.com";
+        let err = check(&repo(offline, true), "bot").unwrap_err();
+        assert!(err.contains("the dry-run push failed"), "{err}");
+        assert!(!err.contains("cannot push"), "{err}");
+        assert!(err.contains("Could not resolve host"), "{err}");
+        assert!(err.contains(REPO), "{err}");
+    }
+
+    #[test]
     fn fails_on_a_refused_command() {
         for text in [HOOK_REFUSAL, PERMISSION_DENIAL] {
             let err = check(&repo(text, true), "bot").unwrap_err();
@@ -910,12 +957,13 @@ mod tests {
         let other_host = ACCEPTED.replace("https://github.com/", "https://example.com/");
         let no_done = ACCEPTED.replace("Done\n", "");
         let extra = format!("{ACCEPTED}more\n");
-        let rejected = ACCEPTED.replace(
-            "*\tHEAD:refs/heads/osti-probe-push\t[new branch]",
-            "!\tHEAD:refs/heads/osti-probe-push\t[rejected] (fetch first)",
-        );
-        let fast_forward = ACCEPTED.replace("*\t", " \t");
         let spaces = ACCEPTED.replace('\t', " ");
+        let unknown_flag = ACCEPTED.replace("*\t", "?\t");
+        let no_summary = ACCEPTED.replace("\t[new branch]", "\t");
+        let two_statuses = ACCEPTED.replace(
+            "Done\n",
+            "=\tHEAD:refs/heads/osti-probe-push\t[up to date]\nDone\n",
+        );
         for text in [
             "",
             "true",
@@ -925,9 +973,10 @@ mod tests {
             other_host.as_str(),
             no_done.as_str(),
             extra.as_str(),
-            rejected.as_str(),
-            fast_forward.as_str(),
             spaces.as_str(),
+            unknown_flag.as_str(),
+            no_summary.as_str(),
+            two_statuses.as_str(),
         ] {
             let err = check(&repo(text, false), "bot").unwrap_err();
             assert!(err.contains("did not show"), "{text:?}: {err}");
