@@ -43,26 +43,27 @@ pub fn draft_title(issue: u64, issue_title: &str) -> String {
     unclose(&title)
 }
 
-/// The draft's body: the builder's hand-over note inside a code fence
-/// longer than any backtick run in it, so its mentions, HTML and Markdown
-/// show as written and notify no one, with every closing keyword
-/// neutralised, since closing the issue is the owner's call. A note that
-/// would take the body past [`BODY_LIMIT`] is cut, and a line says so.
+/// The draft's body: the builder's hand-over note quoted line by line, so
+/// GitHub wraps it and shows its headings and bullets. Its mentions,
+/// links, issue references and HTML are defused so none notifies, links or
+/// renders, and every closing keyword is neutralised, since closing the
+/// issue is the owner's call. A note that would take the body past
+/// [`BODY_LIMIT`] is cut, and a line outside the quote says so.
 #[must_use]
 pub fn draft_body(note: &str) -> String {
     const HEAD: &str = "The builder's hand-over note, shown as written:\n\n";
-    let note = unclose(note);
+    let note = note.replace("\r\n", "\n").replace('\r', "\n");
     let total = note.chars().count();
     let mut keep = total;
     loop {
         let kept: String = note.chars().take(keep).collect();
-        let fence = "`".repeat(longest_backtick_run(&kept).max(2) + 1);
+        let quoted = quote(&defuse(&unclose(&kept)));
         let cut_line = if keep < total {
             format!("\n\nThe note was cut to {keep} of its {total} characters.")
         } else {
             String::new()
         };
-        let body = format!("{HEAD}{fence}text\n{kept}\n{fence}{cut_line}");
+        let body = format!("{HEAD}{quoted}{cut_line}");
         let length = body.chars().count();
         if length <= BODY_LIMIT || keep == 0 {
             return body;
@@ -71,8 +72,50 @@ pub fn draft_body(note: &str) -> String {
     }
 }
 
-fn longest_backtick_run(text: &str) -> usize {
-    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+fn quote(text: &str) -> String {
+    text.split('\n')
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Text that starts a link GitHub would make, and how much of it comes
+/// before the joiner that breaks it.
+const LINK_STARTS: [(&str, usize); 4] = [("https:", 5), ("http:", 4), ("www.", 3), ("gh-", 3)];
+
+/// Escapes `&`, `<`, `>`, `[` and `]` as entities and puts a joiner after
+/// `@`, after `#` before a digit and inside every link start, in one pass
+/// over the note, so nothing the note holds can undo it.
+fn defuse(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let start = LINK_STARTS.iter().find(|(start, _)| {
+            rest.get(..start.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(start))
+        });
+        if let Some((_, before)) = start
+            && let Some((head, tail)) = rest.split_at_checked(*before)
+        {
+            out.push_str(head);
+            out.push(JOINER);
+            rest = tail;
+            continue;
+        }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            _ => out.push(c),
+        }
+        rest = rest.get(c.len_utf8()..).unwrap_or_default();
+        if c == '@' || (c == '#' && rest.starts_with(|next: char| next.is_ascii_digit())) {
+            out.push(JOINER);
+        }
+    }
+    out
 }
 
 /// Puts a zero-width joiner after the first letter of every closing
@@ -491,30 +534,98 @@ mod tests {
     }
 
     #[test]
-    fn the_note_sits_in_a_fence_longer_than_any_backtick_run_in_it() {
-        let note = "Done @claude, cc @someone.\n<!-- hidden -->\n````\n# Heading\n``` not a close\nFixes #7";
+    fn the_note_is_quoted_line_by_line_so_it_wraps() {
+        let note = "# Heading\n\n- a bullet\nplain words";
         let body = draft_body(note);
-        let fence = "`````";
-        assert!(body.starts_with("The builder's hand-over note, shown as written:\n\n`````text\n"));
-        assert!(body.ends_with(&format!("\n{fence}")));
-        assert!(!holds_a_keyword(&body));
-        let inside = body
-            .strip_suffix(&format!("\n{fence}"))
-            .and_then(|rest| rest.split_once("`````text\n"))
-            .map(|(_, inside)| inside)
-            .unwrap();
-        assert_eq!(inside.replace(JOINER, ""), note);
-        assert!(draft_body("no backticks").contains("\n```text\n"));
+        let (_, quoted) = body.split_once("\n\n").unwrap();
+        let lines: Vec<&str> = quoted.split('\n').collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|line| line.starts_with("> ")));
+        assert_eq!(lines[1], "> ");
+        let unquoted: Vec<&str> = lines.iter().map(|line| &line[2..]).collect();
+        assert_eq!(unquoted.join("\n").replace(JOINER, ""), note);
+    }
+
+    fn decode(text: &str) -> String {
+        text.replace(JOINER, "")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&#91;", "[")
+            .replace("&#93;", "]")
+            .replace("&amp;", "&")
     }
 
     #[test]
-    fn a_long_note_is_cut_with_a_line_saying_so_and_its_fence_closed() {
-        let body = draft_body(&"a".repeat(70_000));
-        assert!(body.chars().count() <= BODY_LIMIT);
-        assert!(body.contains("\n```\n\nThe note was cut to "));
-        assert!(body.ends_with(" of its 70000 characters."));
-        let ticks = draft_body(&"`".repeat(70_000));
-        assert!(ticks.chars().count() <= BODY_LIMIT);
+    fn mentions_links_references_and_html_are_defused() {
+        let live = [
+            "@claude",
+            "https://example.com",
+            "http://example.com",
+            "www.example.com",
+            "[a](https://example.com)",
+            "#12",
+            "o/r#3",
+            "GH-4",
+            "<img src=x onerror=y>",
+        ];
+        let note = format!("{} &lt; \\[x\\] &amp;", live.join(" and "));
+        let body = draft_body(&note);
+        for text in live {
+            assert!(!body.contains(text), "{text} is live in {body}");
+        }
+        let inside = body
+            .strip_prefix("The builder's hand-over note, shown as written:\n\n> ")
+            .unwrap();
+        assert!(!inside.contains(['<', '>', '[', ']']), "{inside}");
+        assert_eq!(decode(inside), note);
+    }
+
+    #[test]
+    fn no_line_ending_or_fence_can_end_the_quote() {
+        let note = "one\r\ntwo\rthree\n```\n~~~~\n````````\n\nfour\r\r";
+        let body = draft_body(note);
+        assert!(!body.contains('\r'));
+        let (_, quoted) = body.split_once("\n\n").unwrap();
+        assert!(
+            quoted.split('\n').all(|line| line.starts_with("> ")),
+            "{quoted}"
+        );
+        assert_eq!(quoted.split('\n').count(), 10);
+    }
+
+    #[test]
+    fn the_comment_still_opens_with_the_shown_as_written_line() {
+        let body = draft_body("Done.");
+        assert!(body.starts_with("The builder's hand-over note, shown as written:\n\n> "));
+        assert!(
+            draft_body("").starts_with("The builder's hand-over note, shown as written:\n\n> ")
+        );
+    }
+
+    #[test]
+    fn closing_keywords_in_the_note_are_still_neutralised() {
+        let body = draft_body("Fixes #7");
+        assert!(!holds_a_keyword(&body));
+        assert!(holds_a_keyword("Fixes #7"));
+    }
+
+    #[test]
+    fn a_long_note_is_cut_with_a_line_saying_so_and_stays_within_the_limit() {
+        for (note, total) in [
+            ("a".repeat(70_000), 70_000),
+            ("`".repeat(70_000), 70_000),
+            ("a\n".repeat(30_000), 60_000),
+            ("&".repeat(20_000), 20_000),
+        ] {
+            let body = draft_body(&note);
+            assert!(body.chars().count() <= BODY_LIMIT, "{total}");
+            assert!(body.contains("\n\nThe note was cut to "));
+            assert!(body.ends_with(&format!(" of its {total} characters.")));
+            let last = body.lines().last().unwrap();
+            assert!(last.starts_with("The note was cut"));
+            let before = body.rsplit_once("\n\nThe note was cut").unwrap().0;
+            assert!(before.lines().skip(2).all(|line| line.starts_with("> ")));
+        }
         let short = draft_body("short");
         assert!(!short.contains("was cut"));
     }
