@@ -653,7 +653,8 @@ Added by the second review:
   `--no-pager`.
 - `git -c` or `git config` with a setting off the allow list, such as
   `git config core.hooksPath scripts/hooks` (this repository's own
-  `just install-hooks` runs that; leave it to the owner) or `git -c
+  `just install-hooks` sets `core.hooksPath`, to a folder outside the
+  checkout; leave it to the owner) or `git -c
   core.pager=cat log` (use `--no-pager`).
 - `git rebase -x 'cargo test'` and `git difftool -x`: run the command
   after each step yourself. `git fetch --upload-pack=...`: leave the

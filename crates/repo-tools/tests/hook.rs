@@ -283,8 +283,16 @@ fn the_settings_hook_runs_only_the_installed_tool() -> TestResult {
     for worktree in ["CLAUDE_PROJECT_DIR", "cargo", "scripts/", "target/"] {
         assert!(!command.contains(worktree), "{worktree} in: {command}");
     }
-    let expected = format!("ready-hook --version {HOOK_VERSION} ");
-    assert!(command.contains(&expected), "{expected} missing: {command}");
+    let expected: u32 = command
+        .split("ready-hook --version ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .ok_or("no ready-hook --version in the settings")?
+        .parse()?;
+    assert!(
+        (1..=HOOK_VERSION).contains(&expected),
+        "the settings expect version {expected}, the tool is {HOOK_VERSION}"
+    );
     let home = scratch("settings-ok")?;
     let tool = installed(&home);
     std::fs::create_dir_all(tool.parent().ok_or("no parent")?)?;
@@ -331,54 +339,108 @@ fn hook_expecting(version: &str) -> Result<Output, Box<dyn Error>> {
     )
 }
 
+fn refuses_as_too_old(version: &str) -> TestResult {
+    let out = hook_expecting(version)?;
+    assert_eq!(out.status.code(), Some(2), "{version}");
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(
+        stderr.contains(PREFIX) && stderr.contains("just install-hooks"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains('"'), "{stderr}");
+    Ok(())
+}
+
 #[test]
-fn an_installed_tool_older_than_the_settings_refuses() -> TestResult {
-    for version in [
-        HOOK_VERSION.to_string(),
-        HOOK_VERSION.saturating_sub(1).to_string(),
-    ] {
+fn settings_expecting_the_installed_version_pass() -> TestResult {
+    assert_eq!(
+        hook_expecting(&HOOK_VERSION.to_string())?.status.code(),
+        Some(0)
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_expecting_an_older_version_pass() -> TestResult {
+    for version in [0, HOOK_VERSION.saturating_sub(1)] {
         assert_eq!(
-            hook_expecting(&version)?.status.code(),
+            hook_expecting(&version.to_string())?.status.code(),
             Some(0),
             "{version}"
-        );
-    }
-    for version in [
-        (HOOK_VERSION + 1).to_string(),
-        "x".to_owned(),
-        String::new(),
-    ] {
-        let out = hook_expecting(&version)?;
-        assert_eq!(out.status.code(), Some(2), "{version}");
-        let stderr = String::from_utf8(out.stderr)?;
-        assert!(
-            stderr.contains(PREFIX) && stderr.contains("just install-hooks"),
-            "{stderr}"
         );
     }
     Ok(())
 }
 
-/// Runs scripts/install-hooks.sh in a fresh git repo holding the real
-/// pre-commit hook, with `home` as the home folder and a stand in cargo
-/// whose body is `cargo`.
-fn install(home: &Path, cargo: &str) -> Result<(Output, PathBuf), Box<dyn Error>> {
-    let dir = home.parent().ok_or("no parent")?;
-    let root = repo(dir, None)?;
+#[test]
+fn settings_expecting_a_newer_version_refuse() -> TestResult {
+    refuses_as_too_old(&(HOOK_VERSION + 1).to_string())?;
+    let out = hook_expecting(&(HOOK_VERSION + 1).to_string())?;
+    let stderr = String::from_utf8(out.stderr)?;
+    let named = format!("expect version {}, ", HOOK_VERSION + 1);
+    assert!(stderr.contains(&named), "{named} missing: {stderr}");
+    for version in ["x", "", "-1"] {
+        refuses_as_too_old(version)?;
+    }
+    Ok(())
+}
+
+/// Runs git in `dir` with `args`, failing when git does.
+fn git(dir: &Path, args: &[&str]) -> Result<Output, Box<dyn Error>> {
+    let out = feed(
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir),
+        "",
+    )?;
+    if !out.status.success() {
+        return Err(format!("git {args:?} failed: {out:?}").into());
+    }
+    Ok(out)
+}
+
+/// A clone on main of a fresh origin, both holding the real pre-commit
+/// hook in one commit, as the main checkout would.
+fn main_clone(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let origin = dir.join("origin.git");
+    let root = dir.join("r");
+    git(dir, &["init", "-q", "--bare", "-b", "main", "origin.git"])?;
+    git(dir, &["init", "-q", "-b", "main", "r"])?;
     std::fs::create_dir_all(root.join("scripts/hooks"))?;
     std::fs::copy(
         workspace().join("scripts/hooks/pre-commit"),
         root.join("scripts/hooks/pre-commit"),
     )?;
-    let bin = dir.join("bin");
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-q", "-m", "hooks"])?;
+    git(
+        &root,
+        &["remote", "add", "origin", &origin.to_string_lossy()],
+    )?;
+    git(&root, &["push", "-q", "-u", "origin", "main"])?;
+    Ok(root)
+}
+
+/// Runs scripts/install-hooks.sh in `root`, with `home` as the home folder
+/// and a stand in cargo whose body is `cargo`.
+fn install_in(root: &Path, home: &Path, cargo: &str) -> Result<Output, Box<dyn Error>> {
+    let bin = home.join("stand-in-bin");
     script(&bin.join("cargo"), cargo)?;
     let git = feed(Command::new("which").arg("git"), "")?;
     let git = String::from_utf8(git.stdout)?;
     let git_dir = Path::new(git.trim()).parent().ok_or("no git")?;
-    let out = feed(
+    feed(
         Command::new("sh")
             .arg(workspace().join("scripts/install-hooks.sh"))
-            .current_dir(&root)
+            .current_dir(root)
             .env_clear()
             .env("HOME", home)
             .env(
@@ -386,9 +448,19 @@ fn install(home: &Path, cargo: &str) -> Result<(Output, PathBuf), Box<dyn Error>
                 format!("{}:{}:/usr/bin:/bin", bin.display(), git_dir.display()),
             ),
         "",
-    )?;
-    Ok((out, root))
+    )
 }
+
+/// [`install_in`], in a fresh clean clone of main.
+fn install(home: &Path, cargo: &str) -> Result<(Output, PathBuf), Box<dyn Error>> {
+    let root = main_clone(home.parent().ok_or("no parent")?)?;
+    Ok((install_in(&root, home, cargo)?, root))
+}
+
+/// The stand in cargo writes a tool where `cargo install --root` would.
+const CARGO_OK: &str = r#"echo "$@" > "$HOME/cargo-args"
+while [ $# -gt 0 ]; do [ "$1" = --root ] && root=$2; shift; done
+mkdir -p "$root/bin" && printf '#!/bin/sh\nexit 0\n' > "$root/bin/ostinato-repo-tools" && chmod 755 "$root/bin/ostinato-repo-tools""#;
 
 fn hooks_path(root: &Path) -> Result<String, Box<dyn Error>> {
     let out = feed(
@@ -405,11 +477,7 @@ fn install_hooks_puts_both_hooks_outside_the_checkout() -> TestResult {
     let dir = scratch("install-ok")?;
     let home = dir.join("home");
     std::fs::create_dir_all(&home)?;
-    // The stand in cargo writes a tool where `cargo install --root` would.
-    let cargo = r#"echo "$@" > "$HOME/cargo-args"
-while [ $# -gt 0 ]; do [ "$1" = --root ] && root=$2; shift; done
-mkdir -p "$root/bin" && printf '#!/bin/sh\nexit 0\n' > "$root/bin/ostinato-repo-tools" && chmod 755 "$root/bin/ostinato-repo-tools""#;
-    let (out, root) = install(&home, cargo)?;
+    let (out, root) = install(&home, CARGO_OK)?;
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let given = std::fs::read_to_string(home.join("cargo-args"))?;
     for flag in ["install", "--locked", "--path crates/repo-tools", "--force"] {
@@ -440,6 +508,74 @@ fn a_failed_install_leaves_git_alone() -> TestResult {
     assert_ne!(out.status.code(), Some(0));
     assert_eq!(hooks_path(&root)?, "");
     assert!(!home.join(".local/share/ostinato/hooks/pre-commit").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Checks the install refused in `root`, naming `why`, and left git and
+/// the home folder alone.
+fn refused(out: &Output, root: &Path, home: &Path, why: &str) -> TestResult {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8(out.stderr.clone())?;
+    assert!(
+        stderr.contains(why) && stderr.contains("Nothing was installed"),
+        "{why} missing: {stderr}"
+    );
+    assert_eq!(hooks_path(root)?, "");
+    assert!(!home.join("cargo-args").exists());
+    assert!(!home.join(".local/share/ostinato").exists());
+    Ok(())
+}
+
+#[test]
+fn install_hooks_refuses_a_branch_other_than_main() -> TestResult {
+    let dir = scratch("install-branch")?;
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home)?;
+    let root = main_clone(&dir)?;
+    git(&root, &["switch", "-q", "-c", "lane"])?;
+    let out = install_in(&root, &home, CARGO_OK)?;
+    refused(&out, &root, &home, "on lane, not main")?;
+    git(&root, &["switch", "-q", "--detach"])?;
+    let out = install_in(&root, &home, CARGO_OK)?;
+    refused(&out, &root, &home, "detached HEAD, not main")?;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_hooks_refuses_main_that_differs_from_origin() -> TestResult {
+    let dir = scratch("install-origin")?;
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home)?;
+    let root = main_clone(&dir)?;
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "ahead"])?;
+    let out = install_in(&root, &home, CARGO_OK)?;
+    refused(&out, &root, &home, "does not match origin/main")?;
+    git(&root, &["push", "-q", "origin", "main"])?;
+    git(&root, &["reset", "-q", "--hard", "HEAD~1"])?;
+    let out = install_in(&root, &home, CARGO_OK)?;
+    refused(&out, &root, &home, "does not match origin/main")?;
+    git(&root, &["remote", "remove", "origin"])?;
+    let out = install_in(&root, &home, CARGO_OK)?;
+    refused(&out, &root, &home, "could not fetch origin/main")?;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_hooks_refuses_a_dirty_tree() -> TestResult {
+    let dir = scratch("install-dirty")?;
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home)?;
+    let root = main_clone(&dir)?;
+    std::fs::write(root.join("scripts/hooks/pre-commit"), "#!/bin/sh\n")?;
+    let out = install_in(&root, &home, CARGO_OK)?;
+    refused(&out, &root, &home, "uncommitted or untracked")?;
+    git(&root, &["checkout", "-q", "--", "."])?;
+    std::fs::write(root.join("planted.rs"), "")?;
+    let out = install_in(&root, &home, CARGO_OK)?;
+    refused(&out, &root, &home, "uncommitted or untracked")?;
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

@@ -83,7 +83,7 @@ install:
 
 # Installs the ready hook's tool and the pre-commit hook under
 # ~/.local/share/ostinato, outside every checkout, and points git there.
-# Run it from the main checkout on main, and again when the hook's
-# version goes up. docs/repo-hooks.md has the detail.
+# Run it once per clone from the main checkout on a clean main that
+# matches origin/main, and again when the hook's version goes up. docs/repo-hooks.md has the detail.
 install-hooks:
     sh scripts/install-hooks.sh

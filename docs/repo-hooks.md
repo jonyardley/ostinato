@@ -72,9 +72,12 @@ strict checks above do not run on them:
   pre-commit hook to `~/.local/share/ostinato/hooks` and points git's
   `core.hooksPath` there. The hook runs that copy and builds nothing, so a
   call costs no build, the first one included.
-- Run it in a terminal from the main checkout on main, once per machine,
-  and again when the hook's version goes up. What it installs is trusted
-  from then on, so never run it in a session's worktree.
+- Run it in a terminal from the main checkout on main, once per clone,
+  and again when the hook's version goes up. Git's `core.hooksPath` is
+  set per clone, so another clone of Ostinato needs its own run. What it
+  installs is trusted from then on, so it refuses unless the checkout is
+  on main, matches origin/main after a fetch and has a clean tree, and
+  says which of those failed.
 - A sandboxed session cannot change what either hook runs. The sandbox
   lets a command write only to its worktree, the temporary folder and
   cargo's advisory folder, and `blockWritesOutsideWorkingDirectories`
@@ -85,9 +88,16 @@ strict checks above do not run on them:
   already protect, so no worktree path is added to `denyWrite`.
 - The settings name the hook version they expect (`ready-hook --version
   N`). An installed copy older than that refuses every command until
-  `just install-hooks` runs again. Raise `HOOK_VERSION` in
-  crates/repo-tools/src/ready.rs, and the number in the settings, whenever
-  the hook's rules change; a test checks the two match.
+  `just install-hooks` runs again; settings expecting the installed
+  version or an older one pass. A test checks the settings never expect
+  more than `HOOK_VERSION` in crates/repo-tools/src/ready.rs.
+- A version bump takes two pull requests. Raising both numbers in one
+  would lock that pull request's own worktree out, since its settings
+  would expect a version no installed copy has yet.
+  1. Raise `HOOK_VERSION` with the rule change and leave the settings'
+     number alone. Merge it and run `just install-hooks` on main.
+  2. In a later pull request, raise the settings' number to match, so
+     any older install refuses until it is reinstalled.
 
 ## How it fails
 
@@ -104,6 +114,9 @@ strict checks above do not run on them:
 - A change to the hook's rules takes effect only once `just install-hooks`
   runs again. Only a raised version makes the old copy refuse; a change
   without one runs the older rules until the next install.
+- A change to scripts/hooks/pre-commit reaches the installed copy only
+  when `just install-hooks` runs again. No version guards it, so the old
+  copy keeps running without a word until then.
 - The pre-commit hook file sits outside the worktree, but what it runs,
   `just pre-commit`, is the worktree's justfile, tests and build scripts.
   The owner's commit in a session's worktree runs the session's code, as

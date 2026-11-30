@@ -74,8 +74,11 @@ pub const PREFIX: &str = "Blocked by the gh pr ready hook (ostinato-repo-tools r
 
 /// The hook's version. The settings name the version they expect, and an
 /// installed copy older than that refuses every command until `just
-/// install-hooks` runs again. Raise it, and the number in
-/// .claude/settings.json with it, whenever the hook's rules change.
+/// install-hooks` runs again; settings expecting this version or an older
+/// one pass. A rule change raises this first, and only once that has merged
+/// and been installed does a later pull request raise the settings' number,
+/// so no worktree expects a version its installed copy lacks
+/// (docs/repo-hooks.md).
 pub const HOOK_VERSION: u32 = 1;
 
 /// The repo this hook guards, as owner and name.
@@ -1788,7 +1791,7 @@ pub fn main_expecting(expected: &str) -> u8 {
         _ => {
             writeln!(
                 std::io::stderr(),
-                "{PREFIX}the installed hook is version {HOOK_VERSION}, but the settings expect version {expected:?}, so every command is refused. Run `just install-hooks` in a terminal, outside the sandbox, from the main checkout on a main that has the newer hook."
+                "{PREFIX}the installed hook is version {HOOK_VERSION}, but the settings expect version {expected}, so every command is refused. Run `just install-hooks` in a terminal, outside the sandbox, from the main checkout on a main that has the newer hook."
             )
             .ok();
             REFUSE

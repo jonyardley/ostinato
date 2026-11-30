@@ -103,7 +103,8 @@ review and lane size". Local to Ostinato:
   happened to each finding.
 - The guard and hook code is a sensitive surface, so a change there always
   gets the second reviewer: crates/guard, crates/cli/src/cmd/guard.rs,
-  crates/repo-tools, scripts/hooks, .claude/settings.json (its hooks, and any
+  crates/repo-tools, scripts/hooks, scripts/install-hooks.sh and the
+  justfile's install-hooks recipe, .claude/settings.json (its hooks, and any
   setting there that turns them off) and CI's PR description job,
   .github/workflows/pr-body.yml.
 - The hook in .claude/settings.json, on Bash and Monitor commands, and CI's
@@ -124,7 +125,7 @@ is the same command under the name for the step before review.
 `just pre-commit` is what the pre-commit hook runs (the same checks, but
 secrets in staged files only and no cargo deny advisories offline),
 `just install` puts osti on your PATH, `just install-hooks` installs both
-repository hooks outside every checkout (once per machine, from main, in a
+repository hooks outside every checkout (once per clone, from main, in a
 terminal; every Bash call is refused until it has run) and `just pr-body
 [PR]` checks a description by hand. The justfile comments hold the detail.
 
