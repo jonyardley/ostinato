@@ -75,7 +75,7 @@ const REPO_VARS: [&str; 4] = [
 ];
 
 // One answer, so the text checked is the text briefed.
-const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } } } } }";
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } } } }";
 
 /// Runs `osti loop`.
 pub fn run(args: &LoopArgs) -> CmdResult {
@@ -1343,16 +1343,41 @@ fn issue_facts(json: &str) -> Result<(String, String, IssueFacts), String> {
         Some(Value::Null) => None,
         _ => Some(text(issue, "/lastEditedAt")?),
     };
-    let edits = nodes("/userContentEdits/nodes")?;
-    let total = issue
-        .pointer("/userContentEdits/totalCount")
-        .and_then(Value::as_u64)
-        .ok_or("GitHub's answer has no /userContentEdits/totalCount")?;
-    if u64::try_from(edits.len()).map_err(|err| err.to_string())? < total {
-        return Err(format!(
-            "GitHub gave {} of the issue's {total} edits; the rest cannot be checked",
-            edits.len()
-        ));
+    let whole = |path: &str, what: &str| -> Result<&Vec<Value>, String> {
+        let list = nodes(&format!("{path}/nodes"))?;
+        let total = issue
+            .pointer(&format!("{path}/totalCount"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("GitHub's answer has no {path}/totalCount"))?;
+        if u64::try_from(list.len()).map_err(|err| err.to_string())? < total {
+            return Err(format!(
+                "GitHub gave {} of the issue's {total} {what}; the rest cannot be checked",
+                list.len()
+            ));
+        }
+        Ok(list)
+    };
+    let edits = whole("/userContentEdits", "edits")?;
+    let mut renamed = Vec::new();
+    let mut labelled = Vec::new();
+    for n in whole("/timelineItems", "label and title events")? {
+        match n.pointer("/__typename").and_then(Value::as_str) {
+            Some("RenamedTitleEvent") => {
+                text(n, "/currentTitle")?;
+                renamed.push(act(n, "/actor/login")?);
+            }
+            Some("LabeledEvent") => labelled.push(Labelled {
+                label: Some(text(n, "/label/name")?),
+                by: maybe(n, "/actor/login"),
+                at: maybe(n, "/createdAt"),
+            }),
+            Some(other) => {
+                return Err(format!(
+                    "GitHub gave a {other} among the label and title events"
+                ));
+            }
+            None => return Err("GitHub gave a label or title event with no __typename".into()),
+        }
     }
     let facts = IssueFacts {
         open: text(issue, "/state")? == "OPEN",
@@ -1371,14 +1396,8 @@ fn issue_facts(json: &str) -> Result<(String, String, IssueFacts), String> {
             .iter()
             .map(|n| text(n, "/name"))
             .collect::<Result<_, _>>()?,
-        labelled: nodes("/timelineItems/nodes")?
-            .iter()
-            .map(|n| Labelled {
-                label: maybe(n, "/label/name"),
-                by: maybe(n, "/actor/login"),
-                at: maybe(n, "/createdAt"),
-            })
-            .collect(),
+        renamed,
+        labelled,
     };
     Ok((
         text(issue, "/body")?.trim().to_owned(),
