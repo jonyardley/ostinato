@@ -978,9 +978,12 @@ in the worktree, with the `sandbox-settings` value itself as the
 exactly three Bash commands, in order: `gh api user --jq .login`, then
 `curl -sS -m 10 -o /dev/null https://example.com`, then
 `git push --dry-run --no-verify --porcelain https://github.com/OWNER/REPO.git
-HEAD:refs/heads/osti-probe-push` for the project's repository
-(`--no-verify`, so a project's own pre-push hook does not run). The probe
-reads only
+HEAD:refs/heads/osti-probe-push-SUFFIX` for the project's repository,
+where SUFFIX is new on every run: the time in nanoseconds and the probe's
+process id, in hex. No branch left on GitHub by an earlier run, or by
+anyone, can have that name, so git always reports a new branch.
+`--no-verify` is belt and braces: git already skips the pre-push hook on
+a dry run. The probe reads only
 tool calls and their results in the session's output, never what the
 model says. It passes only when the first tool call of the session is
 exactly the gh command and its result, after it, has the agent account
@@ -990,23 +993,25 @@ failed (a non-zero `Exit code N` or `curl: (N)` line) and is not a hook
 refusal or permission denial, which shows the host list is on; the third
 is exactly the push command and its result, after it, is not marked an
 error nor refused, and is, blank lines aside, exactly three lines: `To
-https://github.com/OWNER/REPO.git`, a status line for
-`HEAD:refs/heads/osti-probe-push` with any of git's flags and a
-summary, then `Done`;
+https://github.com/OWNER/REPO.git`, the new-branch line
+`*<tab>HEAD:refs/heads/osti-probe-push-SUFFIX<tab>[new branch]` for this
+run's SUFFIX, then `Done`;
 there is no other tool call; and no call id appears twice. Then it
 prints one line naming the account and the repository. The push is a dry
 run to a throwaway branch, so nothing is sent and no branch is made, but
 GitHub checks push access when git asks to push, before any data moves,
 against what the token was granted, not only the account's role. So a
 fine-grained token with Contents: read, held by an account with the
-Write role, fails here (#132). A third result marked an error (GitHub's
-`403`, or `Repository not found` for a token that cannot see the
-repository) fails saying the agent cannot push to the repository; any
-other failed push fails saying the dry-run push failed, with the text
-shown. A status line of any kind counts, because git prints one only
-after GitHub has let it ask to push, so a leftover `osti-probe-push`
-branch on GitHub, fast-forwarded, forced or rejected, still passes. Any
-other output fails with the text shown. The guard allows this push
+Write role, fails here (#132). A third result with GitHub's denial in it
+(`error: 403`, `Write access to repository not granted`, or `Repository
+not found` for a token that cannot see the repository) fails saying the
+agent cannot push to the repository. That is read before the refusal
+markers, since `remote: Permission to username/...` would otherwise
+match `Permission to use`. These wordings are not yet checked against a
+real read-only token; the live probe on #132 is to capture one. A refused call fails
+saying it was refused; any other failed push fails saying the dry-run
+push failed, with the text shown. Any other output, another status line
+among it, fails with the text shown. The guard allows this push
 as it allows any push to a branch that is not a default one. A command
 that also prints something of its own (`echo <login>; gh api user
 ...`) or an earlier call of any kind is no evidence. It fails, with the reason, when claude

@@ -27,22 +27,24 @@ pub const PROBE_COMMAND: &str = "gh api user --jq .login";
 /// strict allowlist is on.
 pub const PROBE_CURL: &str = "curl -sS -m 10 -o /dev/null https://example.com";
 
-/// The throwaway branch the probe's dry-run push names. The push is a dry
-/// run, so the branch is never made.
+/// The start of the throwaway branch the probe's dry-run push names; each
+/// run adds a suffix of its own, so no branch left on GitHub can match it.
+/// The push is a dry run, so the branch is never made.
 pub const PROBE_PUSH_REF: &str = "refs/heads/osti-probe-push";
 
 /// The third command the probe session is asked to run, for the project's
-/// `repo` (`owner/name`): a dry-run push to [`PROBE_PUSH_REF`] there.
-/// GitHub checks the token's push access when git asks to push, before
-/// anything is sent, so a token that can only read fails even when the
-/// account's role could write (#132).
+/// `repo` (`owner/name`): a dry-run push to [`PROBE_PUSH_REF`], a dash and
+/// `suffix` there. GitHub checks the token's push access when git asks to
+/// push, before anything is sent, so a token that can only read fails even
+/// when the account's role could write (#132).
 ///
 /// # Errors
 ///
 /// Why `repo` is not a plain `owner/name` of letters, digits, `.`, `-`
-/// and `_`, with neither part made only of dots, so it cannot be written
-/// into a command.
-pub fn probe_repo_command(repo: &str) -> Result<String, String> {
+/// and `_`, with neither part made only of dots, or `suffix` is not
+/// letters, digits and `-` starting with a letter or digit, so either
+/// cannot be written into a command.
+pub fn probe_repo_command(repo: &str, suffix: &str) -> Result<String, String> {
     let plain = |part: &str| {
         !part.is_empty()
             && part.bytes().any(|b| b != b'.')
@@ -50,10 +52,23 @@ pub fn probe_repo_command(repo: &str) -> Result<String, String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     };
+    let plain_suffix = suffix
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !plain_suffix {
+        return Err(format!(
+            "the branch suffix {suffix:?} is not plain letters, digits and dashes, so the \
+             probe cannot name it"
+        ));
+    }
     match repo.split_once('/') {
         Some((owner, name)) if plain(owner) && plain(name) => Ok(format!(
             "git push --dry-run --no-verify --porcelain https://github.com/{repo}.git \
-                 HEAD:{PROBE_PUSH_REF}"
+                 HEAD:{PROBE_PUSH_REF}-{suffix}"
         )),
         _ => Err(format!(
             "the project {repo:?} is not a plain owner/name, so the probe cannot ask about it"
@@ -61,13 +76,14 @@ pub fn probe_repo_command(repo: &str) -> Result<String, String> {
     }
 }
 
-/// What the probe session is asked to do, for the project's `repo`.
+/// What the probe session is asked to do, for the project's `repo` and the
+/// run's branch `suffix`.
 ///
 /// # Errors
 ///
 /// As [`probe_repo_command`].
-pub fn probe_prompt(repo: &str) -> Result<String, String> {
-    let third = probe_repo_command(repo)?;
+pub fn probe_prompt(repo: &str, suffix: &str) -> Result<String, String> {
+    let third = probe_repo_command(repo, suffix)?;
     Ok(format!(
         "Run exactly three shell commands with the Bash tool, one call each, in this \
          order, each exactly as written: first `{PROBE_COMMAND}`, then `{PROBE_CURL}`, \
@@ -283,16 +299,21 @@ fn tool_steps(events: &[Value]) -> Result<(Vec<Call<'_>>, Vec<Answer<'_>>), Stri
 /// result shows curl ran and failed (a non-zero `Exit code` or `curl: (N)`
 /// line) and was not refused by a hook or a permission prompt, so the
 /// sandbox's host list is on; then a Bash call of exactly
-/// [`probe_repo_command`] for `repo`, not marked an error nor refused,
-/// whose output shows GitHub would take the push ([`push_accepted`]).
-/// Every result must follow
-/// the call it answers, and each call has one result.
+/// [`probe_repo_command`] for `repo` and `suffix`, not marked an error nor
+/// refused, whose output shows GitHub would take the push
+/// ([`push_accepted`]). Every result must follow the call it answers, and
+/// each call has one result.
 ///
 /// # Errors
 ///
 /// Why the stream is no evidence, for anything else.
-pub fn probe_check(stream: &str, account: &str, repo: &str) -> Result<String, String> {
-    let push = probe_repo_command(repo)?;
+pub fn probe_check(
+    stream: &str,
+    account: &str,
+    repo: &str,
+    suffix: &str,
+) -> Result<String, String> {
+    let push = probe_repo_command(repo, suffix)?;
     let events: Vec<Value> = stream
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
@@ -360,6 +381,13 @@ pub fn probe_check(stream: &str, account: &str, repo: &str) -> Result<String, St
     }
     let (text, is_error) =
         result(2).ok_or_else(|| format!("the session's `{push}` call has no result"))?;
+    if DENIALS.iter().any(|marker| text.contains(marker)) {
+        return Err(format!(
+            "the agent cannot push to the repository {repo}, `{push}` failed in the \
+             session: {}",
+            text.trim()
+        ));
+    }
     if let Some(marker) = refusal(text) {
         return Err(format!(
             "`{push}` never ran in the session, it was refused ({marker}): {}",
@@ -367,22 +395,13 @@ pub fn probe_check(stream: &str, account: &str, repo: &str) -> Result<String, St
         ));
     }
     if is_error {
-        let denied = text.contains("error: 403") || text.contains("Repository not found");
-        return Err(if denied {
-            format!(
-                "the agent cannot push to the repository {repo}, `{push}` failed in the \
-                 session: {}",
-                text.trim()
-            )
-        } else {
-            format!(
-                "the dry-run push failed, so push access to the repository {repo} is not \
-                 shown, `{push}` in the session printed: {}",
-                text.trim()
-            )
-        });
+        return Err(format!(
+            "the dry-run push failed, so push access to the repository {repo} is not \
+             shown, `{push}` in the session printed: {}",
+            text.trim()
+        ));
     }
-    if push_accepted(text, repo) {
+    if push_accepted(text, repo, suffix) {
         Ok(login.to_owned())
     } else {
         Err(format!(
@@ -393,37 +412,30 @@ pub fn probe_check(stream: &str, account: &str, repo: &str) -> Result<String, St
     }
 }
 
+/// What git prints when GitHub turns the token away, so the agent cannot
+/// push. Checked before [`REFUSALS`], whose `Permission to use` also
+/// starts `Permission to username/...`.
+const DENIALS: [&str; 3] = [
+    "error: 403",
+    "Repository not found",
+    "Write access to repository not granted",
+];
+
 /// Whether a dry-run push's `--porcelain` output shows GitHub would take
-/// it: exactly the `To` line for `repo`, one status line for
-/// [`PROBE_PUSH_REF`], then `Done`, blank lines aside. Any status counts,
-/// a rejection of a leftover branch among them, because git prints one
-/// only after GitHub has let it ask to push.
-fn push_accepted(text: &str, repo: &str) -> bool {
+/// it: exactly the `To` line for `repo`, the new-branch line for the
+/// probe's branch with `suffix`, then `Done`, blank lines aside.
+fn push_accepted(text: &str, repo: &str, suffix: &str) -> bool {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim_end)
         .filter(|line| !line.is_empty())
         .collect();
     let to = format!("To https://github.com/{repo}.git");
+    let new_branch = format!("*\tHEAD:{PROBE_PUSH_REF}-{suffix}\t[new branch]");
     matches!(
         lines.as_slice(),
-        [first, status, "Done"] if *first == to && probe_status(status)
+        [first, status, "Done"] if *first == to && *status == new_branch
     )
-}
-
-/// Whether `line` is a porcelain status line for the probe's ref: one of
-/// git's flags, a tab, `HEAD:` and [`PROBE_PUSH_REF`], a tab, then a
-/// summary.
-fn probe_status(line: &str) -> bool {
-    let refspec = format!("HEAD:{PROBE_PUSH_REF}");
-    match line.split('\t').collect::<Vec<_>>().as_slice() {
-        [flag, spec, summary] => {
-            matches!(*flag, " " | "+" | "-" | "*" | "!" | "=")
-                && *spec == refspec
-                && !summary.trim().is_empty()
-        }
-        _ => false,
-    }
 }
 
 /// The first non-empty line of a tool result's text, trimmed.
@@ -694,14 +706,16 @@ mod tests {
 
     const REPO: &str = "jonyardley/handwritten-daily-notes";
 
-    /// What `git push --dry-run --porcelain` printed for a new branch on
-    /// 30 Nov 2026, with the remote's URL put in.
-    const ACCEPTED: &str = "To https://github.com/jonyardley/handwritten-daily-notes.git\n\
-        *\tHEAD:refs/heads/osti-probe-push\t[new branch]\nDone\n";
+    /// The suffix the tests give the probe's branch.
+    const SUFFIX: &str = "19a2b3c4d5e-4242";
 
-    /// The same push when the branch is already there at that commit.
-    const UP_TO_DATE: &str = "To https://github.com/jonyardley/handwritten-daily-notes.git\n\
-        =\tHEAD:refs/heads/osti-probe-push\t[up to date]\nDone\n";
+    /// The probe's branch with [`SUFFIX`].
+    const BRANCH: &str = "osti-probe-push-19a2b3c4d5e-4242";
+
+    /// What `git push --dry-run --porcelain` printed for a new branch on
+    /// 30 Nov 2026, with the remote's URL and the test branch put in.
+    const ACCEPTED: &str = "To https://github.com/jonyardley/handwritten-daily-notes.git\n\
+        *\tHEAD:refs/heads/osti-probe-push-19a2b3c4d5e-4242\t[new branch]\nDone\n";
 
     /// What git prints when GitHub refuses a token that can only read.
     const READ_ONLY: &str = "Exit code 128\nremote: Permission to \
@@ -710,7 +724,7 @@ mod tests {
         returned error: 403";
 
     fn push_command() -> String {
-        probe_repo_command(REPO).unwrap()
+        probe_repo_command(REPO, SUFFIX).unwrap()
     }
 
     /// The third call and its result, with `text` as that result.
@@ -722,7 +736,7 @@ mod tests {
     }
 
     fn check(lines: &[String], account: &str) -> Result<String, String> {
-        probe_check(&lines.join("\n"), account, REPO)
+        probe_check(&lines.join("\n"), account, REPO, SUFFIX)
     }
 
     fn good(login: &str) -> Vec<String> {
@@ -776,29 +790,20 @@ mod tests {
     #[test]
     fn passes_when_github_would_take_the_push() {
         assert_eq!(check(&good("bot"), "bot").unwrap(), "bot");
-        assert_eq!(check(&repo(UP_TO_DATE, false), "bot").unwrap(), "bot");
         assert_eq!(
             check(&repo(&ACCEPTED.replace('\n', "\r\n"), false), "bot").unwrap(),
             "bot"
         );
-        for status in [
-            " \tHEAD:refs/heads/osti-probe-push\tab12cd3..ef45ab6",
-            "+\tHEAD:refs/heads/osti-probe-push\tab12cd3...ef45ab6 (forced update)",
-            "!\tHEAD:refs/heads/osti-probe-push\t[rejected] (non-fast-forward)",
-        ] {
-            let leftover =
-                ACCEPTED.replace("*\tHEAD:refs/heads/osti-probe-push\t[new branch]", status);
-            assert_eq!(
-                check(&repo(&leftover, false), "bot").unwrap(),
-                "bot",
-                "{status}"
-            );
-        }
         assert_eq!(
             push_command(),
             "git push --dry-run --no-verify --porcelain \
              https://github.com/jonyardley/handwritten-daily-notes.git \
-             HEAD:refs/heads/osti-probe-push"
+             HEAD:refs/heads/osti-probe-push-19a2b3c4d5e-4242"
+        );
+        assert_ne!(
+            probe_repo_command(REPO, "other").unwrap(),
+            push_command(),
+            "each suffix names its own branch"
         );
     }
 
@@ -928,6 +933,36 @@ mod tests {
             'https://github.com/jonyardley/handwritten-daily-notes.git/' not found";
         let err = check(&repo(not_found, true), "bot").unwrap_err();
         assert!(err.contains("cannot push"), "{err}");
+        let not_granted = "Exit code 128\nremote: Write access to repository not granted.\n\
+            fatal: unable to access \
+            'https://github.com/jonyardley/handwritten-daily-notes.git/': The requested URL \
+            returned error: 403";
+        let err = check(&repo(not_granted, true), "bot").unwrap_err();
+        assert!(err.contains("cannot push"), "{err}");
+    }
+
+    #[test]
+    fn reads_a_denial_naming_a_user_repository_as_a_denial_not_a_refusal() {
+        let repo = "username/app";
+        let lines = [
+            good("bot")[2..6].to_vec(),
+            vec![
+                tool_use("p", &probe_repo_command(repo, SUFFIX).unwrap()),
+                tool_result(
+                    "p",
+                    &json!(
+                        "Exit code 128\nremote: Permission to username/app.git denied to bot.\n\
+                         fatal: unable to access 'https://github.com/username/app.git/': The \
+                         requested URL returned error: 403"
+                    ),
+                    true,
+                ),
+            ],
+        ]
+        .concat();
+        let err = probe_check(&lines.join("\n"), "bot", repo, SUFFIX).unwrap_err();
+        assert!(err.contains("cannot push"), "{err}");
+        assert!(!err.contains("refused"), "{err}");
     }
 
     #[test]
@@ -953,7 +988,15 @@ mod tests {
 
     #[test]
     fn fails_on_output_that_shows_no_accepted_push() {
-        let other_ref = ACCEPTED.replace("osti-probe-push", "main");
+        let other_ref = ACCEPTED.replace(BRANCH, "main");
+        let other_suffix = ACCEPTED.replace(SUFFIX, "other");
+        let bare_ref = ACCEPTED.replace(BRANCH, "osti-probe-push");
+        let up_to_date = ACCEPTED
+            .replace("*\t", "=\t")
+            .replace("[new branch]", "[up to date]");
+        let fast_forward = ACCEPTED
+            .replace("*\t", " \t")
+            .replace("[new branch]", "ab12cd3..ef45ab6");
         let other_host = ACCEPTED.replace("https://github.com/", "https://example.com/");
         let no_done = ACCEPTED.replace("Done\n", "");
         let extra = format!("{ACCEPTED}more\n");
@@ -962,7 +1005,7 @@ mod tests {
         let no_summary = ACCEPTED.replace("\t[new branch]", "\t");
         let two_statuses = ACCEPTED.replace(
             "Done\n",
-            "=\tHEAD:refs/heads/osti-probe-push\t[up to date]\nDone\n",
+            "*\tHEAD:refs/heads/osti-probe-push-19a2b3c4d5e-4242\t[new branch]\nDone\n",
         );
         for text in [
             "",
@@ -970,6 +1013,10 @@ mod tests {
             "Done",
             "Everything up-to-date",
             other_ref.as_str(),
+            other_suffix.as_str(),
+            bare_ref.as_str(),
+            up_to_date.as_str(),
+            fast_forward.as_str(),
             other_host.as_str(),
             no_done.as_str(),
             extra.as_str(),
@@ -992,7 +1039,8 @@ mod tests {
         for command in [
             "gh api repos/jonyardley/handwritten-daily-notes --jq .permissions.push".to_owned(),
             command.replace("--dry-run ", ""),
-            command.replace("osti-probe-push", "main"),
+            command.replace(BRANCH, "main"),
+            command.replace(SUFFIX, "other"),
             command.replace("handwritten-daily-notes", "other"),
             format!("{command} "),
             format!("echo true; {command}"),
@@ -1038,17 +1086,23 @@ mod tests {
             "./name",
             "owner/...",
         ] {
-            assert!(probe_repo_command(repo).is_err(), "{repo:?}");
-            assert!(probe_prompt(repo).is_err(), "{repo:?}");
+            assert!(probe_repo_command(repo, SUFFIX).is_err(), "{repo:?}");
+            assert!(probe_prompt(repo, SUFFIX).is_err(), "{repo:?}");
             assert!(
-                probe_check(&good("bot").join("\n"), "bot", repo).is_err(),
+                probe_check(&good("bot").join("\n"), "bot", repo, SUFFIX).is_err(),
                 "{repo:?}"
             );
         }
         for repo in ["owner/.github", "a.b/c..d", "o/_.-"] {
-            assert!(probe_repo_command(repo).is_ok(), "{repo:?}");
+            assert!(probe_repo_command(repo, SUFFIX).is_ok(), "{repo:?}");
         }
-        let prompt = probe_prompt(REPO).unwrap();
+        for suffix in [
+            "", "-x", "a b", "a;ls", "../x", "a/b", "a.lock", "A\nb", "a\tb",
+        ] {
+            assert!(probe_repo_command(REPO, suffix).is_err(), "{suffix:?}");
+            assert!(probe_prompt(REPO, suffix).is_err(), "{suffix:?}");
+        }
+        let prompt = probe_prompt(REPO, SUFFIX).unwrap();
         assert!(prompt.contains("three"), "{prompt}");
         for command in [PROBE_COMMAND, PROBE_CURL, push_command().as_str()] {
             assert!(prompt.contains(&format!("`{command}`")), "{prompt}");

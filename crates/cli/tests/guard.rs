@@ -3115,11 +3115,17 @@ const PROBE_TIMEOUT_VAR: &str = "OSTINATO_PROBE_TIMEOUT_SECS";
 /// The project the probe tests' repo names, and the third probe command.
 const PROBE_REPO: &str = "jonyardley/handwritten-daily-notes";
 const PROBE_PUSH: &str = "git push --dry-run --no-verify --porcelain \
-    https://github.com/jonyardley/handwritten-daily-notes.git HEAD:refs/heads/osti-probe-push";
+    https://github.com/jonyardley/handwritten-daily-notes.git \
+    HEAD:refs/heads/osti-probe-push-test1";
+
+/// Fixes the probe branch's suffix in a debug build, and the suffix the
+/// tests fix it to.
+const PROBE_SUFFIX_VAR: &str = "OSTINATO_PROBE_SUFFIX";
+const PROBE_SUFFIX: &str = "test1";
 
 /// What the dry-run push prints when GitHub would take it.
 const PUSH_ACCEPTED: &str = "To https://github.com/jonyardley/handwritten-daily-notes.git\n\
-    *\tHEAD:refs/heads/osti-probe-push\t[new branch]\nDone\n";
+    *\tHEAD:refs/heads/osti-probe-push-test1\t[new branch]\nDone\n";
 
 /// What git prints when GitHub refuses a token that can only read.
 const PUSH_READ_ONLY: &str = "Exit code 128\nremote: Permission to \
@@ -3280,11 +3286,13 @@ fn probe_repo(dir: &Path) -> TestResult {
 }
 
 /// Runs `osti guard probe` for `worktree` with the test agent account and
-/// `claude` as the program, plus `extra`.
+/// `claude` as the program and the branch suffix fixed to [`PROBE_SUFFIX`],
+/// plus `extra`, which may set the suffix again.
 fn probe(worktree: &Path, claude: &str, extra: &[(&str, &str)]) -> Result<Output, Box<dyn Error>> {
     let path = worktree.to_string_lossy().into_owned();
     let mut env = agent_env("/usr/bin/security", env!("CARGO_BIN_EXE_osti"));
     env.push((PROBE_CLAUDE_VAR, claude));
+    env.push((PROBE_SUFFIX_VAR, PROBE_SUFFIX));
     env.extend_from_slice(extra);
     osti(&["guard", "probe", "--worktree", &path], "", worktree, &env)
 }
@@ -3305,7 +3313,7 @@ fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
     assert!(stdout.contains("test-bot"), "{stdout}");
     assert!(stdout.contains(PROBE_REPO), "{stdout}");
     assert!(
-        stdout.contains(&format!("GitHub accepts a dry-run push to {PROBE_REPO}")),
+        stdout.contains(&format!("GitHub would take a push to {PROBE_REPO}")),
         "{stdout}"
     );
     assert!(!stdout.contains("push rights"), "{stdout}");
@@ -3413,8 +3421,67 @@ fn the_guard_lets_a_session_run_every_probe_command() -> TestResult {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let to_main = PROBE_PUSH.replace("osti-probe-push", "main");
+    let to_main = PROBE_PUSH.replace("osti-probe-push-test1", "main");
+    assert!(to_main.ends_with("HEAD:refs/heads/main"), "{to_main}");
     assert_eq!(code(&hook(&to_main, &dir, true)?), Some(2), "{to_main}");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// The branch the prompt in `fake`'s recorded arguments names.
+fn prompt_branch(fake: &Path) -> Result<String, Box<dyn Error>> {
+    let args = std::fs::read_to_string(fake.join("args"))?;
+    let start = args
+        .find("HEAD:refs/heads/")
+        .ok_or_else(|| format!("no branch in the prompt: {args}"))?;
+    Ok(args
+        .get(start..)
+        .unwrap_or_default()
+        .chars()
+        .take_while(|c| *c != '`')
+        .collect())
+}
+
+#[test]
+fn probe_names_a_fresh_branch_on_every_run() -> TestResult {
+    let dir = scratch("probe-fresh-branch")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    probe_repo(&worktree)?;
+    install_plain(&worktree)?;
+    let mut branches = Vec::new();
+    for run in ["one", "two"] {
+        let fake = dir.join(run);
+        let claude = fake_claude(&fake, &probe_stream("test-bot", false), "exit 0")?;
+        let out = probe(
+            &worktree,
+            &claude.to_string_lossy(),
+            &[(PROBE_SUFFIX_VAR, "")],
+        )?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            code(&out),
+            Some(1),
+            "the canned stream names test1: {stderr}"
+        );
+        let branch = prompt_branch(&fake)?;
+        assert!(
+            branch.starts_with("HEAD:refs/heads/osti-probe-push-"),
+            "{branch}"
+        );
+        assert_ne!(branch, "HEAD:refs/heads/osti-probe-push-test1");
+        assert_eq!(
+            code(&hook(
+                &PROBE_PUSH.replace("HEAD:refs/heads/osti-probe-push-test1", &branch),
+                &worktree,
+                true
+            )?),
+            Some(0),
+            "{branch}"
+        );
+        branches.push(branch);
+    }
+    assert_ne!(branches.first(), branches.get(1), "{branches:?}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
