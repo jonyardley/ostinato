@@ -705,7 +705,8 @@ fn is_sha(sha: &str) -> bool {
 pub enum Checks {
     /// Every required check has a successful run or status on the commit,
     /// and nothing on it failed. On a draft, a required check that was
-    /// only skipped is set aside, and at least one other must succeed.
+    /// only skipped is set aside, and at least one other must succeed, so
+    /// a draft can pass while a main CI job skipped, as GitHub's merge does.
     Pass,
     /// A check run or status failed, was cancelled or timed out, a
     /// required check was only neutral, or only skipped when the pull
@@ -1013,7 +1014,7 @@ fn judge(
     }
     Ok(if pending {
         Checks::Pending
-    } else if passed {
+    } else if passed || !draft {
         Checks::Pass
     } else {
         Checks::Fail
@@ -1357,6 +1358,28 @@ mod tests {
             .map(|name| ((*name).to_owned(), None))
             .collect();
         judge(&required, &runs(check_runs), &statuses(&[]), true).unwrap()
+    }
+
+    #[test]
+    fn on_a_draft_any_skipped_only_required_check_is_set_aside_if_another_passed() {
+        let required = ["check", "lint"];
+        let check = ("check", "completed", Some("skipped"));
+        let lint = ("lint", "completed", Some("success"));
+        assert_eq!(judged_draft(&required, &[check, lint]), Checks::Pass);
+        assert_eq!(judged(&required, &[check, lint], &[]), Checks::Fail);
+    }
+
+    #[test]
+    fn off_a_draft_an_empty_required_set_still_passes() {
+        let none = Required::new();
+        assert_eq!(
+            judge(&none, &runs(&[]), &statuses(&[]), false).unwrap(),
+            Checks::Pass
+        );
+        assert_eq!(
+            judge(&none, &runs(&[]), &statuses(&[]), true).unwrap(),
+            Checks::Fail
+        );
     }
 
     #[test]
