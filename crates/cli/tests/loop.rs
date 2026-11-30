@@ -120,6 +120,7 @@ struct Fakes {
     pr_head: &'static str,
     pr_create: &'static str,
     tell: &'static str,
+    label: &'static str,
 }
 
 impl Default for Fakes {
@@ -139,7 +140,8 @@ impl Default for Fakes {
             pr_commits: PR_COMMITS.to_owned(),
             pr_head: PR_HEAD,
             pr_create: "echo https://github.com/jonyardley/handwritten-daily-notes/pull/12",
-            tell: "",
+            tell: "true",
+            label: "true",
         }
     }
 }
@@ -281,7 +283,7 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
              'api users/ostinato-agent') env > '{d}/gh-env'; {};;\n\
              'repo view') env >> '{d}/gh-env'; {};;\n\
              'api graphql') env >> '{d}/gh-env'; {};;\n\
-             'issue edit') env > '{d}/agent-env'; {tell};;\n\
+             'issue edit') env > '{d}/agent-env'; {tell}; {label};;\n\
              'issue comment') cat > '{d}/comment'; {tell};;\n\
              'pr create') cat > '{d}/pr-body'\n{};;\n\
              'api --method=GET') case \"$3\" in\n\
@@ -303,7 +305,8 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
             fakes.pr_head,
             fakes.required,
             fakes.runs,
-            tell = fakes.tell
+            tell = fakes.tell,
+            label = fakes.label
         ),
     )?;
     script(
@@ -1467,6 +1470,37 @@ fn loop_issue_park_that_cannot_tell_the_owner_says_so_and_marks_the_record() -> 
     assert_eq!(parked.len(), 1, "{record}");
     assert!(parked[0].contains("\"unannounced\":\"true\""), "{record}");
     assert_eq!(record.matches("unannounced").count(), 1, "{record}");
+    world.lines()?;
+    Ok(())
+}
+
+#[test]
+fn loop_issue_park_whose_label_failed_but_comment_posted_warns_without_the_mark() -> TestResult {
+    let fakes = Fakes {
+        start: "echo 'it broke' >&2; exit 1".to_owned(),
+        agents: &["issue-7"],
+        label: NO_REPO,
+        ..Fakes::default()
+    };
+    let (world, run) = run("start-fails-unlabelled", &fakes)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        error_line(&run).starts_with(
+            "osti: the comment reached the owner, but could not add the needs-owner label"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("not been told"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("parked with session_failed"),
+        "{}",
+        run.stderr
+    );
+    assert!(world.dir.join("comment").exists());
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(record.contains("\"event\":\"parked\""), "{record}");
+    assert!(!record.contains("unannounced"), "{record}");
     world.lines()?;
     Ok(())
 }
