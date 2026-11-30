@@ -90,13 +90,14 @@ fn quote(text: &str) -> String {
         .join("\n")
 }
 
-const LINK_STARTS: [(&str, usize); 7] = [
+// cmark-gfm finds a scheme by stepping back over ASCII letters only, so a digit or
+// any other character before it does not stop the link (extensions/autolink.c).
+const LINK_STARTS: [(&str, usize); 6] = [
     ("https:", 5),
     ("http:", 4),
     ("ftp:", 3),
     ("mailto:", 6),
     ("xmpp:", 4),
-    ("www.", 3),
     ("gh-", 3),
 ];
 
@@ -148,8 +149,8 @@ fn defuse(text: &str) -> String {
         .map(|((line, kind), spans)| match kind {
             Line::Code => code(line),
             Line::Fence(run) => {
-                let (fence, info) = line.split_at_checked(run).unwrap_or((line, ""));
-                format!("{fence}{}", escape(info, Some('`')))
+                let fence = line.get(..run).unwrap_or(line);
+                format!("{fence}text")
             }
             Line::Text => text_line(line, spans),
         })
@@ -299,20 +300,34 @@ fn task_box(text: &str) -> usize {
     }
 }
 
-// GitHub links a bare address only at a word boundary (GFM 0.29, 6.9).
+fn starts_with_ignoring_case(text: &str, start: &str) -> bool {
+    text.get(..start.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(start))
+}
+
+// GitHub links a bare www. only at a word boundary (GFM 0.29, 6.9).
+fn joiner_at(rest: &str, prev: Option<char>) -> Option<usize> {
+    if starts_with_ignoring_case(rest, "www.") {
+        return (!prev.is_some_and(|c| c.is_ascii_alphabetic())).then_some(3);
+    }
+    LINK_STARTS
+        .iter()
+        .find(|(start, _)| {
+            starts_with_ignoring_case(rest, start)
+                && (*start != "gh-"
+                    || rest
+                        .get(start.len()..)
+                        .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit())))
+        })
+        .map(|(_, before)| *before)
+}
+
 fn escape(text: &str, mut prev: Option<char>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        let boundary = !prev.is_some_and(char::is_alphanumeric);
-        let start = LINK_STARTS.iter().find(|(start, _)| {
-            boundary
-                && rest
-                    .get(..start.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(start))
-        });
-        if let Some((_, before)) = start
-            && let Some((head, tail)) = rest.split_at_checked(*before)
+        if let Some(before) = joiner_at(rest, prev)
+            && let Some((head, tail)) = rest.split_at_checked(before)
         {
             out.push_str(head);
             out.push(JOINER);
@@ -893,7 +908,34 @@ mod tests {
             assert!(quoted.contains(raw), "{raw} is not as written in {quoted}");
         }
         assert!(quoted.contains("After &#91;z&#93;."), "{quoted}");
-        assert_eq!(render(quoted), note);
+        assert!(quoted.contains("> ```text\n> let a"), "{quoted}");
+        assert!(quoted.contains("> ~~~text\n> ``` <d>"), "{quoted}");
+        let as_text = note
+            .replacen("```rust", "```text", 1)
+            .replacen("~~~", "~~~text", 1);
+        assert_eq!(render(quoted), as_text);
+    }
+
+    #[test]
+    fn every_kept_fence_renders_as_text_whatever_its_info_string() {
+        for opener in [
+            "```mermaid",
+            "``` mermaid",
+            "```   MerMaid",
+            "~~~\tmermaid",
+            "```geojson",
+            "~~~ math x",
+            "````stl",
+        ] {
+            let body = draft_body(&format!("{opener}\ngraph TD\n{}", &opener[..3]));
+            let quoted = body.split_once("\n\n").unwrap().1;
+            let first = quoted.split('\n').next().unwrap();
+            let fence = opener
+                .chars()
+                .take_while(|c| matches!(c, '`' | '~'))
+                .count();
+            assert_eq!(first, format!("> {}text", &opener[..fence]), "{opener:?}");
+        }
     }
 
     #[test]
@@ -978,10 +1020,11 @@ mod tests {
     }
 
     #[test]
-    fn link_starts_take_a_joiner_only_at_a_word_boundary() {
-        let body = draft_body("high-level, xwww.y, (https://example.com) and gh-4");
+    fn only_www_keeps_its_word_boundary_rule() {
+        let body = draft_body("high-level, xwww.y, (https://example.com), xhttps://a and gh-4");
         assert!(body.contains("high-level, xwww.y, "), "{body}");
         assert!(body.contains("(https\u{200D}://"), "{body}");
+        assert!(body.contains("xhttps\u{200D}://"), "{body}");
         assert!(body.contains("gh-\u{200D}4"), "{body}");
     }
 
@@ -1002,6 +1045,11 @@ mod tests {
             "mailto:a@example.com",
             "xmpp:a@example.com",
             "a@example.com",
+            "1https://example.com",
+            "\u{e9}https://example.com",
+            "\u{e9}GH-5",
+            "1www.x.com",
+            "\u{e9}www.x.com",
         ];
         let note = format!("{} &lt; \\[x\\] &amp;", live.join(" and "));
         let body = draft_body(&note);
