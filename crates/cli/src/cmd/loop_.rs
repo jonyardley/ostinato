@@ -75,7 +75,7 @@ const REPO_VARS: [&str; 4] = [
 ];
 
 // One answer, so the text checked is the text briefed.
-const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } } } } }";
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } } } }";
 
 /// Runs `osti loop`.
 pub fn run(args: &LoopArgs) -> CmdResult {
@@ -1343,17 +1343,25 @@ fn issue_facts(json: &str) -> Result<(String, String, IssueFacts), String> {
         Some(Value::Null) => None,
         _ => Some(text(issue, "/lastEditedAt")?),
     };
-    let edits = nodes("/userContentEdits/nodes")?;
-    let total = issue
-        .pointer("/userContentEdits/totalCount")
-        .and_then(Value::as_u64)
-        .ok_or("GitHub's answer has no /userContentEdits/totalCount")?;
-    if u64::try_from(edits.len()).map_err(|err| err.to_string())? < total {
-        return Err(format!(
-            "GitHub gave {} of the issue's {total} edits; the rest cannot be checked",
-            edits.len()
-        ));
-    }
+    let whole = |path: &str, what: &str| -> Result<&Vec<Value>, String> {
+        let list = nodes(&format!("{path}/nodes"))?;
+        let total = issue
+            .pointer(&format!("{path}/totalCount"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("GitHub's answer has no {path}/totalCount"))?;
+        if u64::try_from(list.len()).map_err(|err| err.to_string())? < total {
+            return Err(format!(
+                "GitHub gave {} of the issue's {total} {what}; the rest cannot be checked",
+                list.len()
+            ));
+        }
+        Ok(list)
+    };
+    let edits = whole("/userContentEdits", "edits")?;
+    let (renames, labelled): (Vec<&Value>, Vec<&Value>) =
+        whole("/timelineItems", "label and title events")?
+            .iter()
+            .partition(|n| n.pointer("/currentTitle").is_some_and(|t| !t.is_null()));
     let facts = IssueFacts {
         open: text(issue, "/state")? == "OPEN",
         written: act(issue, "/author/login")?,
@@ -1371,8 +1379,12 @@ fn issue_facts(json: &str) -> Result<(String, String, IssueFacts), String> {
             .iter()
             .map(|n| text(n, "/name"))
             .collect::<Result<_, _>>()?,
-        labelled: nodes("/timelineItems/nodes")?
-            .iter()
+        renamed: renames
+            .into_iter()
+            .map(|n| act(n, "/actor/login"))
+            .collect::<Result<_, String>>()?,
+        labelled: labelled
+            .into_iter()
             .map(|n| Labelled {
                 label: maybe(n, "/label/name"),
                 by: maybe(n, "/actor/login"),

@@ -21,6 +21,7 @@ pub struct IssueFacts {
     pub written: Act,
     pub edited_at: Option<String>,
     pub edits: Vec<Act>,
+    pub renamed: Vec<Act>,
     pub labels: Vec<String>,
     pub labelled: Vec<Labelled>,
 }
@@ -76,7 +77,10 @@ pub fn check(facts: &IssueFacts, owner: &str, agent: &str, ready: &str) -> Resul
         }
     }
     let mut latest = time(&facts.written.at)?;
-    for text in std::iter::once(&facts.written).chain(&facts.edits) {
+    for text in std::iter::once(&facts.written)
+        .chain(&facts.edits)
+        .chain(&facts.renamed)
+    {
         match text.by.as_deref() {
             Some(by) if same(by, owner) || same(by, agent) => {}
             other => {
@@ -137,6 +141,7 @@ mod tests {
             written: act(author, "09:00"),
             edited_at: edits.iter().map(|e| e.at.clone()).max(),
             edits: edits.to_vec(),
+            renamed: Vec::new(),
             labels: vec!["bug".to_owned(), "Ready".to_owned()],
             labelled: labels
                 .iter()
@@ -255,6 +260,44 @@ mod tests {
         ];
         for (f, why) in cases {
             assert_eq!(checked(&f), Err(why), "{f:?}");
+        }
+    }
+
+    fn renamed(by: &str, at: &str) -> IssueFacts {
+        let mut f = facts("owner", &[], &[("owner", "12:00")]);
+        f.renamed.push(act(by, at));
+        f
+    }
+
+    #[test]
+    fn a_title_renamed_by_a_stranger_is_refused() {
+        assert_eq!(
+            checked(&renamed("outsider", "10:00")),
+            Err(Untrusted::WrittenBy("outsider".into()))
+        );
+        assert_eq!(
+            checked(&renamed("", "10:00")),
+            Err(Untrusted::WrittenBy(
+                "an account GitHub no longer names".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_rename_after_the_label_is_refused() {
+        for (by, at) in [("owner", "13:00"), ("owner", "12:00"), ("agent", "13:00")] {
+            assert_eq!(
+                checked(&renamed(by, at)),
+                Err(Untrusted::EditedAfterLabel("ready".into())),
+                "{by} at {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rename_by_the_owner_or_agent_before_the_label_is_trusted() {
+        for by in ["owner", "Agent"] {
+            assert_eq!(checked(&renamed(by, "11:00")), Ok(()), "{by}");
         }
     }
 }

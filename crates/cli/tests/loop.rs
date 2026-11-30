@@ -168,7 +168,7 @@ fn answer(body: &str, editor: &str, edited: &str, labeller: &str) -> serde_json:
             "editor": { "login": editor },
         }] },
         "labels": { "nodes": [ready] },
-        "timelineItems": { "nodes": [{
+        "timelineItems": { "totalCount": 1, "nodes": [{
             "createdAt": "2026-11-27T12:00:00Z",
             "actor": { "login": labeller },
             "label": ready,
@@ -699,7 +699,7 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
         "issue(number: $number) { body state createdAt lastEditedAt author { login } ",
         "userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } }",
         "labels(first: 100) { nodes { name } }",
-        "timelineItems(itemTypes: [LABELED_EVENT], last: 100) { nodes { ... on LabeledEvent { createdAt actor { login } label { name } } } }",
+        "timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } }",
     ] {
         assert!(query.contains(field), "{field} missing from {query}");
     }
@@ -1162,6 +1162,8 @@ fn loop_issue_skips_other_labels_events_but_not_a_bad_ready_event() -> TestResul
         serde_json::json!({ "createdAt": "soon", "actor": null, "label": { "name": "bug" } }),
     );
     list.push(serde_json::json!({ "createdAt": null, "actor": null, "label": null }));
+    let count = list.len();
+    other["data"]["repository"]["issue"]["timelineItems"]["totalCount"] = count.into();
     let world = world(
         "other-label",
         &Fakes {
@@ -1178,6 +1180,50 @@ fn loop_issue_skips_other_labels_events_but_not_a_bad_ready_event() -> TestResul
         "bad-ready-event",
         &bad,
         "GitHub gave \"soon\", which is not a time",
+    )
+}
+
+fn renamed(by: &str, at: &str) -> Result<serde_json::Value, Box<dyn Error>> {
+    let mut answer = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    let timeline = answer
+        .pointer_mut("/data/repository/issue/timelineItems")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("no timeline")?;
+    timeline
+        .get_mut("nodes")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("no timeline events")?
+        .push(serde_json::json!({
+            "createdAt": format!("2026-11-27T{at}:00Z"),
+            "actor": { "login": by },
+            "currentTitle": "Add the other thing",
+        }));
+    timeline.insert("totalCount".to_owned(), 2.into());
+    Ok(answer)
+}
+
+#[test]
+fn loop_issue_refuses_a_title_renamed_by_an_outsider_or_after_the_label() -> TestResult {
+    refused_issue(
+        "outsider-rename",
+        &renamed("outsider", "10:00")?,
+        "written or edited by outsider",
+    )?;
+    refused_issue(
+        "late-rename",
+        &renamed("jonyardley", "13:00")?,
+        "edited after the ready-to-build label",
+    )
+}
+
+#[test]
+fn loop_issue_refuses_a_timeline_it_only_half_saw() -> TestResult {
+    let mut unseen = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    unseen["data"]["repository"]["issue"]["timelineItems"]["totalCount"] = 101.into();
+    refused_issue(
+        "unseen-events",
+        &unseen,
+        "GitHub gave 1 of the issue's 101 label and title events",
     )
 }
 
