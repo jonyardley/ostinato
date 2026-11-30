@@ -43,36 +43,315 @@ pub fn draft_title(issue: u64, issue_title: &str) -> String {
     unclose(&title)
 }
 
-/// The draft's body: the builder's hand-over note inside a code fence
-/// longer than any backtick run in it, so its mentions, HTML and Markdown
-/// show as written and notify no one, with every closing keyword
-/// neutralised, since closing the issue is the owner's call. A note that
-/// would take the body past [`BODY_LIMIT`] is cut, and a line says so.
+/// The draft's body: the builder's hand-over note quoted line by line, so
+/// GitHub wraps it and shows its headings and bullets. Its mentions,
+/// links, issue references and HTML are defused so none notifies, links or
+/// renders, and every closing keyword is neutralised, since closing the
+/// issue is the owner's call. A note that would take the body past
+/// [`BODY_LIMIT`] is cut, and a line outside the quote says so.
 #[must_use]
 pub fn draft_body(note: &str) -> String {
-    const HEAD: &str = "The builder's hand-over note, shown as written:\n\n";
-    let note = unclose(note);
     let total = note.chars().count();
-    let mut keep = total;
-    loop {
-        let kept: String = note.chars().take(keep).collect();
-        let fence = "`".repeat(longest_backtick_run(&kept).max(2) + 1);
-        let cut_line = if keep < total {
-            format!("\n\nThe note was cut to {keep} of its {total} characters.")
+    let whole = body_keeping(note, total, total);
+    if whole.chars().count() <= BODY_LIMIT {
+        return whole;
+    }
+    let mut fits = (0, body_keeping(note, 0, total));
+    let mut too_long = total;
+    while too_long - fits.0 > 1 {
+        let keep = fits.0 + (too_long - fits.0) / 2;
+        let body = body_keeping(note, keep, total);
+        if body.chars().count() <= BODY_LIMIT {
+            fits = (keep, body);
         } else {
-            String::new()
-        };
-        let body = format!("{HEAD}{fence}text\n{kept}\n{fence}{cut_line}");
-        let length = body.chars().count();
-        if length <= BODY_LIMIT || keep == 0 {
-            return body;
+            too_long = keep;
         }
-        keep = keep.saturating_sub(length - BODY_LIMIT).min(keep - 1);
+    }
+    fits.1
+}
+
+fn body_keeping(note: &str, keep: usize, total: usize) -> String {
+    const HEAD: &str = "The builder's hand-over note, with links and mentions turned off:\n\n";
+    let kept: String = note.chars().take(keep).collect();
+    let kept = kept.replace("\r\n", "\n").replace('\r', "\n");
+    let quoted = quote(&defuse(&unclose(&kept)));
+    let cut_line = if keep < total {
+        format!("\n\nThe note was cut to {keep} of its {total} characters.")
+    } else {
+        String::new()
+    };
+    format!("{HEAD}{quoted}{cut_line}")
+}
+
+fn quote(text: &str) -> String {
+    text.split('\n')
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// cmark-gfm finds a scheme by stepping back over ASCII letters only, so a digit or
+// any other character before it does not stop the link (extensions/autolink.c).
+const LINK_STARTS: [(&str, usize); 6] = [
+    ("https:", 5),
+    ("http:", 4),
+    ("ftp:", 3),
+    ("mailto:", 6),
+    ("xmpp:", 4),
+    ("gh-", 3),
+];
+
+const ENTITY_CHARS: [char; 6] = ['&', '<', '>', '[', ']', '\\'];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Text,
+    Code,
+    Fence(usize),
+}
+
+/// Leaves the note's code as written, since nothing links or renders in
+/// code, and defuses the rest with [`escape`]. Code is only trusted where
+/// GitHub is sure to read it as code; anywhere the reading is in doubt the
+/// text is escaped, which is always safe. An `@` in code still takes a
+/// joiner, because an agent's trigger reads the raw text. A backslash
+/// before an entity would show the entity as text (the Markdown spec,
+/// `CommonMark` 0.31, section 2.4), so [`escape`] writes such a backslash
+/// as an entity too.
+fn defuse(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let kinds = kinds(&lines);
+    let prose = |at: usize| {
+        kinds.get(at) == Some(&Line::Text) && lines.get(at).is_some_and(|line| !is_blank(line))
+    };
+    let mut spans = Vec::with_capacity(lines.len());
+    let mut at = 0;
+    while at < lines.len() {
+        let end = (at..lines.len())
+            .find(|&next| !prose(next))
+            .unwrap_or(lines.len());
+        if end == at {
+            spans.push(false);
+            at += 1;
+            continue;
+        }
+        // Spans can cross lines (CommonMark 0.31, 6.1), so each line must pair its own.
+        let paired = lines
+            .get(at..end)
+            .is_some_and(|run| run.iter().all(|line| code_spans(line).is_some()));
+        spans.extend(std::iter::repeat_n(paired, end - at));
+        at = end;
+    }
+    lines
+        .iter()
+        .zip(kinds)
+        .zip(spans)
+        .map(|((line, kind), spans)| match kind {
+            Line::Code => code(line),
+            Line::Fence(run) => {
+                let fence = line.get(..run).unwrap_or(line);
+                format!("{fence}text")
+            }
+            Line::Text => text_line(line, spans),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// An indented fence line's meaning depends on its container (CommonMark 0.31, 4.5).
+fn kinds(lines: &[&str]) -> Vec<Line> {
+    let mut kinds = Vec::with_capacity(lines.len());
+    let mut fence: Option<(char, usize)> = None;
+    let mut unsure = false;
+    let mut nested = false;
+    let mut indented_may_start = true;
+    for line in lines {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        let mut indented = false;
+        let kind = if unsure {
+            Line::Text
+        } else if let Some((c, len)) = fence {
+            if closes(line, c, len) {
+                fence = None;
+            } else if closes(trimmed, c, len) {
+                unsure = true;
+            }
+            if unsure { Line::Text } else { Line::Code }
+        } else if let Some((c, len)) = opens(line) {
+            fence = Some((c, len));
+            Line::Fence(len)
+        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            unsure = true;
+            Line::Text
+        } else if !nested && indented_may_start && line.starts_with("    ") && !is_blank(line) {
+            indented = true;
+            Line::Code
+        } else {
+            nested |= trimmed.starts_with(['>', '-', '+', '*'])
+                || trimmed.starts_with(|c: char| c.is_ascii_digit());
+            Line::Text
+        };
+        indented_may_start = is_blank(line) || indented;
+        kinds.push(kind);
+    }
+    kinds
+}
+
+fn opens(line: &str) -> Option<(char, usize)> {
+    let c = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = line.len() - line.trim_start_matches(c).len();
+    let info = line.get(run..).unwrap_or_default();
+    (run >= 3 && !(c == '`' && info.contains('`'))).then_some((c, run))
+}
+
+fn closes(line: &str, c: char, len: usize) -> bool {
+    let run = line.len() - line.trim_start_matches(c).len();
+    run >= len
+        && line
+            .get(run..)
+            .is_some_and(|rest| rest.trim_matches([' ', '\t']).is_empty())
+}
+
+fn is_blank(line: &str) -> bool {
+    line.trim_matches([' ', '\t']).is_empty()
+}
+
+fn code(text: &str) -> String {
+    text.replace('@', &format!("@{JOINER}"))
+}
+
+// A `|` splits a table cell even inside a code span (GFM 0.29, 4.10).
+fn code_spans(line: &str) -> Option<Vec<(usize, usize)>> {
+    if line.contains("\\`") {
+        return None;
+    }
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while let Some(found) = line.get(at..)?.find('`') {
+        let start = at + found;
+        let run = backticks(line.get(start..)?);
+        let mut look = start + run;
+        let end = loop {
+            let close = look + line.get(look..)?.find('`')?;
+            let len = backticks(line.get(close..)?);
+            if len == run {
+                break close + len;
+            }
+            look = close + len;
+        };
+        if line.get(start..end)?.contains('|') {
+            return None;
+        }
+        spans.push((start, end));
+        at = end;
+    }
+    Some(spans)
+}
+
+fn backticks(text: &str) -> usize {
+    text.len() - text.trim_start_matches('`').len()
+}
+
+// A task box cannot link: with every other `[` escaped, no reference can be defined.
+fn text_line(line: &str, spans: bool) -> String {
+    let lead = line.len() - line.trim_start_matches([' ', '\t', '>']).len();
+    let (lead, rest) = line.split_at_checked(lead).unwrap_or(("", line));
+    let (lead_box, rest) = rest.split_at_checked(task_box(rest)).unwrap_or(("", rest));
+    let mut out = format!("{lead}{lead_box}");
+    let mut prev = out.chars().last();
+    let mut done = 0;
+    let found = if spans { code_spans(rest) } else { None };
+    for (start, end) in found.unwrap_or_default() {
+        let before = rest.get(done..start).unwrap_or_default();
+        let span = rest.get(start..end).unwrap_or_default();
+        out.push_str(&escape(before, prev));
+        out.push_str(&code(span));
+        prev = Some('`');
+        done = end;
+    }
+    out.push_str(&escape(rest.get(done..).unwrap_or_default(), prev));
+    out
+}
+
+fn task_box(text: &str) -> usize {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let marker = if text.starts_with(['-', '+', '*']) {
+        1
+    } else if (1..=9).contains(&digits)
+        && text
+            .get(digits..)
+            .is_some_and(|rest| rest.starts_with(['.', ')']))
+    {
+        digits + 1
+    } else {
+        return 0;
+    };
+    let after = text.get(marker..).unwrap_or_default();
+    let gap = after.len() - after.trim_start_matches([' ', '\t']).len();
+    let tail = after.get(gap..).unwrap_or_default();
+    let ticked = ["[ ]", "[x]", "[X]"].iter().any(|task| {
+        tail.strip_prefix(task)
+            .is_some_and(|rest| rest.starts_with([' ', '\t']))
+    });
+    if gap > 0 && ticked {
+        marker + gap + 3
+    } else {
+        0
     }
 }
 
-fn longest_backtick_run(text: &str) -> usize {
-    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+fn starts_with_ignoring_case(text: &str, start: &str) -> bool {
+    text.get(..start.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(start))
+}
+
+// GitHub links a bare www. only at a word boundary (GFM 0.29, 6.9).
+fn joiner_at(rest: &str, prev: Option<char>) -> Option<usize> {
+    if starts_with_ignoring_case(rest, "www.") {
+        return (!prev.is_some_and(|c| c.is_ascii_alphabetic())).then_some(3);
+    }
+    LINK_STARTS
+        .iter()
+        .find(|(start, _)| {
+            starts_with_ignoring_case(rest, start)
+                && (*start != "gh-"
+                    || rest
+                        .get(start.len()..)
+                        .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit())))
+        })
+        .map(|(_, before)| *before)
+}
+
+fn escape(text: &str, mut prev: Option<char>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if let Some(before) = joiner_at(rest, prev)
+            && let Some((head, tail)) = rest.split_at_checked(before)
+        {
+            out.push_str(head);
+            out.push(JOINER);
+            prev = head.chars().last();
+            rest = tail;
+            continue;
+        }
+        let next = rest.get(c.len_utf8()..).unwrap_or_default();
+        match c {
+            '\\' if next.starts_with(ENTITY_CHARS) => out.push_str("&#92;"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            _ => out.push(c),
+        }
+        rest = next;
+        prev = Some(c);
+        if c == '@' || (c == '#' && rest.starts_with(|next: char| next.is_ascii_digit())) {
+            out.push(JOINER);
+        }
+    }
+    out
 }
 
 /// Puts a zero-width joiner after the first letter of every closing
@@ -491,30 +770,360 @@ mod tests {
     }
 
     #[test]
-    fn the_note_sits_in_a_fence_longer_than_any_backtick_run_in_it() {
-        let note = "Done @claude, cc @someone.\n<!-- hidden -->\n````\n# Heading\n``` not a close\nFixes #7";
+    fn the_note_is_quoted_line_by_line_so_it_wraps() {
+        let note = "# Heading\n\n- a bullet\nplain words";
         let body = draft_body(note);
-        let fence = "`````";
-        assert!(body.starts_with("The builder's hand-over note, shown as written:\n\n`````text\n"));
-        assert!(body.ends_with(&format!("\n{fence}")));
-        assert!(!holds_a_keyword(&body));
-        let inside = body
-            .strip_suffix(&format!("\n{fence}"))
-            .and_then(|rest| rest.split_once("`````text\n"))
-            .map(|(_, inside)| inside)
-            .unwrap();
-        assert_eq!(inside.replace(JOINER, ""), note);
-        assert!(draft_body("no backticks").contains("\n```text\n"));
+        let (_, quoted) = body.split_once("\n\n").unwrap();
+        let lines: Vec<&str> = quoted.split('\n').collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|line| line.starts_with("> ")));
+        assert_eq!(lines[1], "> ");
+        let unquoted: Vec<&str> = lines.iter().map(|line| &line[2..]).collect();
+        assert_eq!(unquoted.join("\n").replace(JOINER, ""), note);
+    }
+
+    fn decode(text: &str) -> String {
+        text.replace(JOINER, "")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&#91;", "[")
+            .replace("&#93;", "]")
+            .replace("&#92;", "\\")
+            .replace("&amp;", "&")
+    }
+
+    // Entities and escapes decode outside code only (CommonMark 0.31, 2.4, 2.5, 6.1).
+    fn render(quoted: &str) -> String {
+        let mut fence: Option<String> = None;
+        let mut indented_ok = true;
+        let mut lines = Vec::new();
+        for line in quoted.split('\n') {
+            let line = line.strip_prefix("> ").unwrap();
+            let shown = if let Some(open) = &fence {
+                let end = line.trim_end();
+                let c = open.chars().next().unwrap();
+                if end.starts_with(open.as_str()) && end.trim_start_matches(c).is_empty() {
+                    fence = None;
+                }
+                line.to_owned()
+            } else if line.starts_with("```") || line.starts_with("~~~") {
+                let c = line.chars().next().unwrap();
+                let run = line.len() - line.trim_start_matches(c).len();
+                fence = Some(line[..run].to_owned());
+                format!("{}{}", &line[..run], render_inline(&line[run..]))
+            } else if indented_ok && line.starts_with("    ") {
+                line.to_owned()
+            } else {
+                render_inline(line)
+            };
+            indented_ok = line.trim().is_empty() || (indented_ok && line.starts_with("    "));
+            lines.push(shown);
+        }
+        lines.join("\n").replace(JOINER, "")
+    }
+
+    fn render_inline(text: &str) -> String {
+        let entities = [
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&#91;", '['),
+            ("&#93;", ']'),
+            ("&#92;", '\\'),
+            ("&amp;", '&'),
+        ];
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            if c == '`' {
+                let run = rest.len() - rest.trim_start_matches('`').len();
+                let after = &rest[run..];
+                let mut at = 0;
+                let close = loop {
+                    let Some(found) = after[at..].find('`') else {
+                        break None;
+                    };
+                    let start = at + found;
+                    let len = after[start..].len() - after[start..].trim_start_matches('`').len();
+                    if len == run {
+                        break Some(start);
+                    }
+                    at = start + len;
+                };
+                let shown = close.map_or(run, |close| run + close + run);
+                out.push_str(&rest[..shown]);
+                rest = &rest[shown..];
+                continue;
+            }
+            rest = &rest[c.len_utf8()..];
+            if c == '\\'
+                && let Some(next) = rest.chars().next()
+                && next.is_ascii_punctuation()
+            {
+                out.push(next);
+                rest = &rest[1..];
+                continue;
+            }
+            if c == '&'
+                && let Some((entity, shown)) = entities
+                    .iter()
+                    .find(|(entity, _)| rest.starts_with(&entity[1..]))
+            {
+                out.push(*shown);
+                rest = &rest[entity.len() - 1..];
+                continue;
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    const PAYLOAD: &str = "<img src=x onerror=y> [a](https://example.com)";
+
+    #[test]
+    fn code_spans_and_blocks_show_as_written() {
+        let note = "Use `Vec<String>` and ``a ` b``, not `&amp;`.\n\
+                    Run `git log gh-1 https://example.com/a`.\n\
+                    \n\
+                    ```rust\n\
+                    let a = &b[0] <c> https://example.com;\n\
+                    ```\n\
+                    ~~~\n\
+                    ``` <d>\n\
+                    ~~~\n\
+                    \n\
+                    \x20   indented <x> & [y] www.example.com\n\
+                    \n\
+                    After [z].";
+        let body = draft_body(note);
+        let quoted = body.split_once("\n\n").unwrap().1;
+        for raw in [
+            "`Vec<String>`",
+            "``a ` b``",
+            "`&amp;`",
+            "`git log gh-1 https://example.com/a`",
+            "> let a = &b[0] <c> https://example.com;",
+            "> ``` <d>",
+            ">     indented <x> & [y] www.example.com",
+        ] {
+            assert!(quoted.contains(raw), "{raw} is not as written in {quoted}");
+        }
+        assert!(quoted.contains("After &#91;z&#93;."), "{quoted}");
+        assert!(quoted.contains("> ```text\n> let a"), "{quoted}");
+        assert!(quoted.contains("> ~~~text\n> ``` <d>"), "{quoted}");
+        let as_text = note
+            .replacen("```rust", "```text", 1)
+            .replacen("~~~", "~~~text", 1);
+        assert_eq!(render(quoted), as_text);
     }
 
     #[test]
-    fn a_long_note_is_cut_with_a_line_saying_so_and_its_fence_closed() {
-        let body = draft_body(&"a".repeat(70_000));
+    fn every_kept_fence_renders_as_text_whatever_its_info_string() {
+        for opener in [
+            "```mermaid",
+            "``` mermaid",
+            "```   MerMaid",
+            "~~~\tmermaid",
+            "```geojson",
+            "~~~ math x",
+            "````stl",
+        ] {
+            let body = draft_body(&format!("{opener}\ngraph TD\n{}", &opener[..3]));
+            let quoted = body.split_once("\n\n").unwrap().1;
+            let first = quoted.split('\n').next().unwrap();
+            let fence = opener
+                .chars()
+                .take_while(|c| matches!(c, '`' | '~'))
+                .count();
+            assert_eq!(first, format!("> {}text", &opener[..fence]), "{opener:?}");
+        }
+    }
+
+    #[test]
+    fn the_note_cannot_break_out_of_code_to_reach_live_text() {
+        for note in [
+            "```\ncode\n  ```\nP",
+            "```\ncode\n\t```\nP",
+            "```\ncode\n   ```   \nP",
+            " ```\ncode\n```\nP",
+            "\t```\ncode\n```\nP",
+            "````\n```\n````\nP",
+            "~~~\n```\n~~~\nP",
+            "```js `x`\nP\n```",
+            "- ```\n  code\nP",
+            "- ```\n  code\n  ```\nP",
+            "> ```\n> P",
+            "> ```\nP",
+            "``a` P",
+            "`a`` P",
+            "``a` P `",
+            "x `\n`P`",
+            "> x `\n`P`",
+            "- x `\n- `P`",
+            "\\`P`",
+            "\\\\`P`",
+            "| a | b |\n| - | - |\n| `x|` `P` |",
+            "para\n    P",
+            "- a\n\n    P",
+            "> a\n\n    P",
+            "</code>P",
+            "`a` </code>P",
+            "`a`\n</code>P",
+        ] {
+            let note = note.replace('P', PAYLOAD);
+            let body = draft_body(&note);
+            assert!(!body.contains("<img"), "{note:?} broke out: {body}");
+            assert!(!body.contains("[a]"), "{note:?} broke out: {body}");
+            assert!(!body.contains("</code>"), "{note:?} broke out: {body}");
+        }
+    }
+
+    #[test]
+    fn an_unclosed_fence_ends_with_the_quote_and_the_cut_line_stays_outside() {
+        let body = draft_body(&format!("```\n{}", "<b>\n".repeat(20_000)));
+        let (quoted, cut) = body.rsplit_once("\n\n").unwrap();
+        assert!(cut.starts_with("The note was cut"), "{cut}");
+        assert!(quoted.lines().skip(2).all(|line| line.starts_with("> ")));
         assert!(body.chars().count() <= BODY_LIMIT);
-        assert!(body.contains("\n```\n\nThe note was cut to "));
-        assert!(body.ends_with(" of its 70000 characters."));
-        let ticks = draft_body(&"`".repeat(70_000));
-        assert!(ticks.chars().count() <= BODY_LIMIT);
+    }
+
+    #[test]
+    fn task_lists_and_the_notes_own_quotes_render() {
+        let note = "- [ ] todo\n\
+                    - [x] done\n\
+                    * [X] also\n\
+                    1. [ ] numbered\n\
+                    > quoted\n\
+                    > > nested\n\
+                    - [x](https://example.com)\n\
+                    - [x]: https://example.com\n\
+                    [ ] not a list\n\
+                    a > b";
+        let body = draft_body(note);
+        let quoted = body.split_once("\n\n").unwrap().1;
+        let lines: Vec<&str> = quoted.split('\n').collect();
+        assert_eq!(
+            lines[..6],
+            [
+                "> - [ ] todo",
+                "> - [x] done",
+                "> * [X] also",
+                "> 1. [ ] numbered",
+                "> > quoted",
+                "> > > nested",
+            ]
+        );
+        assert!(!quoted.contains("[x]("), "{quoted}");
+        assert!(!quoted.contains("[x]:"), "{quoted}");
+        assert!(quoted.contains("> &#91; &#93; not a list"), "{quoted}");
+        assert!(quoted.contains("> a &gt; b"), "{quoted}");
+        assert_eq!(render(quoted), note);
+    }
+
+    #[test]
+    fn only_www_keeps_its_word_boundary_rule() {
+        let body = draft_body("high-level, xwww.y, (https://example.com), xhttps://a and gh-4");
+        assert!(body.contains("high-level, xwww.y, "), "{body}");
+        assert!(body.contains("(https\u{200D}://"), "{body}");
+        assert!(body.contains("xhttps\u{200D}://"), "{body}");
+        assert!(body.contains("gh-\u{200D}4"), "{body}");
+    }
+
+    #[test]
+    fn mentions_links_references_and_html_are_defused() {
+        let live = [
+            "@claude",
+            "https://example.com",
+            "http://example.com",
+            "www.example.com",
+            "[a](https://example.com)",
+            "#12",
+            "o/r#3",
+            "GH-4",
+            "<img src=x onerror=y>",
+            "ftp://example.com",
+            "FTP://example.com",
+            "mailto:a@example.com",
+            "xmpp:a@example.com",
+            "a@example.com",
+            "1https://example.com",
+            "\u{e9}https://example.com",
+            "\u{e9}GH-5",
+            "1www.x.com",
+            "\u{e9}www.x.com",
+        ];
+        let note = format!("{} &lt; \\[x\\] &amp;", live.join(" and "));
+        let body = draft_body(&note);
+        for text in live {
+            assert!(!body.contains(text), "{text} is live in {body}");
+        }
+        let inside = body
+            .strip_prefix("The builder's hand-over note, with links and mentions turned off:\n\n> ")
+            .unwrap();
+        assert!(!inside.contains(['<', '>', '[', ']']), "{inside}");
+        assert_eq!(decode(inside), note);
+    }
+
+    #[test]
+    fn a_backslash_before_an_escaped_character_shows_as_written() {
+        let note = "\\[x\\] \\<b\\> \\&amp; \\\\[y] a\\b \\";
+        let body = draft_body(note);
+        let quoted = body.split_once("\n\n").unwrap().1;
+        assert_eq!(render(quoted), note, "{quoted}");
+        assert_eq!(decode(&quoted[2..]), note);
+    }
+
+    #[test]
+    fn no_line_ending_or_fence_can_end_the_quote() {
+        let note = "one\r\ntwo\rthree\n```\n~~~~\n````````\n\nfour\r\r";
+        let body = draft_body(note);
+        assert!(!body.contains('\r'));
+        let (_, quoted) = body.split_once("\n\n").unwrap();
+        assert!(
+            quoted.split('\n').all(|line| line.starts_with("> ")),
+            "{quoted}"
+        );
+        assert_eq!(quoted.split('\n').count(), 10);
+    }
+
+    #[test]
+    fn the_comment_opens_with_a_line_saying_links_and_mentions_are_off() {
+        let body = draft_body("Done.");
+        assert!(body.starts_with(
+            "The builder's hand-over note, with links and mentions turned off:\n\n> "
+        ));
+        assert!(draft_body("").starts_with(
+            "The builder's hand-over note, with links and mentions turned off:\n\n> "
+        ));
+    }
+
+    #[test]
+    fn closing_keywords_in_the_note_are_still_neutralised() {
+        let body = draft_body("Fixes #7");
+        assert!(!holds_a_keyword(&body));
+        assert!(holds_a_keyword("Fixes #7"));
+    }
+
+    #[test]
+    fn a_long_note_is_cut_with_a_line_saying_so_and_stays_within_the_limit() {
+        for (note, total) in [
+            ("a".repeat(70_000), 70_000),
+            ("`".repeat(70_000), 70_000),
+            ("a\n".repeat(30_000), 60_000),
+            ("&".repeat(20_000), 20_000),
+        ] {
+            let body = draft_body(&note);
+            let length = body.chars().count();
+            assert!(length <= BODY_LIMIT, "{total}");
+            assert!(length > BODY_LIMIT - 100, "{total} filled {length}");
+            assert!(body.contains("\n\nThe note was cut to "));
+            assert!(body.ends_with(&format!(" of its {total} characters.")));
+            let last = body.lines().last().unwrap();
+            assert!(last.starts_with("The note was cut"));
+            let before = body.rsplit_once("\n\nThe note was cut").unwrap().0;
+            assert!(before.lines().skip(2).all(|line| line.starts_with("> ")));
+        }
+        let crlf = draft_body(&"a\r\n".repeat(30_000));
+        assert!(crlf.ends_with(" of its 90000 characters."), "{crlf}");
         let short = draft_body("short");
         assert!(!short.contains("was cut"));
     }
