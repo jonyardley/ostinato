@@ -64,9 +64,9 @@ const BASE: &str = "main";
 
 const CLAUDE_VAR: &str = "OSTINATO_CLAUDE";
 
-/// The variables that aim git at another repository or index. The project
-/// file's reads in crates/project do not clear them, so `osti loop`
-/// refuses to start while one is set.
+/// osti clears every `GIT_` variable on its git calls, so these would be
+/// ignored; refusing says osti is not reading the repository the shell aims
+/// at, usually because a git hook or another repository's tooling started it.
 const REPO_VARS: [&str; 4] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
