@@ -163,3 +163,4 @@ in merge order and reruns cargo (`cargo check` or `cargo update -w`) to
 write it again, rather than merging the conflict by hand. Every cargo step
 in `just check` runs with `--locked`, so a Cargo.lock that does not match
 the manifests fails the check.
+
