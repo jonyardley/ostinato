@@ -132,6 +132,10 @@ fn repo(name: &str, files: &[(&str, String)]) -> Result<PathBuf, Box<dyn Error>>
 }
 
 fn osti(dir: &Path, args: &[&str]) -> Result<Output, Box<dyn Error>> {
+    osti_with(dir, args, &[])
+}
+
+fn osti_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Output, Box<dyn Error>> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_osti"));
     command
         .args(["project", "check"])
@@ -141,6 +145,7 @@ fn osti(dir: &Path, args: &[&str]) -> Result<Output, Box<dyn Error>> {
         .env_remove("OSTINATO_RUN")
         .stdin(Stdio::null());
     clear_git_vars(&mut command);
+    command.envs(env.iter().copied());
     Ok(command.output()?)
 }
 
@@ -574,6 +579,50 @@ fn runs_from_a_subfolder() -> TestResult {
         );
     }
     let out = osti(&dir.join("ostinato"), &["--working-tree"])?;
+    assert_eq!(
+        String::from_utf8(out.stdout)?,
+        "ostinato/ is valid, read from the working tree.\n"
+    );
+    Ok(())
+}
+
+const BAD_GIT_VARS: &[(&str, &str)] = &[
+    ("GIT_OBJECT_DIRECTORY", "/nonexistent"),
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "core.abbrev"),
+    ("GIT_CONFIG_VALUE_0", "bogus"),
+];
+
+#[test]
+fn a_bad_git_object_directory_and_config_do_not_reach_project_check() -> TestResult {
+    let dir = repo("bad-git-vars", &valid())?;
+    let out = osti_with(&dir, &[], BAD_GIT_VARS)?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8(out.stderr)?
+    );
+    let commit = rev_parse(&dir, &["--short", "refs/remotes/origin/main"])?;
+    assert_eq!(
+        String::from_utf8(out.stdout)?,
+        format!(
+            "ostinato/ is valid, read from origin/main at {commit} (local copy, not fetched).\n"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn the_working_tree_check_ignores_bad_git_variables_too() -> TestResult {
+    let dir = repo("bad-git-vars-tree", &valid())?;
+    let out = osti_with(&dir, &["--working-tree"], BAD_GIT_VARS)?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8(out.stderr)?
+    );
     assert_eq!(
         String::from_utf8(out.stdout)?,
         "ostinato/ is valid, read from the working tree.\n"

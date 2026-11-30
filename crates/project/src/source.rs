@@ -90,11 +90,14 @@ impl Source {
 }
 
 fn git(args: &[&str]) -> Result<Output, ProjectError> {
-    Command::new("git")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(ProjectError::Spawn)
+    let mut command = Command::new("git");
+    command.args(args).stdin(Stdio::null());
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command.output().map_err(ProjectError::Spawn)
 }
 
 fn failed(what: &str, output: &Output) -> ProjectError {
