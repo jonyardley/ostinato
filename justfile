@@ -8,9 +8,9 @@ default:
     @just --list
 
 # Everything a pull request must pass: format, lints, tests, licences and
-# advisories, secrets in the whole history, no lint escapes, and no .jsonl
-# outside fixtures/.
-check: fmt clippy test lints deny secrets jsonl
+# advisories, secrets in the whole history, no lint escapes, no .jsonl
+# outside fixtures/, and a valid ostinato/ folder.
+check: fmt clippy test lints deny secrets jsonl project
 
 # The one command a builder runs before review starts. `just check` already
 # is it, so this is an alias.
@@ -18,7 +18,7 @@ alias pre-review := check
 
 # What the pre-commit hook runs: the same, except the secret scan looks only
 # at what is staged and cargo deny skips advisories when offline.
-pre-commit: fmt clippy test lints deny-local secrets-staged jsonl
+pre-commit: fmt clippy test lints deny-local secrets-staged jsonl project
 
 # Formatting, checked not applied. `cargo fmt` applies it.
 fmt:
@@ -67,6 +67,11 @@ secrets-staged:
 # No run records or transcripts outside fixtures/.
 jsonl:
     sh scripts/check-jsonl.sh
+
+# This repo's own ostinato/ folder, as it is on disk, checked by the osti
+# built from this checkout.
+project:
+    cargo run --quiet --locked -p ostinato-cli -- project check --working-tree
 
 # Checks a pull request's description by hand, before `gh pr ready`.
 pr-body pr="":

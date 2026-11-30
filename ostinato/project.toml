@@ -1,0 +1,27 @@
+osti = "0.1"
+project = "jonyardley/ostinato"
+owner = "jonyardley"
+agent = "ostinato-agent"
+
+[labels]
+ready = "ready"
+needs_owner = "needs-owner"
+in_flight = "in-flight"
+
+[plan]
+sections = ["Done looks like", "Files", "Tests"]
+screen_paths = []
+
+[commands]
+checks = "just pre-review"
+setup = ""
+
+[limits]
+spend_24h_usd = 50
+session_hours = 2
+silence_minutes = 45
+issues_per_run = 1
+
+[agent_token]
+keychain_service = "ostinato-hdn-loop"
+keychain_account = "ostinato-agent"
