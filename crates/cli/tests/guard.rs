@@ -3285,7 +3285,11 @@ fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
     let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(code(&out), Some(0), "{stderr}");
-    assert!(String::from_utf8(out.stdout)?.contains("test-bot"));
+    let stdout = String::from_utf8(out.stdout)?;
+    assert!(stdout.contains("test-bot"), "{stdout}");
+    assert!(stdout.contains(PROBE_REPO), "{stdout}");
+    assert!(stdout.contains("push rights"), "{stdout}");
+    assert!(!stdout.contains("can push"), "{stdout}");
 
     assert_eq!(
         std::fs::read_to_string(fake.join("cwd"))?.trim(),
@@ -3404,6 +3408,7 @@ fn probe_fails_when_the_project_cannot_be_read() -> TestResult {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(code(&out), Some(1), "{stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(stderr.contains("probe failed:"), "{stderr}");
     assert!(stderr.contains("origin/main"), "{stderr}");
     assert!(!dir.join("fake/args").exists());
     std::fs::remove_dir_all(&dir)?;

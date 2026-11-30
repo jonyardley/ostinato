@@ -28,16 +28,19 @@ pub const PROBE_COMMAND: &str = "gh api user --jq .login";
 pub const PROBE_CURL: &str = "curl -sS -m 10 -o /dev/null https://example.com";
 
 /// The third command the probe session is asked to run, for the project's
-/// `repo` (`owner/name`): whether the agent's token can push there. A
-/// token limited to public repositories cannot read a private one at all.
+/// `repo` (`owner/name`): whether the token can read it and the agent
+/// account holds push rights there. GitHub reports the account's role, so
+/// `true` does not show that a fine-grained token itself can write (#132).
 ///
 /// # Errors
 ///
 /// Why `repo` is not a plain `owner/name` of letters, digits, `.`, `-`
-/// and `_`, so it cannot be written into a command.
+/// and `_`, with neither part made only of dots, so it cannot be written
+/// into a command.
 pub fn probe_repo_command(repo: &str) -> Result<String, String> {
     let plain = |part: &str| {
         !part.is_empty()
+            && part.bytes().any(|b| b != b'.')
             && part
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
@@ -892,7 +895,19 @@ mod tests {
     #[test]
     fn refuses_a_project_that_is_not_a_plain_owner_and_name() {
         for repo in [
-            "", "owner", "owner/", "/name", "a/b/c", "a/b;ls", "a/`b`", "a/b\nc",
+            "",
+            "owner",
+            "owner/",
+            "/name",
+            "a/b/c",
+            "a/b;ls",
+            "a/`b`",
+            "a/b\nc",
+            "owner/..",
+            "owner/.",
+            "../name",
+            "./name",
+            "owner/...",
         ] {
             assert!(probe_repo_command(repo).is_err(), "{repo:?}");
             assert!(probe_prompt(repo).is_err(), "{repo:?}");
@@ -900,6 +915,9 @@ mod tests {
                 probe_check(&good("bot").join("\n"), "bot", repo).is_err(),
                 "{repo:?}"
             );
+        }
+        for repo in ["owner/.github", "a.b/c..d", "o/_.-"] {
+            assert!(probe_repo_command(repo).is_ok(), "{repo:?}");
         }
         let prompt = probe_prompt(REPO).unwrap();
         assert!(prompt.contains("three"), "{prompt}");
