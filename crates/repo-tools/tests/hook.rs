@@ -442,18 +442,21 @@ fn install_in(root: &Path, home: &Path, cargo: &str) -> Result<Output, Box<dyn E
     let git = feed(Command::new("which").arg("git"), "")?;
     let git = String::from_utf8(git.stdout)?;
     let git_dir = Path::new(git.trim()).parent().ok_or("no git")?;
-    feed(
-        Command::new("sh")
-            .arg(workspace().join("scripts/install-hooks.sh"))
-            .current_dir(root)
-            .env_clear()
-            .env("HOME", home)
-            .env(
-                "PATH",
-                format!("{}:{}:/usr/bin:/bin", bin.display(), git_dir.display()),
-            ),
-        "",
-    )
+    let mut command = Command::new("sh");
+    command
+        .arg(workspace().join("scripts/install-hooks.sh"))
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", home)
+        .env(
+            "PATH",
+            format!("{}:{}:/usr/bin:/bin", bin.display(), git_dir.display()),
+        );
+    // Without TMPDIR, mktemp and git on macOS fall back to the system temp folder, which a loop session's sandbox refuses (#113's first run).
+    if let Some(temp) = std::env::var_os("TMPDIR") {
+        command.env("TMPDIR", temp);
+    }
+    feed(&mut command, "")
 }
 
 /// [`install_in`], in a fresh clean clone of main.
