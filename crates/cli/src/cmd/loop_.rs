@@ -75,7 +75,7 @@ const REPO_VARS: [&str; 4] = [
 ];
 
 // One answer, so the text checked is the text briefed.
-const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } } } }";
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } } } }";
 
 /// Runs `osti loop`.
 pub fn run(args: &LoopArgs) -> CmdResult {
@@ -1358,10 +1358,27 @@ fn issue_facts(json: &str) -> Result<(String, String, IssueFacts), String> {
         Ok(list)
     };
     let edits = whole("/userContentEdits", "edits")?;
-    let (renames, labelled): (Vec<&Value>, Vec<&Value>) =
-        whole("/timelineItems", "label and title events")?
-            .iter()
-            .partition(|n| n.pointer("/currentTitle").is_some_and(|t| !t.is_null()));
+    let mut renamed = Vec::new();
+    let mut labelled = Vec::new();
+    for n in whole("/timelineItems", "label and title events")? {
+        match n.pointer("/__typename").and_then(Value::as_str) {
+            Some("RenamedTitleEvent") => {
+                text(n, "/currentTitle")?;
+                renamed.push(act(n, "/actor/login")?);
+            }
+            Some("LabeledEvent") => labelled.push(Labelled {
+                label: Some(text(n, "/label/name")?),
+                by: maybe(n, "/actor/login"),
+                at: maybe(n, "/createdAt"),
+            }),
+            Some(other) => {
+                return Err(format!(
+                    "GitHub gave a {other} among the label and title events"
+                ));
+            }
+            None => return Err("GitHub gave a label or title event with no __typename".into()),
+        }
+    }
     let facts = IssueFacts {
         open: text(issue, "/state")? == "OPEN",
         written: act(issue, "/author/login")?,
@@ -1379,18 +1396,8 @@ fn issue_facts(json: &str) -> Result<(String, String, IssueFacts), String> {
             .iter()
             .map(|n| text(n, "/name"))
             .collect::<Result<_, _>>()?,
-        renamed: renames
-            .into_iter()
-            .map(|n| act(n, "/actor/login"))
-            .collect::<Result<_, String>>()?,
-        labelled: labelled
-            .into_iter()
-            .map(|n| Labelled {
-                label: maybe(n, "/label/name"),
-                by: maybe(n, "/actor/login"),
-                at: maybe(n, "/createdAt"),
-            })
-            .collect(),
+        renamed,
+        labelled,
     };
     Ok((
         text(issue, "/body")?.trim().to_owned(),

@@ -169,6 +169,7 @@ fn answer(body: &str, editor: &str, edited: &str, labeller: &str) -> serde_json:
         }] },
         "labels": { "nodes": [ready] },
         "timelineItems": { "totalCount": 1, "nodes": [{
+            "__typename": "LabeledEvent",
             "createdAt": "2026-11-27T12:00:00Z",
             "actor": { "login": labeller },
             "label": ready,
@@ -699,7 +700,7 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
         "issue(number: $number) { body state createdAt lastEditedAt author { login } ",
         "userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } }",
         "labels(first: 100) { nodes { name } }",
-        "timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } }",
+        "timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } }",
     ] {
         assert!(query.contains(field), "{field} missing from {query}");
     }
@@ -1158,10 +1159,18 @@ fn loop_issue_skips_other_labels_events_but_not_a_bad_ready_event() -> TestResul
     let mut other = answer(PLAN, "jonyardley", "10:00", "jonyardley");
     let events = &mut other["data"]["repository"]["issue"]["timelineItems"]["nodes"];
     let list = events.as_array_mut().ok_or("no label events")?;
-    list.push(
-        serde_json::json!({ "createdAt": "soon", "actor": null, "label": { "name": "bug" } }),
-    );
-    list.push(serde_json::json!({ "createdAt": null, "actor": null, "label": null }));
+    list.push(serde_json::json!({
+        "__typename": "LabeledEvent",
+        "createdAt": "soon",
+        "actor": null,
+        "label": { "name": "bug" },
+    }));
+    list.push(serde_json::json!({
+        "__typename": "LabeledEvent",
+        "createdAt": null,
+        "actor": null,
+        "label": { "name": "help wanted" },
+    }));
     let count = list.len();
     other["data"]["repository"]["issue"]["timelineItems"]["totalCount"] = count.into();
     let world = world(
@@ -1194,12 +1203,56 @@ fn renamed(by: &str, at: &str) -> Result<serde_json::Value, Box<dyn Error>> {
         .and_then(serde_json::Value::as_array_mut)
         .ok_or("no timeline events")?
         .push(serde_json::json!({
+            "__typename": "RenamedTitleEvent",
             "createdAt": format!("2026-11-27T{at}:00Z"),
             "actor": { "login": by },
             "currentTitle": "Add the other thing",
         }));
     timeline.insert("totalCount".to_owned(), 2.into());
+    *answer
+        .pointer_mut("/data/repository/issue/title")
+        .ok_or("no title")? = "Add the other thing".into();
     Ok(answer)
+}
+
+#[test]
+fn loop_issue_refuses_a_timeline_event_it_cannot_read() -> TestResult {
+    let mut empty = renamed("jonyardley", "10:00")?;
+    empty["data"]["repository"]["issue"]["timelineItems"]["nodes"][1] = serde_json::Value::Null;
+    refused_issue(
+        "null-event",
+        &empty,
+        "GitHub gave a label or title event with no __typename",
+    )?;
+
+    let mut untitled = renamed("outsider", "10:00")?;
+    let rename = untitled["data"]["repository"]["issue"]["timelineItems"]["nodes"][1]
+        .as_object_mut()
+        .ok_or("no rename")?;
+    rename.remove("currentTitle");
+    refused_issue(
+        "untitled-rename",
+        &untitled,
+        "GitHub's answer has no /currentTitle",
+    )?;
+
+    let mut unknown = renamed("jonyardley", "10:00")?;
+    unknown["data"]["repository"]["issue"]["timelineItems"]["nodes"][1]["__typename"] =
+        "ClosedEvent".into();
+    refused_issue(
+        "unknown-event",
+        &unknown,
+        "GitHub gave a ClosedEvent among the label and title events",
+    )?;
+
+    let mut unnamed = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    unnamed["data"]["repository"]["issue"]["timelineItems"]["nodes"][0]["label"] =
+        serde_json::Value::Null;
+    refused_issue(
+        "unnamed-label",
+        &unnamed,
+        "GitHub's answer has no /label/name",
+    )
 }
 
 #[test]
