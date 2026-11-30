@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"$CLAUDE_PROJECT_DIR/scripts/hooks/guard-ready.sh\" || exit 2",
+            "command": "t=\"$HOME/.local/share/ostinato/bin/ostinato-repo-tools\"; if [ ! -x \"$t\" ]; then echo 'Blocked: the gh pr ready hook is not installed, so every command is refused. Run just install-hooks in a terminal, outside the sandbox, from the main checkout on main.' >&2; exit 2; fi; \"$t\" ready-hook --version 1 || exit 2",
             "timeout": 600,
             "onFailure": "block"
           }

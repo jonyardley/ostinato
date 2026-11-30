@@ -81,6 +81,9 @@ pr-body pr="":
 install:
     cargo install --locked --path crates/cli
 
-# Points git at scripts/hooks, so every commit runs `just pre-commit` first.
+# Installs the ready hook's tool and the pre-commit hook under
+# ~/.local/share/ostinato, outside every checkout, and points git there.
+# Run it once per clone from the main checkout on a clean main that
+# matches origin/main, and again when the hook's version goes up. docs/repo-hooks.md has the detail.
 install-hooks:
-    git config core.hooksPath scripts/hooks
+    sh scripts/install-hooks.sh

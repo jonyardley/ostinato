@@ -1,6 +1,7 @@
 //! Claude Code `PreToolUse` hook for Bash and Monitor, the two tools that
-//! run a shell command, set in .claude/settings.json through
-//! scripts/hooks/guard-ready.sh.
+//! run a shell command, set in .claude/settings.json. The settings run the
+//! copy `just install-hooks` puts in the home folder, never a build from
+//! the worktree, which a sandboxed command could rewrite.
 //!
 //! Before an agent's `gh pr ready` on an Ostinato pull request, it reads
 //! the PR's live description and refuses the call while "## Look at" or
@@ -13,8 +14,9 @@
 //! it through. Claude Code blocks only on exit 2, so the hook fails closed:
 //! an event it cannot read, a command it cannot follow, a repo it cannot
 //! work out or a description it cannot fetch is refused, and so is any
-//! error or panic of its own. The wrapper script and the settings entry
-//! turn a missing or broken binary into a refusal too.
+//! error or panic of its own. The settings entry turns a missing or broken
+//! binary into a refusal too, and so does an installed copy older than
+//! the [`HOOK_VERSION`] the settings name.
 //!
 //! How a command is read. A command that mentions a gh word, expands
 //! anything or holds a pattern is read by the guard crate's shell reader
@@ -69,6 +71,15 @@ pub const REFUSE: u8 = 2;
 
 /// What every refusal starts with, so it is clear which hook spoke.
 pub const PREFIX: &str = "Blocked by the gh pr ready hook (ostinato-repo-tools ready-hook): ";
+
+/// The hook's version. The settings name the version they expect, and an
+/// installed copy older than that refuses every command until `just
+/// install-hooks` runs again; settings expecting this version or an older
+/// one pass. A rule change raises this first, and only once that has merged
+/// and been installed does a later pull request raise the settings' number,
+/// so no worktree expects a version its installed copy lacks
+/// (docs/repo-hooks.md).
+pub const HOOK_VERSION: u32 = 1;
 
 /// The repo this hook guards, as owner and name.
 const THIS_REPO: (&str, &str) = ("jonyardley", "ostinato");
@@ -1768,6 +1779,23 @@ pub fn run(input: &[u8], host: &dyn Host, env_gh_repo: Option<&str>) -> (u8, Opt
                 "{PREFIX}the hook failed, so the command is refused."
             )),
         ),
+    }
+}
+
+/// [`main`], once the installed copy is at least the version the settings
+/// expect.
+#[must_use]
+pub fn main_expecting(expected: &str) -> u8 {
+    match expected.parse::<u32>() {
+        Ok(expected) if expected <= HOOK_VERSION => main(),
+        _ => {
+            writeln!(
+                std::io::stderr(),
+                "{PREFIX}the installed hook is version {HOOK_VERSION}, but the settings expect version {expected}, so every command is refused. Run `just install-hooks` in a terminal, outside the sandbox, from the main checkout on a main that has the newer hook."
+            )
+            .ok();
+            REFUSE
+        }
     }
 }
 
