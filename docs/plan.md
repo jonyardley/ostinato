@@ -71,6 +71,9 @@ under 800 added lines.
 | 7 | 10. Fix rounds (#71) | Each round a fresh builder session, never a resume; two rounds, then park | 150 | 3c part 2 |
 | 7 | 11. Retro (#72) | Its own session before the draft: product lessons in the same pull request, loop lessons as their own | 300 | 3c part 2 |
 | 8 | 5. The milestone run (#66) | A reviewed and QA'd draft with its retro, or a park, from one command; then tag v0.1.0 | Live check | 3b part 2, 3c part 2, 10, 11, 4 |
+| Next | Ostinato's own folder (#26, part 1) | This repo's `ostinato/` folder, CODEOWNERS, `osti project check --working-tree` in `just check`, the loop mode note. Jon moved #26 ahead of the milestone on 30 Nov 2026 | 150 | Nothing |
+| Next | Ready hook from outside the worktree (#40) | The ready hook and osti's hook run from binaries built from main, kept outside the worktree | Not sized | Nothing |
+| Next | First-run follow-ups, through the loop | Jon chose on 30 Nov 2026 to run these through `osti loop` on Ostinato, in this order: #113 (crates/project's git calls let GIT_ variables through), #118 (show the hand-over note so it wraps and renders, safely), #111 (the draft title and the trust check), #114 (the probe checks the agent reaches the project repo), #115 (a park that could not tell the owner says so loudly), #116 (a first-run checklist) | Not sized | #26 part 1 and #40 merged; Jon's GitHub steps for #26 |
 | Deferred | 12. QA against the mockup (#73) | QA checks a built screen against the chosen mockup | Not sized | The first screen issue |
 | Deferred | 14. Risk check (#75) | A GitHub workflow and a prompt in the project, with no Rust in osti; the required check, two weeks of marking (none on handwritten-daily-notes) | In the project | Real pull requests from the loop |
 | After | Restart pick (#94) | The loop picks back up an issue whose attempt was stopped part way | Not sized | 5 |
@@ -85,8 +88,9 @@ so no shell loop is revived). Spend (lane 6), once phase 2 (#33), now
 sits in phase 1, beside 3a part 1, and the ready label guard (lane 15) moved in
 before the first real run. Lane 12 (#73) waits for the first screen
 issue. Lane 14 (#75) waits for real pull requests from the loop. Phase 3
-(#26, Ostinato's own issues through the loop) is the rest, after the
-milestone.
+(#26, Ostinato's own issues through the loop) was to follow the milestone;
+on 30 Nov 2026 Jon moved it ahead, so the first run's follow-ups go
+through the loop on this repo once #26's setup and #40 merge.
 About 4,870 planned lines are left in phase 1; the three lanes built so
 far came in at about 2.8 times their plan. Lanes 1, 3a, 3b, 3c and 15 get
 the second reviewer.
@@ -111,7 +115,7 @@ folded in. CLAUDE.md carries the same map.
 
 | Path | Owner | Holds |
 | --- | --- | --- |
-| Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github, .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, docs/plan.md, docs/repo-hooks.md | 0. Foundation | Workspace, rules, checks, hooks |
+| Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github (.github/CODEOWNERS included), .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, ostinato/, docs/plan.md, docs/repo-hooks.md | 0. Foundation | Workspace, rules, checks, hooks, the loop's project folder |
 | crates/cli/src/main.rs, crates/cli/src/cmd/mod.rs, crates/cli/Cargo.toml, crates/cli/tests/entry.rs | 0. Foundation | Argument parsing and the list of commands, all wired to stubs, and their tests; lanes never edit them |
 | crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | A. Record and write; loop lanes 6 (#67), 3a (#64) and 3c (#93) may also change them, and say so in their pull requests | Types, reading and writing lines, checking a record, posting the issue note |
 | crates/price, crates/cli/src/cmd/price.rs, crates/cli/tests/price.rs, fixtures/transcripts | B. Pricing | Pricing one session from its chat log, subagents included |

@@ -18,7 +18,7 @@ this file supersedes it. The Build order board
 
 | Path | Owner | Holds |
 | --- | --- | --- |
-| Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github, .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, docs/plan.md, docs/repo-hooks.md | Foundation | Workspace, rules, checks, hooks |
+| Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github (.github/CODEOWNERS included), .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, ostinato/, docs/plan.md, docs/repo-hooks.md | Foundation | Workspace, rules, checks, hooks, the loop's project folder |
 | crates/repo-tools | Foundation | The repo's own safety checks, in Rust: the PR description check, the `gh pr ready` hook and the lint escape check. Never ships to loops |
 | crates/cli/src/main.rs, crates/cli/src/cmd/mod.rs, crates/cli/Cargo.toml, crates/cli/tests/entry.rs | Foundation | Argument parsing and the commands, wired to stubs, and their tests; lanes never edit them |
 | crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | Lane A, record and write; loop lanes 6 (#67), 3a (#64) and 3c (#93) may also change them, and say so in their pull requests | The record format, reading and writing lines, the issue note |
@@ -112,6 +112,9 @@ review and lane size". Local to Ostinato:
   the hook also refuses anything that hides what runs, such as `$(...)`,
   backticks, subshells, `bash -c` or `eval`. Pass long text by file
   (`git commit -F`, `--body-file`). Detail: docs/repo-hooks.md.
+- Loop mode: a session started by `osti loop` stops at the draft, which
+  osti opens, never marks ready, and edits only its issue's lane files.
+  ostinato/brief.md is its brief.
 
 ## Commands
 
