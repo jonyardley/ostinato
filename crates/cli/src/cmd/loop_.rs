@@ -780,7 +780,8 @@ impl ParkIn<'_> {
             if interrupt.raised() {
                 return Err("osti loop was stopped".to_owned());
             }
-            commit_checks(agent, &self.settings.project, BASE, sha).map_err(|err| err.to_string())
+            commit_checks(agent, &self.settings.project, BASE, sha, true)
+                .map_err(|err| err.to_string())
         })
         .map_err(|err| err.to_string())
     }
