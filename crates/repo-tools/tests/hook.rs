@@ -521,6 +521,32 @@ fn install_hooks_puts_both_hooks_outside_the_checkout() -> TestResult {
 }
 
 #[test]
+fn install_hooks_builds_where_a_sandboxed_session_cannot_write() -> TestResult {
+    let dir = scratch("install-stage")?;
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home)?;
+    let (out, _) = install(&home, CARGO_OK)?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let given = std::fs::read_to_string(home.join("cargo-args"))?;
+    let share = home.join(".local/share/ostinato");
+    for flag in ["--target-dir ", "--root "] {
+        let path = given
+            .split(flag)
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .ok_or(format!("no {flag}in: {given}"))?;
+        assert!(Path::new(path).starts_with(&share), "{flag}{path}");
+    }
+    let mut left: Vec<String> = std::fs::read_dir(&share)?
+        .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    left.sort();
+    assert_eq!(left, ["bin", "hooks"]);
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
 fn a_failed_install_leaves_git_alone() -> TestResult {
     let dir = scratch("install-failed")?;
     let home = dir.join("home");
