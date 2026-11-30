@@ -61,7 +61,7 @@ keychain_account = "ostinato-agent"
 | `labels.ready` | The label the owner adds to approve a plan |
 | `labels.needs_owner` | The label a park adds |
 | `labels.in_flight` | The label on an issue the loop is building |
-| `plan.sections` | The headings a plan comment must have, each with something under it |
+| `plan.sections` | The headings a plan must have, each with something under it; the plan is the issue body today (docs/loop.md, Ready) |
 | `plan.screen_paths` | Globs; a plan that names a matching path needs a Design section |
 | `commands.checks` | The project's one command a build must pass before review |
 | `commands.setup` | Optional. Runs outside the sandbox on a fresh worktree |
@@ -107,6 +107,11 @@ The loop reads `ostinato/` from the default branch on GitHub
 rules. A value the guard needs during a session, such as the ready label's
 name (#56), is written into the session marker at install, which the
 session may not edit.
+
+A known limit: crates/project reads `refs/remotes/origin/main` unless
+`working_tree` is set, and its git calls do not clear `GIT_` variables,
+unlike the loop's reads of untrusted commits. docs/loop.md, Known limits,
+says which of them `osti loop` refuses.
 
 ## Stable across versions
 

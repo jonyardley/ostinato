@@ -49,8 +49,10 @@ planned (#84); until then the owner writes or approves every plan.
 
 One build at a time. For each issue:
 
-1. **Plan.** The owner approves a plan comment with its "Done looks like",
-   "Files" and "Tests" sections (the project's `[plan] sections`).
+1. **Plan.** The owner approves a plan with its "Done looks like",
+   "Files" and "Tests" sections (the project's `[plan] sections`). Today
+   the plan is the issue body: osti reads the issue's body and no
+   comments. The ready rules lane (#65) may move it.
 2. **Design.** An issue that changes a screen goes through the design step
    first (below).
 3. **Ready.** The owner adds the ready label (below).
@@ -75,7 +77,13 @@ One build at a time. For each issue:
    own.
 10. **Draft.** osti opens a draft pull request as the agent, with the
     builder's hand-over note, and osti, never a session, waits for CI to be
-    green on its last commit.
+    green on its last commit. osti reads the draft's checks every 60
+    seconds for up to 60 minutes. Past that limit, or when osti cannot
+    read CI, the issue parks with `waiting`. CI failing parks it with
+    `failed_rounds`, and a main with no required checks parks it with
+    `needs_decision`. Debug builds read `OSTINATO_LOOP_CI_POLL_SECS`
+    (at least 1 second) and `OSTINATO_LOOP_CI_LIMIT_SECS` in place of
+    those figures; release builds ignore both.
 11. **Merge.** Today nothing merges: the owner merges every pull request
     until the risk check (#75) exists. See Risk.
 12. **Next.** The loop takes the next ready issue, inside the caps.
@@ -116,16 +124,23 @@ An issue qualifies only when all of these hold. They are the old loop's
 pick rules, with Intrada's own parts taken out (hdn#12, decision 2):
 
 - It is open and carries the project's ready label.
-- The owner added that label, and added it after the plan comment's last
+- The owner added that label, and added it after the issue body's last
   edit. An edited plan needs the label again. The agent account can add
   labels too, so its own label never counts.
 - The issue body is from the owner or the agent, and unchanged since the
   label.
-- The plan comment has every heading in `[plan] sections`, each with
-  something under it.
+- The plan has every heading in `[plan] sections`, each with something
+  under it.
 - A screen issue (its plan names a path in `[plan] screen_paths`) has a
   Design section with the chosen mockup.
 - No open issue blocks it, and it does not carry the needs-owner label.
+
+Today osti checks only the first three before it briefs the builder: the
+issue is open, the latest ready label is the owner's and newer than the
+body's last edit, and everyone who wrote or edited the body is the owner
+or the agent. The sections, Design, blocker and needs-owner rules are lane
+3b's (#65). An issue that fails a check today gets no comment and no
+record line; osti prints the error and stops.
 
 An issue that fails a rule gets one comment listing every rule it failed,
 and no more until the plan or the label changes. Comments, plans and
@@ -199,6 +214,35 @@ The old loop posted lessons as a comment and folded them in monthly. Lane
 builder-only run before it (#92) ends its hand-over note with a lessons
 line.
 
+## The claude program and its sessions
+
+`osti loop` starts each session with the program `OSTINATO_CLAUDE` names.
+Set it to the absolute path of the claude program itself. osti refuses a
+relative path, and a file that starts with `#!`, such as a script or a
+shell shim in front of claude (a terminal app's wrapper on PATH, for
+example). A symlink to the real program passes. Unset, osti stops with an
+error that names the variable. A debug build reads `OSTINATO_LOOP_CLAUDE`
+first, for the tests.
+
+osti reads each session's transcript from `$CLAUDE_CONFIG_DIR/projects`,
+else from `$HOME/.claude/projects`; `osti price` searches both, the
+config folder first. The session
+inherits osti's environment, so the two must agree, or osti cannot find
+the session's transcript.
+
+Once a session has started, osti stops it on every outcome: finished,
+parked or interrupted. It then prices the attempt. When the stop fails,
+osti says so and leaves the attempt unpriced; a builder that finished with
+a hand-over note then gets no draft, and the attempt ends `failed` with no
+park. The attempt is also left unpriced when `claude agents` no longer
+lists the session, or the listing fails, when osti had not already
+learnt its full id. When claude cannot start the
+session, osti returns early without that stop. If claude says the folder
+is not trusted, the attempt ends `failed` with no park and osti removes the
+worktree. Otherwise (claude fails, takes too long or prints no id),
+starting the session stops every live session in the folder, and the
+issue parks with `session_failed`, unless `osti loop` was being stopped.
+
 ## Stopping
 
 Two kinds of stop (hdn#12, decision 5).
@@ -210,7 +254,7 @@ session parks when it needs something only the owner has (a real key, a
 sign-in, a device), when the plan does not say, when it is stuck twice, or
 on a permission prompt.
 
-**A limit stops the run.** Reaching any of these ends the whole run:
+**A limit.** These are the limits:
 
 | Limit | Default | `[limits]` key |
 | --- | --- | --- |
@@ -224,10 +268,18 @@ The defaults are the old loop's, set by Jon on 12 Nov 2026. The figures are
 API-equivalent prices, a weight rather than a bill. A record that cannot be
 read, or an attempt osti could not price, counts as past the spend limit.
 
-This differs from the old loop, which parked an issue that hit the session
-or silence limit and went on to the next. Here those stop the run too, as
-decision 5 says. Whether the issue is also parked, and with which code, is
-open for lane 3a.
+What osti does at each limit today:
+
+- **Session and silence.** osti stops a session that reaches its wall
+  clock or silence limit and parks the issue, with `time_cap` or
+  `silence`, posting its question as any park does. That park writes
+  `parked`, then `attempt_ended` with the outcome `capped` or `stalled`,
+  then `run_ended` with `stopped` set to the same code.
+- **Spend.** osti checks the spend limit before it starts any session. Past
+  it, osti writes `run_started` and then `run_ended` with
+  `stopped=spend_cap`, and starts nothing.
+- **Issues per run and the usage limit.** Not enforced yet: `osti loop
+  --issue N` builds one issue, and osti does not detect the usage limit.
 
 ### Park reason codes
 
@@ -247,16 +299,16 @@ The old loop's codes:
 | Working with no process behind it | `no_process` |
 | A turn that ended with no draft and no park note, or a builder that ended with no hand-over note | `no_draft` |
 | The worktree could not be made | `no_worktree` |
-| A question, or a plan choice the owner has not made | `needs_decision` |
-| Findings from the reviewer, QA or CI after the second fix round | `failed_rounds` |
+| A question, or a plan choice the owner has not made; also a main with no required checks | `needs_decision` |
+| Findings from the reviewer, QA or CI after the second fix round; until the fix rounds exist (lane 10, #71), CI failing once | `failed_rounds` |
 
 `waiting` and `session_failed` are not yet in docs/record-format.md's list;
 lane 3a (#64) adds them there. The old loop also parked with `silence`,
 `time_cap` and `sensitive_diff`, which stay in that list. This loop writes
-no `sensitive_diff` park, since nothing merges alone; how it uses the other
-two follows from the open point above, the limits that now stop the run. A
-run stopped by a limit says why on `run_ended` (`--field stopped=spend_cap`,
-for example).
+no `sensitive_diff` park, since nothing merges alone. It parks with
+`silence` and `time_cap` at those limits, as under Stopping. A run stopped
+by a limit says why on `run_ended` (`--field stopped=spend_cap`, for
+example).
 
 ## Identity and the sandbox
 
@@ -278,8 +330,9 @@ session started with that value answers to the agent. The loop will run
 the probe at the start of each run and stop if it fails. Before each
 session it will run `osti guard sandbox-settings`, and will not start the
 session on a non-zero exit, on empty output, or on output that is not one
-JSON object (#82). Whether it then parks the issue or stops the run, and
-with which code, is open for lane 3a, as under Stopping. docs/guards.md,
+JSON object (#82). Today a failure in `osti guard install`, the probe or
+`osti guard sandbox-settings` ends the attempt `failed`, with no park, and
+removes the worktree. docs/guards.md,
 Starting a session, has both commands and this rule.
 
 ## Known limits
@@ -290,5 +343,11 @@ Starting a session, has both commands and this rule.
   No session merges by hand. Lane 14 (#75) builds it once real pull
   requests exist.
 - **One build at a time.** No parallel issues.
+- **Git variables when reading `ostinato/`.** crates/project reads the
+  folder from `refs/remotes/origin/main` unless asked for the working
+  tree, and its git calls keep any `GIT_` variables set around osti. The
+  loop's own reads of untrusted commits clear them. `osti loop` refuses to
+  start while `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` or
+  `GIT_COMMON_DIR` is set; other `GIT_` variables reach the project read.
 - **The Mac must be awake.** The loop keeps it awake while it runs; it does
   not start itself.

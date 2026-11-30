@@ -27,6 +27,7 @@ this file supersedes it. The Build order board
 | crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | Lane F, weekly report | Stub until phase 3 |
 | docs/loop.md, docs/project-file.md, docs/decisions.md | Foundation | The loop's design, the project's interface and the decisions |
 | crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a, 3b, 3c, 10 (#71) and 11 (#72) | The loop, in Rust |
+| fixtures/session | Loop lanes 3a, 3b, 3c, 10 (#71) and 11 (#72) | Hand-written claude output (agents.json, bg-*.txt, stop*.txt) that crates/loop/src/session.rs and crates/cli/tests/loop.rs read |
 | crates/project, crates/cli/src/cmd/project.rs, crates/cli/tests/project.rs | Loop lane 2, project file | Reading and checking a project's `ostinato/` folder |
 | crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Loop lane 6, spend | `osti spend`, read from the record through crates/record |
 | crates/project after lane 2 merges, or crates/loop | Loop lane 3b, pick in Rust | The ready rules and trusted reads that `osti loop` picks with |
