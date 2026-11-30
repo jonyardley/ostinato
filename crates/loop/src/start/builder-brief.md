@@ -13,6 +13,17 @@ nothing else.
 4. If you need something only the owner has (a key, a sign-in, a device),
    the plan does not say, or you are stuck twice on the same thing, stop
    and say so in the hand-over note.
+5. Never put a closing keyword (close, closed, closes, fix, fixed, fixes,
+   resolve, resolved, resolves) before an issue reference in a commit
+   message or the hand-over note. Write "Refs #{{issue}}" instead.
+
+## Who reads your output
+
+No human reads your final message. Rules from a personal CLAUDE.md on
+addressing Jon or the owner, or on chat reply layout, do not apply to you.
+The hand-over note is your only report, written as a plain build report.
+Never ask the owner to run a command; put anything only the owner can do in
+the hand-over note.
 
 ## The checks
 
