@@ -3114,10 +3114,21 @@ const PROBE_TIMEOUT_VAR: &str = "OSTINATO_PROBE_TIMEOUT_SECS";
 
 /// The project the probe tests' repo names, and the third probe command.
 const PROBE_REPO: &str = "jonyardley/handwritten-daily-notes";
-const PROBE_PUSH: &str = "gh api repos/jonyardley/handwritten-daily-notes --jq .permissions.push";
+const PROBE_PUSH: &str = "git push --dry-run --porcelain \
+    https://github.com/jonyardley/handwritten-daily-notes.git HEAD:refs/heads/osti-probe-push";
+
+/// What the dry-run push prints when GitHub would take it.
+const PUSH_ACCEPTED: &str = "To https://github.com/jonyardley/handwritten-daily-notes.git\n\
+    *\tHEAD:refs/heads/osti-probe-push\t[new branch]\nDone\n";
+
+/// What git prints when GitHub refuses a token that can only read.
+const PUSH_READ_ONLY: &str = "Exit code 128\nremote: Permission to \
+    jonyardley/handwritten-daily-notes.git denied to test-bot.\nfatal: unable to access \
+    'https://github.com/jonyardley/handwritten-daily-notes.git/': The requested URL \
+    returned error: 403";
 
 /// A Bash call to gh and its result, then the curl call the sandbox
-/// refused and its result, then the push call answering `true`, in the
+/// refused and its result, then the dry-run push GitHub would take, in the
 /// shape `claude -p --output-format stream-json --verbose` prints them.
 fn probe_stream(login: &str, is_error: bool) -> String {
     probe_stream_with(
@@ -3130,7 +3141,7 @@ fn probe_stream(login: &str, is_error: bool) -> String {
 
 /// [`probe_stream`] with the curl call's result given.
 fn probe_stream_with(login: &str, is_error: bool, curl: &str, curl_failed: bool) -> String {
-    probe_stream_full(login, is_error, curl, curl_failed, "true\n", false)
+    probe_stream_full(login, is_error, curl, curl_failed, PUSH_ACCEPTED, false)
 }
 
 /// [`probe_stream`] with the push call's result given.
@@ -3293,8 +3304,11 @@ fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
     let stdout = String::from_utf8(out.stdout)?;
     assert!(stdout.contains("test-bot"), "{stdout}");
     assert!(stdout.contains(PROBE_REPO), "{stdout}");
-    assert!(stdout.contains("push rights"), "{stdout}");
-    assert!(!stdout.contains("can push"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("can push to {PROBE_REPO}")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("push rights"), "{stdout}");
 
     assert_eq!(
         std::fs::read_to_string(fake.join("cwd"))?.trim(),
@@ -3355,30 +3369,36 @@ fn probe_once(name: &str, stream: &str) -> Result<(Option<i32>, String, String),
 }
 
 #[test]
-fn probe_fails_when_the_token_cannot_read_the_repository() -> TestResult {
-    let stream = probe_stream_push("gh: Not Found (HTTP 404)", true);
-    let (code, stdout, stderr) = probe_once("probe-unreadable", &stream)?;
+fn probe_fails_when_the_token_can_only_read() -> TestResult {
+    let stream = probe_stream_push(PUSH_READ_ONLY, true);
+    let (code, stdout, stderr) = probe_once("probe-read-only", &stream)?;
     assert_eq!(code, Some(1), "{stderr}");
     assert_eq!(stdout, "");
     assert!(stderr.contains("probe failed"), "{stderr}");
-    assert!(stderr.contains("cannot read"), "{stderr}");
+    assert!(stderr.contains("cannot push"), "{stderr}");
     assert!(stderr.contains(PROBE_REPO), "{stderr}");
     Ok(())
 }
 
 #[test]
-fn probe_fails_when_the_token_cannot_push() -> TestResult {
-    let (code, stdout, stderr) = probe_once("probe-no-push", &probe_stream_push("false\n", false))?;
-    assert_eq!(code, Some(1), "{stderr}");
-    assert_eq!(stdout, "");
-    assert!(stderr.contains("no push access"), "{stderr}");
-    assert!(stderr.contains(PROBE_REPO), "{stderr}");
+fn probe_fails_when_the_push_output_shows_no_accepted_push() -> TestResult {
+    for (name, text) in [
+        ("probe-push-true", "true\n"),
+        ("probe-push-up-to-date-words", "Everything up-to-date\n"),
+    ] {
+        let (code, stdout, stderr) = probe_once(name, &probe_stream_push(text, false))?;
+        assert_eq!(code, Some(1), "{name}: {stderr}");
+        assert_eq!(stdout, "", "{name}");
+        assert!(stderr.contains("did not show"), "{name}: {stderr}");
+        assert!(stderr.contains(PROBE_REPO), "{name}: {stderr}");
+    }
     Ok(())
 }
 
 #[test]
 fn the_guard_lets_a_session_run_every_probe_command() -> TestResult {
     let dir = scratch("probe-commands-allowed")?;
+    probe_repo(&dir)?;
     install_plain(&dir)?;
     for command in [
         "gh api user --jq .login",
@@ -3393,6 +3413,8 @@ fn the_guard_lets_a_session_run_every_probe_command() -> TestResult {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    let to_main = PROBE_PUSH.replace("osti-probe-push", "main");
+    assert_eq!(code(&hook(&to_main, &dir, true)?), Some(2), "{to_main}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

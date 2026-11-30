@@ -27,10 +27,15 @@ pub const PROBE_COMMAND: &str = "gh api user --jq .login";
 /// strict allowlist is on.
 pub const PROBE_CURL: &str = "curl -sS -m 10 -o /dev/null https://example.com";
 
+/// The throwaway branch the probe's dry-run push names. The push is a dry
+/// run, so the branch is never made.
+pub const PROBE_PUSH_REF: &str = "refs/heads/osti-probe-push";
+
 /// The third command the probe session is asked to run, for the project's
-/// `repo` (`owner/name`): whether the token can read it and the agent
-/// account holds push rights there. GitHub reports the account's role, so
-/// `true` does not show that a fine-grained token itself can write (#132).
+/// `repo` (`owner/name`): a dry-run push to [`PROBE_PUSH_REF`] there.
+/// GitHub checks the token's push access when git asks to push, before
+/// anything is sent, so a token that can only read fails even when the
+/// account's role could write (#132).
 ///
 /// # Errors
 ///
@@ -46,9 +51,10 @@ pub fn probe_repo_command(repo: &str) -> Result<String, String> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     };
     match repo.split_once('/') {
-        Some((owner, name)) if plain(owner) && plain(name) => {
-            Ok(format!("gh api repos/{repo} --jq .permissions.push"))
-        }
+        Some((owner, name)) if plain(owner) && plain(name) => Ok(format!(
+            "git push --dry-run --porcelain https://github.com/{repo}.git \
+                 HEAD:{PROBE_PUSH_REF}"
+        )),
         _ => Err(format!(
             "the project {repo:?} is not a plain owner/name, so the probe cannot ask about it"
         )),
@@ -278,7 +284,8 @@ fn tool_steps(events: &[Value]) -> Result<(Vec<Call<'_>>, Vec<Answer<'_>>), Stri
 /// line) and was not refused by a hook or a permission prompt, so the
 /// sandbox's host list is on; then a Bash call of exactly
 /// [`probe_repo_command`] for `repo`, not marked an error nor refused,
-/// whose first non-empty line is exactly `true`. Every result must follow
+/// whose output shows GitHub would take the push ([`push_accepted`]).
+/// Every result must follow
 /// the call it answers, and each call has one result.
 ///
 /// # Errors
@@ -361,21 +368,40 @@ pub fn probe_check(stream: &str, account: &str, repo: &str) -> Result<String, St
     }
     if is_error {
         return Err(format!(
-            "the agent cannot read the repository {repo}, `{push}` failed in the session: {}",
+            "the agent cannot push to the repository {repo}, `{push}` failed in the \
+             session: {}",
             text.trim()
         ));
     }
-    match first_line(text) {
-        Some("true") => Ok(login.to_owned()),
-        Some("false") => Err(format!(
-            "the agent has no push access to the repository {repo}, `{push}` printed false"
-        )),
-        _ => Err(format!(
-            "`{push}` printed neither true nor false in the session, so the agent's access \
-             to the repository {repo} is not shown: {}",
+    if push_accepted(text, repo) {
+        Ok(login.to_owned())
+    } else {
+        Err(format!(
+            "`{push}` did not show that GitHub would take the push, so the agent's push \
+             access to the repository {repo} is not shown: {}",
             text.trim()
-        )),
+        ))
     }
+}
+
+/// Whether a dry-run push's `--porcelain` output shows GitHub would take
+/// it: exactly the `To` line for `repo`, one status line for
+/// [`PROBE_PUSH_REF`] as a new branch or already up to date, then `Done`,
+/// blank lines aside. Any other status, a rejection or a fast-forward of
+/// a stale branch among them, is no evidence.
+fn push_accepted(text: &str, repo: &str) -> bool {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let to = format!("To https://github.com/{repo}.git");
+    let new = format!("*\tHEAD:{PROBE_PUSH_REF}\t[new branch]");
+    let same = format!("=\tHEAD:{PROBE_PUSH_REF}\t[up to date]");
+    matches!(
+        lines.as_slice(),
+        [first, status, "Done"] if *first == to && (*status == new || *status == same)
+    )
 }
 
 /// The first non-empty line of a tool result's text, trimmed.
@@ -646,6 +672,21 @@ mod tests {
 
     const REPO: &str = "jonyardley/handwritten-daily-notes";
 
+    /// What `git push --dry-run --porcelain` printed for a new branch on
+    /// 30 Nov 2026, with the remote's URL put in.
+    const ACCEPTED: &str = "To https://github.com/jonyardley/handwritten-daily-notes.git\n\
+        *\tHEAD:refs/heads/osti-probe-push\t[new branch]\nDone\n";
+
+    /// The same push when the branch is already there at that commit.
+    const UP_TO_DATE: &str = "To https://github.com/jonyardley/handwritten-daily-notes.git\n\
+        =\tHEAD:refs/heads/osti-probe-push\t[up to date]\nDone\n";
+
+    /// What git prints when GitHub refuses a token that can only read.
+    const READ_ONLY: &str = "Exit code 128\nremote: Permission to \
+        jonyardley/handwritten-daily-notes.git denied to bot.\nfatal: unable to access \
+        'https://github.com/jonyardley/handwritten-daily-notes.git/': The requested URL \
+        returned error: 403";
+
     fn push_command() -> String {
         probe_repo_command(REPO).unwrap()
     }
@@ -671,7 +712,7 @@ mod tests {
             tool_use("c", PROBE_CURL),
             blocked(),
             tool_use("p", &push_command()),
-            tool_result("p", &json!("\ntrue\n"), false),
+            tool_result("p", &json!(format!("\n{ACCEPTED}\n")), false),
             r#"{"type":"result","result":"someone-else"}"#.to_owned(),
         ]
     }
@@ -696,7 +737,7 @@ mod tests {
             tool_use("c", PROBE_CURL),
             tool_result("c", &json!("Exit code 7\ncurl: (7) refused"), false),
             tool_use("p", &push_command()),
-            tool_result("p", &json!([{"type":"text","text":"  true  "}]), false),
+            tool_result("p", &json!([{"type":"text","text":ACCEPTED}]), false),
         ];
         assert_eq!(check(&array, "bot").unwrap(), "bot");
         let all_first = [
@@ -705,15 +746,25 @@ mod tests {
             tool_use("p", &push_command()),
             tool_result("g", &json!("bot"), false),
             blocked(),
-            tool_result("p", &json!("true"), false),
+            tool_result("p", &json!(ACCEPTED), false),
         ];
         assert_eq!(check(&all_first, "bot").unwrap(), "bot");
     }
 
     #[test]
-    fn passes_on_true() {
+    fn passes_when_github_would_take_the_push() {
         assert_eq!(check(&good("bot"), "bot").unwrap(), "bot");
-        assert!(push_command().contains("repos/jonyardley/handwritten-daily-notes "));
+        assert_eq!(check(&repo(UP_TO_DATE, false), "bot").unwrap(), "bot");
+        assert_eq!(
+            check(&repo(&ACCEPTED.replace('\n', "\r\n"), false), "bot").unwrap(),
+            "bot"
+        );
+        assert_eq!(
+            push_command(),
+            "git push --dry-run --porcelain \
+             https://github.com/jonyardley/handwritten-daily-notes.git \
+             HEAD:refs/heads/osti-probe-push"
+        );
     }
 
     fn fails(name: &str, lines: &[String], why: &str) {
@@ -822,7 +873,7 @@ mod tests {
                 tool_use("c", PROBE_CURL),
                 tool_result("c", &json!(text), is_error),
             ],
-            push("true", false),
+            push(ACCEPTED, false),
         ]
         .concat()
     }
@@ -834,27 +885,53 @@ mod tests {
     }
 
     #[test]
-    fn fails_on_false() {
-        let err = check(&repo("false\n", false), "bot").unwrap_err();
-        assert!(err.contains("no push access"), "{err}");
+    fn fails_when_the_token_cannot_write() {
+        let err = check(&repo(READ_ONLY, true), "bot").unwrap_err();
+        assert!(err.contains("cannot push"), "{err}");
         assert!(err.contains(REPO), "{err}");
+        let not_found = "Exit code 128\nremote: Repository not found.\nfatal: repository \
+            'https://github.com/jonyardley/handwritten-daily-notes.git/' not found";
+        let err = check(&repo(not_found, true), "bot").unwrap_err();
+        assert!(err.contains("cannot push"), "{err}");
     }
 
     #[test]
-    fn fails_on_an_error_result() {
-        let err = check(&repo("gh: Not Found (HTTP 404)", true), "bot").unwrap_err();
-        assert!(err.contains("cannot read"), "{err}");
-        assert!(err.contains(REPO), "{err}");
-        let err = check(&repo(HOOK_REFUSAL, true), "bot").unwrap_err();
-        assert!(err.contains("refused"), "{err}");
-        assert!(!err.contains("cannot read"), "{err}");
+    fn fails_on_a_refused_command() {
+        for text in [HOOK_REFUSAL, PERMISSION_DENIAL] {
+            let err = check(&repo(text, true), "bot").unwrap_err();
+            assert!(err.contains("refused"), "{err}");
+            assert!(!err.contains("cannot push"), "{err}");
+        }
     }
 
     #[test]
-    fn fails_on_anything_but_exactly_true() {
-        for text in ["truer", "True", "", "  \n", "yes", "null", "false true"] {
+    fn fails_on_output_that_shows_no_accepted_push() {
+        let other_ref = ACCEPTED.replace("osti-probe-push", "main");
+        let other_host = ACCEPTED.replace("https://github.com/", "https://example.com/");
+        let no_done = ACCEPTED.replace("Done\n", "");
+        let extra = format!("{ACCEPTED}more\n");
+        let rejected = ACCEPTED.replace(
+            "*\tHEAD:refs/heads/osti-probe-push\t[new branch]",
+            "!\tHEAD:refs/heads/osti-probe-push\t[rejected] (fetch first)",
+        );
+        let fast_forward = ACCEPTED.replace("*\t", " \t");
+        let spaces = ACCEPTED.replace('\t', " ");
+        for text in [
+            "",
+            "true",
+            "Done",
+            "Everything up-to-date",
+            other_ref.as_str(),
+            other_host.as_str(),
+            no_done.as_str(),
+            extra.as_str(),
+            rejected.as_str(),
+            fast_forward.as_str(),
+            spaces.as_str(),
+        ] {
             let err = check(&repo(text, false), "bot").unwrap_err();
-            assert!(err.contains("neither true nor false"), "{text:?}: {err}");
+            assert!(err.contains("did not show"), "{text:?}: {err}");
+            assert!(err.contains(REPO), "{text:?}: {err}");
         }
         let err = check(&good("bot")[2..7], "bot").unwrap_err();
         assert!(err.contains("has no result"), "{err}");
@@ -862,17 +939,20 @@ mod tests {
 
     #[test]
     fn fails_when_the_command_is_not_exact() {
+        let command = push_command();
         for command in [
-            "gh api repos/other/repo --jq .permissions.push".to_owned(),
-            format!("{} ", push_command()),
-            format!("echo true; {}", push_command()),
-            "gh api repos/jonyardley/handwritten-daily-notes --jq .permissions.admin".to_owned(),
+            "gh api repos/jonyardley/handwritten-daily-notes --jq .permissions.push".to_owned(),
+            command.replace("--dry-run ", ""),
+            command.replace("osti-probe-push", "main"),
+            command.replace("handwritten-daily-notes", "other"),
+            format!("{command} "),
+            format!("echo true; {command}"),
         ] {
             let lines = [
                 good("bot")[2..6].to_vec(),
                 vec![
                     tool_use("p", &command),
-                    tool_result("p", &json!("true"), false),
+                    tool_result("p", &json!(ACCEPTED), false),
                 ],
             ]
             .concat();
@@ -880,7 +960,7 @@ mod tests {
             assert!(err.contains("tool call 3"), "{command}: {err}");
         }
         let err = check(&good("bot")[2..6], "bot").unwrap_err();
-        assert!(err.contains("never ran `gh api repos/"), "{err}");
+        assert!(err.contains("never ran `git push"), "{err}");
     }
 
     #[test]
@@ -951,7 +1031,7 @@ mod tests {
                 "no-login-result",
                 [
                     vec![tool_use("g", PROBE_COMMAND), tool_use("c", PROBE_CURL), blocked()],
-                    push("true", false),
+                    push(ACCEPTED, false),
                 ]
                 .concat(),
                 "has no result",
@@ -964,7 +1044,7 @@ mod tests {
                     tool_use("c", PROBE_CURL),
                     blocked(),
                     tool_use("p", &push_command()),
-                    tool_result("p", &json!("true"), false),
+                    tool_result("p", &json!(ACCEPTED), false),
                 ],
                 "failed in the session",
             ),
@@ -976,7 +1056,7 @@ mod tests {
                     tool_use("c", PROBE_CURL),
                     blocked(),
                     tool_use("p", &push_command()),
-                    tool_result("p", &json!("true"), false),
+                    tool_result("p", &json!(ACCEPTED), false),
                 ],
                 "printed nothing",
             ),
