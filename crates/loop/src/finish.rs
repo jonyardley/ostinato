@@ -51,25 +51,38 @@ pub fn draft_title(issue: u64, issue_title: &str) -> String {
 /// [`BODY_LIMIT`] is cut, and a line outside the quote says so.
 #[must_use]
 pub fn draft_body(note: &str) -> String {
-    const HEAD: &str = "The builder's hand-over note, shown as written:\n\n";
-    let note = note.replace("\r\n", "\n").replace('\r', "\n");
     let total = note.chars().count();
-    let mut keep = total;
-    loop {
-        let kept: String = note.chars().take(keep).collect();
-        let quoted = quote(&defuse(&unclose(&kept)));
-        let cut_line = if keep < total {
-            format!("\n\nThe note was cut to {keep} of its {total} characters.")
-        } else {
-            String::new()
-        };
-        let body = format!("{HEAD}{quoted}{cut_line}");
-        let length = body.chars().count();
-        if length <= BODY_LIMIT || keep == 0 {
-            return body;
-        }
-        keep = keep.saturating_sub(length - BODY_LIMIT).min(keep - 1);
+    let whole = body_keeping(note, total, total);
+    if whole.chars().count() <= BODY_LIMIT {
+        return whole;
     }
+    let mut fits = (0, body_keeping(note, 0, total));
+    let mut too_long = total;
+    while too_long - fits.0 > 1 {
+        let keep = fits.0 + (too_long - fits.0) / 2;
+        let body = body_keeping(note, keep, total);
+        if body.chars().count() <= BODY_LIMIT {
+            fits = (keep, body);
+        } else {
+            too_long = keep;
+        }
+    }
+    fits.1
+}
+
+/// The draft body showing the note's first `keep` of its `total`
+/// characters, with a line saying so when that is not all of them.
+fn body_keeping(note: &str, keep: usize, total: usize) -> String {
+    const HEAD: &str = "The builder's hand-over note, with links and mentions turned off:\n\n";
+    let kept: String = note.chars().take(keep).collect();
+    let kept = kept.replace("\r\n", "\n").replace('\r', "\n");
+    let quoted = quote(&defuse(&unclose(&kept)));
+    let cut_line = if keep < total {
+        format!("\n\nThe note was cut to {keep} of its {total} characters.")
+    } else {
+        String::new()
+    };
+    format!("{HEAD}{quoted}{cut_line}")
 }
 
 fn quote(text: &str) -> String {
@@ -80,12 +93,28 @@ fn quote(text: &str) -> String {
 }
 
 /// Text that starts a link GitHub would make, and how much of it comes
-/// before the joiner that breaks it.
-const LINK_STARTS: [(&str, usize); 4] = [("https:", 5), ("http:", 4), ("www.", 3), ("gh-", 3)];
+/// before the joiner that breaks it. A bare email address is broken by
+/// the joiner after its `@`.
+const LINK_STARTS: [(&str, usize); 7] = [
+    ("https:", 5),
+    ("http:", 4),
+    ("ftp:", 3),
+    ("mailto:", 6),
+    ("xmpp:", 4),
+    ("www.", 3),
+    ("gh-", 3),
+];
+
+/// The characters [`defuse`] writes as entities, and a backslash, which
+/// is written as one too when one of these follows it.
+const ENTITY_CHARS: [char; 6] = ['&', '<', '>', '[', ']', '\\'];
 
 /// Escapes `&`, `<`, `>`, `[` and `]` as entities and puts a joiner after
 /// `@`, after `#` before a digit and inside every link start, in one pass
-/// over the note, so nothing the note holds can undo it.
+/// over the note, so nothing the note holds can undo it. A backslash
+/// before an entity would show the entity as text (the Markdown spec,
+/// `CommonMark` 0.31, section 2.4), so such a backslash becomes an entity
+/// too.
 fn defuse(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -102,7 +131,9 @@ fn defuse(text: &str) -> String {
             rest = tail;
             continue;
         }
+        let next = rest.get(c.len_utf8()..).unwrap_or_default();
         match c {
+            '\\' if next.starts_with(ENTITY_CHARS) => out.push_str("&#92;"),
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -110,7 +141,7 @@ fn defuse(text: &str) -> String {
             ']' => out.push_str("&#93;"),
             _ => out.push(c),
         }
-        rest = rest.get(c.len_utf8()..).unwrap_or_default();
+        rest = next;
         if c == '@' || (c == '#' && rest.starts_with(|next: char| next.is_ascii_digit())) {
             out.push(JOINER);
         }
@@ -552,7 +583,47 @@ mod tests {
             .replace("&gt;", ">")
             .replace("&#91;", "[")
             .replace("&#93;", "]")
+            .replace("&#92;", "\\")
             .replace("&amp;", "&")
+    }
+
+    /// The note as GitHub shows it: a backslash before ASCII punctuation
+    /// shows that character, and an entity shows its character unless a
+    /// backslash comes before it (the Markdown spec, `CommonMark` 0.31,
+    /// sections 2.4 and 2.5).
+    fn render(text: &str) -> String {
+        let entities = [
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&#91;", '['),
+            ("&#93;", ']'),
+            ("&#92;", '\\'),
+            ("&amp;", '&'),
+        ];
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            rest = &rest[c.len_utf8()..];
+            if c == '\\'
+                && let Some(next) = rest.chars().next()
+                && next.is_ascii_punctuation()
+            {
+                out.push(next);
+                rest = &rest[1..];
+                continue;
+            }
+            if c == '&'
+                && let Some((entity, shown)) = entities
+                    .iter()
+                    .find(|(entity, _)| rest.starts_with(&entity[1..]))
+            {
+                out.push(*shown);
+                rest = &rest[entity.len() - 1..];
+                continue;
+            }
+            out.push(c);
+        }
+        out.replace(JOINER, "")
     }
 
     #[test]
@@ -567,6 +638,11 @@ mod tests {
             "o/r#3",
             "GH-4",
             "<img src=x onerror=y>",
+            "ftp://example.com",
+            "FTP://example.com",
+            "mailto:a@example.com",
+            "xmpp:a@example.com",
+            "a@example.com",
         ];
         let note = format!("{} &lt; \\[x\\] &amp;", live.join(" and "));
         let body = draft_body(&note);
@@ -574,9 +650,18 @@ mod tests {
             assert!(!body.contains(text), "{text} is live in {body}");
         }
         let inside = body
-            .strip_prefix("The builder's hand-over note, shown as written:\n\n> ")
+            .strip_prefix("The builder's hand-over note, with links and mentions turned off:\n\n> ")
             .unwrap();
         assert!(!inside.contains(['<', '>', '[', ']']), "{inside}");
+        assert_eq!(decode(inside), note);
+    }
+
+    #[test]
+    fn a_backslash_before_an_escaped_character_shows_as_written() {
+        let note = "\\[x\\] \\<b\\> \\&amp; \\\\[y] a\\b \\";
+        let body = draft_body(note);
+        let inside = body.split_once("\n\n> ").unwrap().1;
+        assert_eq!(render(inside), note, "{inside}");
         assert_eq!(decode(inside), note);
     }
 
@@ -594,12 +679,14 @@ mod tests {
     }
 
     #[test]
-    fn the_comment_still_opens_with_the_shown_as_written_line() {
+    fn the_comment_opens_with_a_line_saying_links_and_mentions_are_off() {
         let body = draft_body("Done.");
-        assert!(body.starts_with("The builder's hand-over note, shown as written:\n\n> "));
-        assert!(
-            draft_body("").starts_with("The builder's hand-over note, shown as written:\n\n> ")
-        );
+        assert!(body.starts_with(
+            "The builder's hand-over note, with links and mentions turned off:\n\n> "
+        ));
+        assert!(draft_body("").starts_with(
+            "The builder's hand-over note, with links and mentions turned off:\n\n> "
+        ));
     }
 
     #[test]
@@ -618,7 +705,9 @@ mod tests {
             ("&".repeat(20_000), 20_000),
         ] {
             let body = draft_body(&note);
-            assert!(body.chars().count() <= BODY_LIMIT, "{total}");
+            let length = body.chars().count();
+            assert!(length <= BODY_LIMIT, "{total}");
+            assert!(length > BODY_LIMIT - 100, "{total} filled {length}");
             assert!(body.contains("\n\nThe note was cut to "));
             assert!(body.ends_with(&format!(" of its {total} characters.")));
             let last = body.lines().last().unwrap();
@@ -626,6 +715,8 @@ mod tests {
             let before = body.rsplit_once("\n\nThe note was cut").unwrap().0;
             assert!(before.lines().skip(2).all(|line| line.starts_with("> ")));
         }
+        let crlf = draft_body(&"a\r\n".repeat(30_000));
+        assert!(crlf.ends_with(" of its 90000 characters."), "{crlf}");
         let short = draft_body("short");
         assert!(!short.contains("was cut"));
     }
