@@ -119,6 +119,7 @@ struct Fakes {
     pr_commits: String,
     pr_head: &'static str,
     pr_create: &'static str,
+    tell: &'static str,
 }
 
 impl Default for Fakes {
@@ -138,6 +139,7 @@ impl Default for Fakes {
             pr_commits: PR_COMMITS.to_owned(),
             pr_head: PR_HEAD,
             pr_create: "echo https://github.com/jonyardley/handwritten-daily-notes/pull/12",
+            tell: "",
         }
     }
 }
@@ -279,7 +281,8 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
              'api users/ostinato-agent') env > '{d}/gh-env'; {};;\n\
              'repo view') env >> '{d}/gh-env'; {};;\n\
              'api graphql') env >> '{d}/gh-env'; {};;\n\
-             'issue edit') env > '{d}/agent-env';;\n'issue comment') cat > '{d}/comment';;\n\
+             'issue edit') env > '{d}/agent-env'; {tell};;\n\
+             'issue comment') cat > '{d}/comment'; {tell};;\n\
              'pr create') cat > '{d}/pr-body'\n{};;\n\
              'api --method=GET') case \"$3\" in\n\
              */pulls/12/commits*) {};;\n\
@@ -299,7 +302,8 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
             fakes.pr_commits,
             fakes.pr_head,
             fakes.required,
-            fakes.runs
+            fakes.runs,
+            tell = fakes.tell
         ),
     )?;
     script(
@@ -1419,6 +1423,114 @@ fn loop_issue_parks_a_session_that_fails_to_start() -> TestResult {
     );
     let record = std::fs::read_to_string(world.record())?;
     assert!(record.contains("it broke"), "{record}");
+    Ok(())
+}
+
+const NO_REPO: &str = "echo 'Could not resolve to a Repository' >&2; exit 1";
+
+/// The error line `osti` printed, which starts with what the run says.
+fn error_line(run: &Run) -> &str {
+    run.stderr
+        .lines()
+        .find(|line| line.starts_with("osti: "))
+        .unwrap_or_default()
+}
+
+#[test]
+fn loop_issue_park_that_cannot_tell_the_owner_says_so_and_marks_the_record() -> TestResult {
+    let fakes = Fakes {
+        start: "echo 'it broke' >&2; exit 1".to_owned(),
+        agents: &["issue-7"],
+        tell: NO_REPO,
+        ..Fakes::default()
+    };
+    let (world, run) = run("start-fails-untold", &fakes)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        error_line(&run).starts_with("osti: the owner has not been told"),
+        "{}",
+        run.stderr
+    );
+    for said in [
+        "could not add the needs-owner label",
+        "could not post the comment",
+        "Could not resolve to a Repository",
+        "parked with session_failed",
+    ] {
+        assert!(run.stderr.contains(said), "{said}: {}", run.stderr);
+    }
+    let record = std::fs::read_to_string(world.record())?;
+    let parked: Vec<&str> = record
+        .lines()
+        .filter(|l| l.contains("\"event\":\"parked\""))
+        .collect();
+    assert_eq!(parked.len(), 1, "{record}");
+    assert!(parked[0].contains("\"unannounced\":\"true\""), "{record}");
+    assert_eq!(record.matches("unannounced").count(), 1, "{record}");
+    world.lines()?;
+    Ok(())
+}
+
+#[test]
+fn loop_issue_park_that_told_the_owner_leaves_the_record_plain() -> TestResult {
+    let (world, run) = run("waiting-told", &session(&["issue-7", "issue-12"]))?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        error_line(&run).starts_with("osti: handwritten-daily-notes#7 parked with"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("not been told"), "{}", run.stderr);
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(record.contains("\"event\":\"parked\""), "{record}");
+    assert!(!record.contains("unannounced"), "{record}");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_left_over_worktree_that_cannot_tell_the_owner_says_so() -> TestResult {
+    let fakes = Fakes {
+        tell: NO_REPO,
+        ..Fakes::default()
+    };
+    let world = world("branch-there-untold", &fakes, TOML)?;
+    git(&world.checkout(), &["branch", "loop/7"])?;
+    let run = run_in(&world, &[])?;
+    refused(&run, "left by an earlier attempt at #7", "osti guard");
+    assert!(
+        error_line(&run).starts_with("osti: the owner has not been told"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("could not post the comment"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(world.lines()?, ["run_started", "run_ended attempts=0"]);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_stopped_during_ci_that_cannot_tell_the_owner_says_so() -> TestResult {
+    let fakes = Fakes {
+        runs: format!("kill -TERM $PPID\n{}", runs("in_progress", "")),
+        tell: NO_REPO,
+        ..Fakes::default()
+    };
+    let (world, run) = run("stopped-ci-untold", &fakes)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        error_line(&run).starts_with("osti: the owner has not been told"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("osti loop was stopped"),
+        "{}",
+        run.stderr
+    );
+    assert!(!std::fs::read_to_string(world.record())?.contains("unannounced"));
     Ok(())
 }
 
