@@ -145,22 +145,47 @@ impl ParkCode {
     }
 }
 
-/// The question for a session that ended its turn with no commit on
-/// `branch`: `said` is its last message, untrusted and fenced as in
-/// [`ParkCode::question`], and `uncommitted` says its worktree holds work.
+/// The issue's question for a session that stopped with no commit on
+/// `branch`, in fixed words only; `uncommitted` says its worktree holds work.
 #[must_use]
-pub fn no_commit_question(branch: &str, said: Option<&str>, uncommitted: bool) -> String {
+pub fn no_commit_question(branch: &str, uncommitted: bool) -> String {
+    let ask = ParkCode::Waiting.parts().1;
+    format!(
+        "{} The run record on the machine that ran it says more. {ask}",
+        no_commit_situation(branch, uncommitted)
+    )
+}
+
+/// The run record's question for the same stop: `detail` is the watch's
+/// own words and `said` the session's last message, both fenced as in
+/// [`ParkCode::question`] because either may carry untrusted text.
+#[must_use]
+pub fn no_commit_record(
+    branch: &str,
+    uncommitted: bool,
+    detail: Option<&str>,
+    said: Option<&str>,
+) -> String {
+    let situation = no_commit_situation(branch, uncommitted);
+    let watch = detail.and_then(quoted).map_or_else(
+        || " ".to_owned(),
+        |quote| format!(" osti's watch said:\n\n{quote}\n\n"),
+    );
+    let last = said.and_then(quoted).map_or_else(
+        || "Its transcript could not be read. ".to_owned(),
+        |quote| format!("Its last message was:\n\n{quote}\n\n"),
+    );
+    let ask = ParkCode::Waiting.parts().1;
+    format!("{situation}{watch}{last}{ask}")
+}
+
+fn no_commit_situation(branch: &str, uncommitted: bool) -> String {
     let left = if uncommitted {
         ", and left uncommitted work in its worktree"
     } else {
         ""
     };
-    let situation = format!("The session ended its turn with no commit on `{branch}`{left}.");
-    let ask = ParkCode::Waiting.parts().1;
-    match said.and_then(quoted) {
-        Some(quote) => format!("{situation} Its last message was:\n\n{quote}\n\n{ask}"),
-        None => format!("{situation} Its transcript holds no message from it to quote. {ask}"),
-    }
+    format!("The session stopped with no commit on `{branch}`{left}.")
 }
 
 const DETAIL_CAP: usize = 4_000;
@@ -334,31 +359,40 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_with_no_commit_names_the_branch_and_quotes_the_last_message() {
-        let question = no_commit_question("loop/7", Some(" The hook refused the commit.\n"), false);
+    fn a_stop_with_no_commit_tells_the_issue_only_fixed_words() {
         assert_eq!(
-            question,
-            "The session ended its turn with no commit on `loop/7`. Its last message was:\n\n\
-             ```\nThe hook refused the commit.\n```\n\nWhat does it need?"
+            no_commit_question("loop/7", false),
+            "The session stopped with no commit on `loop/7`. The run record on the machine that \
+             ran it says more. What does it need?"
         );
-        let question = no_commit_question("loop/7", Some("Stuck on ``` fences."), true);
-        assert!(
-            question.starts_with(
-                "The session ended its turn with no commit on `loop/7`, and left uncommitted \
-                 work in its worktree. Its last message was:\n\n````\nStuck on ``` fences.\n````\n"
-            ),
-            "{question}"
+        assert_eq!(
+            no_commit_question("loop/7", true),
+            "The session stopped with no commit on `loop/7`, and left uncommitted work in its \
+             worktree. The run record on the machine that ran it says more. What does it need?"
         );
-        assert!(question.ends_with("What does it need?"), "{question}");
     }
 
     #[test]
-    fn a_turn_with_no_commit_and_nothing_to_quote_says_so() {
+    fn a_stop_with_no_commit_records_the_watch_and_the_last_message() {
+        let watch = "claude agents says session s-1 is in a state osti does not know";
+        let record = no_commit_record("loop/7", true, Some(watch), Some(" Stuck on ``` fences.\n"));
+        assert_eq!(
+            record,
+            format!(
+                "The session stopped with no commit on `loop/7`, and left uncommitted work in its \
+                 worktree. osti's watch said:\n\n```\n{watch}\n```\n\nIts last message was:\n\n\
+                 ````\nStuck on ``` fences.\n````\n\nWhat does it need?"
+            )
+        );
+    }
+
+    #[test]
+    fn a_stop_with_no_commit_and_no_transcript_records_that_it_could_not_be_read() {
         for said in [None, Some(""), Some(" \n")] {
             assert_eq!(
-                no_commit_question("loop/7", said, false),
-                "The session ended its turn with no commit on `loop/7`. Its transcript holds no \
-                 message from it to quote. What does it need?"
+                no_commit_record("loop/7", false, None, said),
+                "The session stopped with no commit on `loop/7`. Its transcript could not be \
+                 read. What does it need?"
             );
         }
     }
@@ -366,12 +400,12 @@ mod tests {
     #[test]
     fn a_long_last_message_is_cut_like_other_quotes() {
         let words = "é".repeat(70_000);
-        let question = no_commit_question("loop/7", Some(&words), false);
-        assert_eq!(question.matches('é').count(), DETAIL_CAP);
+        let record = no_commit_record("loop/7", false, None, Some(&words));
+        assert_eq!(record.matches('é').count(), DETAIL_CAP);
         assert!(
-            question.contains("\n```\n\nThat is the first 4,000 characters of what it said.\n\n")
+            record.contains("\n```\n\nThat is the first 4,000 characters of what it said.\n\n")
         );
-        assert!(question.ends_with("What does it need?"));
+        assert!(record.ends_with("What does it need?"));
     }
 
     fn after(code: Option<ParkCode>) -> Option<ParkCode> {

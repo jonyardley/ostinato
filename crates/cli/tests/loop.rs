@@ -2383,18 +2383,42 @@ fn loop_issue_parks_a_turn_with_no_commit_with_the_builders_last_message() -> Te
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert_eq!(
         comment,
-        "The session ended its turn with no commit on `loop/7`, and left uncommitted work in \
-         its worktree. Its last message was:\n\n```\nThe pre-commit hook refused the commit, so \
-         the fix is staged.\n```\n\nWhat does it need?\n\nThe worktree \
-         `.claude/worktrees/handwritten-daily-notes-7` holds uncommitted work: commit or copy \
-         it before removing the worktree. Before adding the ready label again, remove the \
-         worktree `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch \
-         `loop/7`, there and on GitHub, or the next run cannot start."
+        "The session stopped with no commit on `loop/7`, and left uncommitted work in its \
+         worktree. The run record on the machine that ran it says more. What does it need?\n\n\
+         The worktree `.claude/worktrees/handwritten-daily-notes-7` holds uncommitted work: \
+         commit or copy it before removing the worktree. Before adding the ready label again, \
+         remove the worktree `.claude/worktrees/handwritten-daily-notes-7` in the checkout and \
+         the branch `loop/7`, there and on GitHub, or the next run cannot start."
     );
-    assert!(!comment.contains(&world.dir.to_string_lossy().into_owned()));
     let record = std::fs::read_to_string(world.record())?;
     assert!(record.contains("\"reason\":\"waiting\""), "{record}");
-    assert!(record.contains("no commit on `loop/7`"), "{record}");
+    let parked = record
+        .lines()
+        .find(|line| line.contains("\"parked\""))
+        .ok_or("no parked line")?;
+    let parked: serde_json::Value = serde_json::from_str(parked)?;
+    let question = parked["question"].as_str().ok_or("no question")?;
+    assert_eq!(
+        question,
+        "The session stopped with no commit on `loop/7`, and left uncommitted work in its \
+         worktree. osti's watch said:\n\n```\nclaude agents says session 0a1b2c3d is in a state \
+         osti does not know\n```\n\nIts last message was:\n\n```\nThe pre-commit hook refused \
+         the commit, so the fix is staged.\n```\n\nWhat does it need?"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_runs_no_fsmonitor_the_session_configured() -> TestResult {
+    let (world, run) = idle(
+        "no-commit-fsmonitor",
+        format!("git config core.fsmonitor \"touch '$PWD/../../../../fsmonitor-ran'\"\n{STARTED}"),
+    )?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        !world.dir.join("fsmonitor-ran").exists(),
+        "osti ran the session's fsmonitor"
+    );
     Ok(())
 }
 
@@ -2417,9 +2441,8 @@ fn loop_issue_parks_a_clean_turn_with_no_commit_with_todays_leftovers() -> TestR
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert_eq!(
         comment,
-        "The session ended its turn with no commit on `loop/7`. Its last message was:\n\n```\n\
-         The pre-commit hook refused the commit, so the fix is staged.\n```\n\nWhat does it \
-         need?\n\nBefore adding the ready label again, remove the worktree \
+        "The session stopped with no commit on `loop/7`. The run record on the machine that \
+         ran it says more. What does it need?\n\nBefore adding the ready label again, remove the worktree \
          `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch `loop/7`, \
          there and on GitHub, or the next run cannot start."
     );

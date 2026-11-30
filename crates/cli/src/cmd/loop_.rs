@@ -25,7 +25,7 @@ use ostinato_loop::limits::{Limits, SPEND_WINDOW_HOURS};
 use ostinato_loop::lines::{
     AttemptRef, Stamp, Stop, attempt_ended, park_lines, picked, run_ended, run_started,
 };
-use ostinato_loop::park::{ParkCode, no_commit_question};
+use ostinato_loop::park::{ParkCode, no_commit_question, no_commit_record};
 use ostinato_loop::price::price_sessions;
 use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId};
 use ostinato_loop::spend::spend_gate;
@@ -423,15 +423,16 @@ fn leftovers(worktree: &Worktree, opened: Opened) -> String {
     }
 }
 
-/// When a session parked as `waiting` made no commit past `cut`, the
-/// question that says so with its last message, and where the draft
-/// stands; `None` when it committed or git cannot tell.
+/// When a session parked as `waiting` made no commit past `cut`: the
+/// issue's question and the record's, which alone quotes its last message
+/// beside the watch's `detail`, and where the draft stands; `None` when it
+/// committed or git cannot tell.
 fn no_commit(
     worktree: &Worktree,
     cut: Option<&str>,
-    dirs: &ClaudeDirs,
-    transcript: Option<&str>,
-) -> Option<(String, Opened)> {
+    (dirs, transcript): (&ClaudeDirs, Option<&str>),
+    detail: Option<&str>,
+) -> Option<(Asked, Opened)> {
     let range = format!("{}..refs/heads/{}", cut?, worktree.branch);
     let counted = git_untrusted(&worktree.path, &["rev-list", "--count", &range]).ok()?;
     if !counted.status.success() {
@@ -445,7 +446,15 @@ fn no_commit(
     if count != 0 {
         return None;
     }
-    let uncommitted = git_in(&worktree.path, &["status", "--porcelain"])
+    let status = [
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
+        "status",
+        "--porcelain",
+    ];
+    let uncommitted = git_untrusted(&worktree.path, &status)
         .is_ok_and(|status| status.status.success() && !status.stdout.trim_ascii().is_empty());
     let said = transcript.and_then(|id| {
         session::last_said(dirs, &worktree.path, id).or_else(|| {
@@ -458,10 +467,18 @@ fn no_commit(
     } else {
         Opened::Not
     };
-    Some((
-        no_commit_question(&worktree.branch, said.as_deref(), uncommitted),
-        opened,
-    ))
+    let asked = Asked {
+        told: no_commit_question(&worktree.branch, uncommitted),
+        recorded: no_commit_record(&worktree.branch, uncommitted, detail, said.as_deref()),
+    };
+    Some((asked, opened))
+}
+
+/// osti's question for a park, as the issue is told it and as the run
+/// record keeps it.
+struct Asked {
+    told: String,
+    recorded: String,
 }
 
 fn head_of(dir: &Path) -> Option<String> {
@@ -523,7 +540,7 @@ impl ParkIn<'_> {
                 .park(
                     code,
                     opened,
-                    Some(asked),
+                    Some((asked, asked)),
                     Some(detail),
                     built.sessions,
                     built.priced,
@@ -1046,14 +1063,14 @@ struct ParkIn<'a> {
 
 impl ParkIn<'_> {
     // Error text holds local paths and child output, so the public comment gets only fixed words.
-    /// `asked`, when given, is osti's own fixed question, which replaces
-    /// the code's on the issue and in the record. `opened` is where the
-    /// draft stands.
+    /// `asked`, when given, is osti's own question as the issue is told
+    /// it, in fixed words, and as the record keeps it; the two replace the
+    /// code's. `opened` is where the draft stands.
     fn park(
         &self,
         code: ParkCode,
         opened: Opened,
-        asked: Option<&str>,
+        asked: Option<(&str, &str)>,
         detail: Option<&str>,
         sessions: &[String],
         priced: &BTreeMap<String, f64>,
@@ -1061,15 +1078,15 @@ impl ParkIn<'_> {
         let log = self.log;
         let (mut lines, stop) =
             park_lines(log.stamp(), log.attempt(sessions), code, detail, priced);
-        if let Some(asked) = asked {
+        if let Some((_, recorded)) = asked {
             for line in &mut lines {
                 if let Event::Parked { question, .. } = &mut line.event {
-                    asked.clone_into(question);
+                    recorded.clone_into(question);
                 }
             }
         }
         lines.push(run_ended(log.stamp(), 1, stop));
-        let asked = asked.map_or_else(|| code.question(None), str::to_owned);
+        let asked = asked.map_or_else(|| code.question(None), |(told, _)| told.to_owned());
         let question = format!("{asked}\n\n{}", leftovers(self.worktree, opened));
         let untold = self.tell(Some(&self.settings.labels.needs_owner), &question);
         if !untold.reached {
@@ -1108,12 +1125,15 @@ impl ParkIn<'_> {
         sessions: &[String],
         priced: &BTreeMap<String, f64>,
     ) -> String {
-        let transcript = sessions.first().map(String::as_str);
+        let transcript = (dirs, sessions.first().map(String::as_str));
         let (asked, opened) = (code == ParkCode::Waiting)
-            .then(|| no_commit(self.worktree, cut, dirs, transcript))
+            .then(|| no_commit(self.worktree, cut, transcript, detail))
             .flatten()
             .map_or((None, Opened::Not), |(asked, opened)| (Some(asked), opened));
-        self.park(code, opened, asked.as_deref(), detail, sessions, priced)
+        let asked = asked
+            .as_ref()
+            .map(|asked| (asked.told.as_str(), asked.recorded.as_str()));
+        self.park(code, opened, asked, detail, sessions, priced)
     }
 
     /// A worktree or branch left by an earlier attempt: no attempt starts,

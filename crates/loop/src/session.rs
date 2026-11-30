@@ -451,8 +451,9 @@ pub fn last_said(dirs: &ClaudeDirs, cwd: &Path, transcript_id: &str) -> Option<S
         .projects
         .join(folder)
         .join(format!("{transcript_id}.jsonl"));
-    let text = fs::read_to_string(path).ok()?;
-    text.lines()
+    let bytes = fs::read(path).ok()?;
+    String::from_utf8_lossy(&bytes)
+        .lines()
         .rev()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|line| line.get("type").and_then(Value::as_str) == Some("assistant"))
@@ -1293,5 +1294,12 @@ mod tests {
             Some("The hook refused.\n\nSo I stopped.")
         );
         assert_eq!(last_said(&dirs, cwd, "s-2"), None);
+
+        let mut bytes = b"{\"type\":\"user\",\"message\":{\"content\":\"\xff\xfe\"}}\n".to_vec();
+        bytes.extend_from_slice(
+            br#"{"type":"assistant","message":{"content":[{"type":"text","text":"Still read."}]}}"#,
+        );
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(said().as_deref(), Some("Still read."));
     }
 }
