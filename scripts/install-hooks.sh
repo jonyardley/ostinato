@@ -5,7 +5,7 @@
 # and git runs the pre-commit hook from hooks/. What it installs is trusted
 # from then on, so it refuses unless it runs in the main checkout, on main,
 # matching origin/main with a clean tree. git's hooks path is set per clone.
-# It builds in a fresh folder, stages both copies beside the live ones and
+# It builds in a fresh folder there, stages both copies beside the live ones and
 # swaps them in, and the hooks path, only once everything has built.
 set -eu
 
@@ -30,14 +30,14 @@ git fetch --quiet origin main || refuse "could not fetch origin/main."
   refuse "main does not match origin/main; pull or push first."
 [ -z "$(git status --porcelain)" ] || refuse "the tree has uncommitted or untracked changes."
 
-# macOS mktemp ignores TMPDIR without a template, and a loop session's sandbox refuses the system temp folder (#113).
-stage=$(mktemp -d "${TMPDIR:-/tmp}/ostinato-install-hooks.XXXXXX")
-trap 'rm -rf "$stage"; rm -f "$bin/$tool.new" "$hooks/pre-commit.new"' EXIT
-
 failed() {
   echo "install-hooks: $1 Nothing was installed." >&2
   exit 1
 }
+
+# The build is trusted, so it stages where a loop session cannot write, never in TMPDIR or /tmp (#123 review).
+mkdir -p "$share" && stage=$(mktemp -d "$share/stage.XXXXXX") || failed "could not create a build folder in $share."
+trap 'rm -rf "$stage"; rm -f "$bin/$tool.new" "$hooks/pre-commit.new"' EXIT
 
 cargo install --quiet --locked --force --path crates/repo-tools \
   --target-dir "$stage/target" --root "$stage/root" ||
