@@ -39,7 +39,9 @@ pub use install::OUTBOX_EXCLUDE;
 /// What a loop starts a session with, and what `osti guard probe` reads
 /// back: the full `--settings` value and the login a probe session's gh
 /// answered with (docs/guards.md, "Installing it").
-pub use launch::{PROBE_COMMAND, PROBE_CURL, PROBE_PROMPT, probe_check, sandbox_settings};
+pub use launch::{
+    PROBE_COMMAND, PROBE_CURL, probe_check, probe_prompt, probe_repo_command, sandbox_settings,
+};
 
 /// The agent's GitHub identity, which `osti guard install` hands a session
 /// (docs/guards.md, "The agent's identity"), and the variables the install

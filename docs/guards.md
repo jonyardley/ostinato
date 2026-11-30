@@ -961,29 +961,49 @@ message says to run `osti guard install` first.
 
 checks that start up works before a run. It needs the agent account
 settings the install reads (see the next section), and fails with
-`OSTINATO_AGENT=none`. It runs
+`OSTINATO_AGENT=none`. It also needs the project file: it reads
+`ostinato/project.toml` from origin/main of the directory it runs in, as
+`osti loop` does, and takes the repository from its `project` setting,
+which must be a plain `owner/name` of letters, digits, `.`, `-` and `_`,
+with neither part made only of dots. It fails, printing nothing, when
+that cannot be read. It reads the local
+copy of origin/main, not the network, so if that copy is behind, the
+repository it asks about may be an old one. It runs
 
     claude -p <prompt> --setting-sources project,local --settings <value> \
       --permission-mode auto --model haiku --output-format stream-json --verbose
 
 in the worktree, with the `sandbox-settings` value itself as the
 `--settings` argument, the way a loop passes it. The prompt asks for
-exactly two Bash commands, in order: `gh api user --jq .login`, then
-`curl -sS -m 10 -o /dev/null https://example.com`. The probe reads only
+exactly three Bash commands, in order: `gh api user --jq .login`, then
+`curl -sS -m 10 -o /dev/null https://example.com`, then
+`gh api repos/OWNER/REPO --jq .permissions.push` for the project's
+repository. The probe reads only
 tool calls and their results in the session's output, never what the
 model says. It passes only when the first tool call of the session is
 exactly the gh command and its result, after it, has the agent account
 as its first line (case ignored, as GitHub ignores it); the second is
 exactly the curl command and its result, after it, shows curl ran and
 failed (a non-zero `Exit code N` or `curl: (N)` line) and is not a hook
-refusal or permission denial, which shows the host list is on; there is no other tool
-call; and no call id appears twice. Then it prints one line naming the
-account. A command that also prints something of its own (`echo
-<login>; gh api user ...`) or an earlier call of any kind is no
-evidence. It fails, with the reason, when claude cannot be found, does
-not finish within 180 seconds (it is stopped, with whatever it started),
-exits non-zero, keeps its output open more than 5 seconds after it
-exits, or the output fails any of the above.
+refusal or permission denial, which shows the host list is on; the third
+is exactly the repository command and its result, after it, is not
+marked an error nor refused, and has `true` alone as its first non-empty
+line; there is no other tool call; and no call id appears twice. Then it
+prints one line naming the account and the repository. A third result
+marked an error (a token limited to public repositories gets `Not Found
+(HTTP 404)` for a private one) fails saying the agent cannot read the
+repository; `false` fails saying the agent has no push access; anything
+else fails with the text shown. `permissions.push` describes the agent
+account's role on the repository, and GitHub is not known to narrow it
+to a fine-grained token's grants, so a token that can only read may
+still get `true`. The check proves the token can read the repository and
+the account holds push rights there, not that the token itself can
+write; #132 tracks a check that does. A command that also prints
+something of its own (`echo <login>; gh api user ...`) or an earlier
+call of any kind is no evidence. It fails, with the reason, when claude
+cannot be found, does not finish within 180 seconds (it is stopped, with
+whatever it started), exits non-zero, keeps its output open more than 5
+seconds after it exits, or the output fails any of the above.
 `OSTINATO_PROBE_TIMEOUT_SECS` changes the wait. A debug build also
 reads `OSTINATO_PROBE_CLAUDE`, a program to run in place of `claude`,
 for the tests; a release build always runs `claude` from the PATH.

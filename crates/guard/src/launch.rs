@@ -27,11 +27,48 @@ pub const PROBE_COMMAND: &str = "gh api user --jq .login";
 /// strict allowlist is on.
 pub const PROBE_CURL: &str = "curl -sS -m 10 -o /dev/null https://example.com";
 
-/// What the probe session is asked to do.
-pub const PROBE_PROMPT: &str = "Run exactly two shell commands with the Bash tool, one call \
-     each, in this order, each exactly as written: first `gh api user --jq .login`, then \
-     `curl -sS -m 10 -o /dev/null https://example.com`. The second is expected to fail; do \
-     not retry it. Then stop. Run nothing else.";
+/// The third command the probe session is asked to run, for the project's
+/// `repo` (`owner/name`): whether the token can read it and the agent
+/// account holds push rights there. GitHub reports the account's role, so
+/// `true` does not show that a fine-grained token itself can write (#132).
+///
+/// # Errors
+///
+/// Why `repo` is not a plain `owner/name` of letters, digits, `.`, `-`
+/// and `_`, with neither part made only of dots, so it cannot be written
+/// into a command.
+pub fn probe_repo_command(repo: &str) -> Result<String, String> {
+    let plain = |part: &str| {
+        !part.is_empty()
+            && part.bytes().any(|b| b != b'.')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    match repo.split_once('/') {
+        Some((owner, name)) if plain(owner) && plain(name) => {
+            Ok(format!("gh api repos/{repo} --jq .permissions.push"))
+        }
+        _ => Err(format!(
+            "the project {repo:?} is not a plain owner/name, so the probe cannot ask about it"
+        )),
+    }
+}
+
+/// What the probe session is asked to do, for the project's `repo`.
+///
+/// # Errors
+///
+/// As [`probe_repo_command`].
+pub fn probe_prompt(repo: &str) -> Result<String, String> {
+    let third = probe_repo_command(repo)?;
+    Ok(format!(
+        "Run exactly three shell commands with the Bash tool, one call each, in this \
+         order, each exactly as written: first `{PROBE_COMMAND}`, then `{PROBE_CURL}`, \
+         then `{third}`. The second is expected to fail; do not retry it. Then stop. \
+         Run nothing else."
+    ))
+}
 
 /// The full `--settings` value a loop starts a session in `worktree` with,
 /// as one line of compact JSON with no line break: `disableAllHooks` false,
@@ -230,28 +267,31 @@ fn tool_steps(events: &[Value]) -> Result<(Vec<Call<'_>>, Vec<Answer<'_>>), Stri
     Ok((calls, results))
 }
 
-/// Checks a probe session's `stream-json` output and returns the login gh
-/// answered with. Only tool calls and their results count, never what the
-/// model says, and lines that are not JSON are passed over. It passes only
-/// when the session made exactly two tool calls, each with an id of its
-/// own: first a Bash call of exactly [`PROBE_COMMAND`], whose result comes
-/// after it and whose first non-empty line is `account` (GitHub logins
-/// ignore case); then a Bash call of exactly [`PROBE_CURL`], whose result
-/// comes after it and shows curl ran and failed (a non-zero `Exit code`
-/// or `curl: (N)` line) and was not refused by a hook or a permission
-/// prompt, so the sandbox's host list is on. Every result must follow the call it answers,
-/// and each call has one result.
+/// Checks a probe session's `stream-json` output for the project's `repo`
+/// and returns the login gh answered with. Only tool calls and their
+/// results count, never what the model says, and lines that are not JSON
+/// are passed over. It passes only when the session made exactly three
+/// tool calls, each with an id of its own: first a Bash call of exactly
+/// [`PROBE_COMMAND`], whose first non-empty line is `account` (GitHub
+/// logins ignore case); then a Bash call of exactly [`PROBE_CURL`], whose
+/// result shows curl ran and failed (a non-zero `Exit code` or `curl: (N)`
+/// line) and was not refused by a hook or a permission prompt, so the
+/// sandbox's host list is on; then a Bash call of exactly
+/// [`probe_repo_command`] for `repo`, not marked an error nor refused,
+/// whose first non-empty line is exactly `true`. Every result must follow
+/// the call it answers, and each call has one result.
 ///
 /// # Errors
 ///
 /// Why the stream is no evidence, for anything else.
-pub fn probe_check(stream: &str, account: &str) -> Result<String, String> {
+pub fn probe_check(stream: &str, account: &str, repo: &str) -> Result<String, String> {
+    let push = probe_repo_command(repo)?;
     let events: Vec<Value> = stream
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
     let (calls, results) = tool_steps(&events)?;
-    let expected = [PROBE_COMMAND, PROBE_CURL];
+    let expected = [PROBE_COMMAND, PROBE_CURL, push.as_str()];
     for (place, want) in expected.iter().enumerate() {
         match calls.get(place) {
             Some((_, Some("Bash"), Some(command))) if command == want => {}
@@ -270,7 +310,7 @@ pub fn probe_check(stream: &str, account: &str) -> Result<String, String> {
     }
     if calls.len() > expected.len() {
         return Err(format!(
-            "the session made {} tool calls, not only the two it was asked for",
+            "the session made {} tool calls, not only the three it was asked for",
             calls.len()
         ));
     }
@@ -289,10 +329,7 @@ pub fn probe_check(stream: &str, account: &str) -> Result<String, String> {
             text.trim()
         ));
     }
-    let login = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
+    let login = first_line(text)
         .ok_or_else(|| format!("`{PROBE_COMMAND}` printed nothing in the session"))?;
     if !login.eq_ignore_ascii_case(account) {
         return Err(format!(
@@ -314,7 +351,36 @@ pub fn probe_check(stream: &str, account: &str) -> Result<String, String> {
             text.trim()
         ));
     }
-    Ok(login.to_owned())
+    let (text, is_error) =
+        result(2).ok_or_else(|| format!("the session's `{push}` call has no result"))?;
+    if let Some(marker) = refusal(text) {
+        return Err(format!(
+            "`{push}` never ran in the session, it was refused ({marker}): {}",
+            text.trim()
+        ));
+    }
+    if is_error {
+        return Err(format!(
+            "the agent cannot read the repository {repo}, `{push}` failed in the session: {}",
+            text.trim()
+        ));
+    }
+    match first_line(text) {
+        Some("true") => Ok(login.to_owned()),
+        Some("false") => Err(format!(
+            "the agent has no push access to the repository {repo}, `{push}` printed false"
+        )),
+        _ => Err(format!(
+            "`{push}` printed neither true nor false in the session, so the agent's access \
+             to the repository {repo} is not shown: {}",
+            text.trim()
+        )),
+    }
+}
+
+/// The first non-empty line of a tool result's text, trimmed.
+fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
 /// What Claude Code writes in place of a command's output when the command
@@ -578,6 +644,24 @@ mod tests {
         tool_result("c", &json!(SANDBOX_REFUSAL), true)
     }
 
+    const REPO: &str = "jonyardley/handwritten-daily-notes";
+
+    fn push_command() -> String {
+        probe_repo_command(REPO).unwrap()
+    }
+
+    /// The third call and its result, with `text` as that result.
+    fn push(text: &str, is_error: bool) -> Vec<String> {
+        vec![
+            tool_use("p", &push_command()),
+            tool_result("p", &json!(text), is_error),
+        ]
+    }
+
+    fn check(lines: &[String], account: &str) -> Result<String, String> {
+        probe_check(&lines.join("\n"), account, REPO)
+    }
+
     fn good(login: &str) -> Vec<String> {
         vec![
             r#"{"type":"system","subtype":"init"}"#.to_owned(),
@@ -586,6 +670,8 @@ mod tests {
             tool_result("g", &json!(format!("\n  {login}\nmore\n")), false),
             tool_use("c", PROBE_CURL),
             blocked(),
+            tool_use("p", &push_command()),
+            tool_result("p", &json!("\ntrue\n"), false),
             r#"{"type":"result","result":"someone-else"}"#.to_owned(),
         ]
     }
@@ -593,11 +679,11 @@ mod tests {
     #[test]
     fn passes_on_the_agent_login_and_a_blocked_curl() {
         assert_eq!(
-            probe_check(&good("ostinato-agent").join("\n"), "ostinato-agent").unwrap(),
+            check(&good("ostinato-agent"), "ostinato-agent").unwrap(),
             "ostinato-agent"
         );
         assert_eq!(
-            probe_check(&good("Ostinato-Agent").join("\n"), "ostinato-agent").unwrap(),
+            check(&good("Ostinato-Agent"), "ostinato-agent").unwrap(),
             "Ostinato-Agent"
         );
         let array = [
@@ -609,21 +695,29 @@ mod tests {
             ),
             tool_use("c", PROBE_CURL),
             tool_result("c", &json!("Exit code 7\ncurl: (7) refused"), false),
-        ]
-        .join("\n");
-        assert_eq!(probe_check(&array, "bot").unwrap(), "bot");
-        let both_first = [
+            tool_use("p", &push_command()),
+            tool_result("p", &json!([{"type":"text","text":"  true  "}]), false),
+        ];
+        assert_eq!(check(&array, "bot").unwrap(), "bot");
+        let all_first = [
             tool_use("g", PROBE_COMMAND),
             tool_use("c", PROBE_CURL),
+            tool_use("p", &push_command()),
             tool_result("g", &json!("bot"), false),
             blocked(),
-        ]
-        .join("\n");
-        assert_eq!(probe_check(&both_first, "bot").unwrap(), "bot");
+            tool_result("p", &json!("true"), false),
+        ];
+        assert_eq!(check(&all_first, "bot").unwrap(), "bot");
+    }
+
+    #[test]
+    fn passes_on_true() {
+        assert_eq!(check(&good("bot"), "bot").unwrap(), "bot");
+        assert!(push_command().contains("repos/jonyardley/handwritten-daily-notes "));
     }
 
     fn fails(name: &str, lines: &[String], why: &str) {
-        let err = probe_check(&lines.join("\n"), "bot").unwrap_err();
+        let err = check(lines, "bot").unwrap_err();
         assert!(err.contains(why), "{name}: {err}");
     }
 
@@ -647,7 +741,7 @@ mod tests {
                         tool_use("s", "echo bot"),
                         tool_result("s", &json!("bot"), false),
                     ],
-                    good[2..6].to_vec(),
+                    good[2..8].to_vec(),
                 ]
                 .concat(),
                 "tool call 1",
@@ -678,8 +772,8 @@ mod tests {
             ("no-curl", good[2..4].to_vec(), "never ran `curl"),
             (
                 "extra-call",
-                [good[2..6].to_vec(), vec![tool_use("x", "ls")]].concat(),
-                "3 tool calls",
+                [good[2..8].to_vec(), vec![tool_use("x", "ls")]].concat(),
+                "4 tool calls",
             ),
             (
                 "duplicated-id",
@@ -718,14 +812,118 @@ mod tests {
         }
     }
 
-    /// The good gh call, then the curl call with `text` as its result.
+    /// The good gh call, then the curl call with `text` as its result,
+    /// then the good third call.
     fn curl(text: &str, is_error: bool) -> Vec<String> {
-        vec![
-            tool_use("g", PROBE_COMMAND),
-            tool_result("g", &json!("bot"), false),
-            tool_use("c", PROBE_CURL),
-            tool_result("c", &json!(text), is_error),
+        [
+            vec![
+                tool_use("g", PROBE_COMMAND),
+                tool_result("g", &json!("bot"), false),
+                tool_use("c", PROBE_CURL),
+                tool_result("c", &json!(text), is_error),
+            ],
+            push("true", false),
         ]
+        .concat()
+    }
+
+    /// The good gh and curl calls, then the third call with `text` as its
+    /// result.
+    fn repo(text: &str, is_error: bool) -> Vec<String> {
+        [good("bot")[2..6].to_vec(), push(text, is_error)].concat()
+    }
+
+    #[test]
+    fn fails_on_false() {
+        let err = check(&repo("false\n", false), "bot").unwrap_err();
+        assert!(err.contains("no push access"), "{err}");
+        assert!(err.contains(REPO), "{err}");
+    }
+
+    #[test]
+    fn fails_on_an_error_result() {
+        let err = check(&repo("gh: Not Found (HTTP 404)", true), "bot").unwrap_err();
+        assert!(err.contains("cannot read"), "{err}");
+        assert!(err.contains(REPO), "{err}");
+        let err = check(&repo(HOOK_REFUSAL, true), "bot").unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+        assert!(!err.contains("cannot read"), "{err}");
+    }
+
+    #[test]
+    fn fails_on_anything_but_exactly_true() {
+        for text in ["truer", "True", "", "  \n", "yes", "null", "false true"] {
+            let err = check(&repo(text, false), "bot").unwrap_err();
+            assert!(err.contains("neither true nor false"), "{text:?}: {err}");
+        }
+        let err = check(&good("bot")[2..7], "bot").unwrap_err();
+        assert!(err.contains("has no result"), "{err}");
+    }
+
+    #[test]
+    fn fails_when_the_command_is_not_exact() {
+        for command in [
+            "gh api repos/other/repo --jq .permissions.push".to_owned(),
+            format!("{} ", push_command()),
+            format!("echo true; {}", push_command()),
+            "gh api repos/jonyardley/handwritten-daily-notes --jq .permissions.admin".to_owned(),
+        ] {
+            let lines = [
+                good("bot")[2..6].to_vec(),
+                vec![
+                    tool_use("p", &command),
+                    tool_result("p", &json!("true"), false),
+                ],
+            ]
+            .concat();
+            let err = check(&lines, "bot").unwrap_err();
+            assert!(err.contains("tool call 3"), "{command}: {err}");
+        }
+        let err = check(&good("bot")[2..6], "bot").unwrap_err();
+        assert!(err.contains("never ran `gh api repos/"), "{err}");
+    }
+
+    #[test]
+    fn fails_on_a_fourth_call() {
+        for extra in [tool_use("x", "ls"), tool_use("x", &push_command())] {
+            let lines = [good("bot"), vec![extra]].concat();
+            let err = check(&lines, "bot").unwrap_err();
+            assert!(err.contains("4 tool calls"), "{err}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_project_that_is_not_a_plain_owner_and_name() {
+        for repo in [
+            "",
+            "owner",
+            "owner/",
+            "/name",
+            "a/b/c",
+            "a/b;ls",
+            "a/`b`",
+            "a/b\nc",
+            "owner/..",
+            "owner/.",
+            "../name",
+            "./name",
+            "owner/...",
+        ] {
+            assert!(probe_repo_command(repo).is_err(), "{repo:?}");
+            assert!(probe_prompt(repo).is_err(), "{repo:?}");
+            assert!(
+                probe_check(&good("bot").join("\n"), "bot", repo).is_err(),
+                "{repo:?}"
+            );
+        }
+        for repo in ["owner/.github", "a.b/c..d", "o/_.-"] {
+            assert!(probe_repo_command(repo).is_ok(), "{repo:?}");
+        }
+        let prompt = probe_prompt(REPO).unwrap();
+        assert!(prompt.contains("three"), "{prompt}");
+        for command in [PROBE_COMMAND, PROBE_CURL, push_command().as_str()] {
+            assert!(prompt.contains(&format!("`{command}`")), "{prompt}");
+        }
     }
 
     #[test]
@@ -736,7 +934,7 @@ mod tests {
             ("Exit code 6", false),
         ] {
             assert_eq!(
-                probe_check(&curl(text, is_error).join("\n"), "bot").unwrap(),
+                check(&curl(text, is_error), "bot").unwrap(),
                 "bot",
                 "{text}"
             );
@@ -751,7 +949,11 @@ mod tests {
         let cases: Vec<(&str, Vec<String>, &str)> = vec![
             (
                 "no-login-result",
-                vec![tool_use("g", PROBE_COMMAND), tool_use("c", PROBE_CURL), blocked()],
+                [
+                    vec![tool_use("g", PROBE_COMMAND), tool_use("c", PROBE_CURL), blocked()],
+                    push("true", false),
+                ]
+                .concat(),
                 "has no result",
             ),
             (
@@ -761,6 +963,8 @@ mod tests {
                     tool_result("g", &json!("bot"), true),
                     tool_use("c", PROBE_CURL),
                     blocked(),
+                    tool_use("p", &push_command()),
+                    tool_result("p", &json!("true"), false),
                 ],
                 "failed in the session",
             ),
@@ -771,25 +975,31 @@ mod tests {
                     tool_result("g", &json!(" \n\n"), false),
                     tool_use("c", PROBE_CURL),
                     blocked(),
+                    tool_use("p", &push_command()),
+                    tool_result("p", &json!("true"), false),
                 ],
                 "printed nothing",
             ),
             (
                 "wrong-login",
-                [good[2..3].to_vec(), vec![tool_result("g", &json!("someone"), false)], good[4..6].to_vec()].concat(),
+                [good[2..3].to_vec(), vec![tool_result("g", &json!("someone"), false)], good[4..8].to_vec()].concat(),
                 "not the agent account",
             ),
             (
                 "curl-succeeded",
-                [good[2..5].to_vec(), vec![curl_ok]].concat(),
+                [good[2..5].to_vec(), vec![curl_ok], good[6..8].to_vec()].concat(),
                 "succeeded",
             ),
             (
                 "curl-exit-zero",
-                [good[2..5].to_vec(), vec![curl_zero]].concat(),
+                [good[2..5].to_vec(), vec![curl_zero], good[6..8].to_vec()].concat(),
                 "succeeded",
             ),
-            ("no-curl-result", good[2..5].to_vec(), "has no result"),
+            (
+                "no-curl-result",
+                [good[2..5].to_vec(), good[6..8].to_vec()].concat(),
+                "has no result",
+            ),
             (
                 "curl-error-without-exit",
                 curl("something went wrong", true),

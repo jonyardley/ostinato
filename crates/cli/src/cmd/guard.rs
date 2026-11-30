@@ -389,8 +389,11 @@ const PROBE_POLL: Duration = Duration::from_millis(50);
 
 /// Runs `osti guard probe`: starts a short session in `worktree` with the
 /// value `osti guard sandbox-settings` prints, and passes only when gh in
-/// that session's sandbox answers as the agent account and a request to a
-/// host off the sandbox's list fails. Any doubt fails.
+/// that session's sandbox answers as the agent account, a request to a
+/// host off the sandbox's list fails, and gh can read the project's
+/// repository, named in the project file on origin/main of the current
+/// directory, and says the account holds push rights there. Any doubt
+/// fails.
 fn probe(worktree: &Path) -> CmdResult {
     let account = match ostinato_guard::Agent::from_env(|var| std::env::var_os(var))? {
         ostinato_guard::Agent::Account(identity) => identity.account().to_owned(),
@@ -419,15 +422,21 @@ fn probe(worktree: &Path) -> CmdResult {
     } else {
         "claude".into()
     };
+    let project = ostinato_project::load(&ostinato_project::CheckOptions::default())
+        .map_err(|why| format!("probe failed: {why}"))?;
+    let repo = project.settings.project;
+    let prompt =
+        ostinato_guard::probe_prompt(&repo).map_err(|why| format!("probe failed: {why}"))?;
     let settings = ostinato_guard::sandbox_settings(worktree)?;
-    let stream = run_session(&program, worktree, &settings, timeout)?;
-    let login = ostinato_guard::probe_check(&stream, &account)
+    let stream = run_session(&program, worktree, &prompt, &settings, timeout)?;
+    let login = ostinato_guard::probe_check(&stream, &account, &repo)
         .map_err(|why| format!("probe failed: {why}"))?;
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "osti guard probe: a sandboxed session in {} reaches GitHub as {login} and \
-         nothing off the host list",
+        "osti guard probe: a sandboxed session in {} reaches GitHub as {login}, can \
+         read {repo}, where the account holds push rights, and reaches nothing off \
+         the host list",
         worktree.display()
     )
     .and_then(|()| out.flush())
@@ -435,12 +444,13 @@ fn probe(worktree: &Path) -> CmdResult {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Runs the probe session with `settings` as its `--settings` value, the
-/// way a loop passes it, and returns what it printed. It runs in a process
-/// group of its own, so stopping it stops whatever it started.
+/// Runs the probe session on `prompt` with `settings` as its `--settings`
+/// value, the way a loop passes it, and returns what it printed. It runs
+/// in a process group of its own, so stopping it stops whatever it started.
 fn run_session(
     program: &std::ffi::OsStr,
     worktree: &Path,
+    prompt: &str,
     settings: &str,
     timeout: Duration,
 ) -> Result<String, String> {
@@ -451,7 +461,7 @@ fn run_session(
     let mut child = Command::new(program)
         .args([
             "-p",
-            ostinato_guard::PROBE_PROMPT,
+            prompt,
             "--setting-sources",
             "project,local",
             "--settings",
