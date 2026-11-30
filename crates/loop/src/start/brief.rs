@@ -111,6 +111,30 @@ mod tests {
     }
 
     #[test]
+    fn says_no_human_reads_it_and_overrides_personal_reply_rules() {
+        let brief = builder_brief(&input());
+        assert!(brief.contains("No human reads your final message"));
+        assert!(brief.contains("personal CLAUDE.md") && brief.contains("do not apply to you"));
+        assert!(brief.contains("Never ask the owner to run a command"));
+    }
+
+    #[test]
+    fn forbids_closing_keywords_and_asks_for_refs() {
+        let brief = builder_brief(&input());
+        for word in ["(close,", " closes,", " fixes,", " resolves)"] {
+            assert!(brief.contains(word), "{word:?} missing");
+        }
+        assert!(brief.contains("\"Refs #12\""));
+    }
+
+    #[test]
+    fn the_override_comes_before_the_project() {
+        let brief = builder_brief(&input());
+        let over = brief.find("No human reads").unwrap_or(usize::MAX);
+        assert!(over < brief.find("## The project").unwrap_or(0));
+    }
+
+    #[test]
     fn placeholders_inside_the_inputs_stay_as_written() {
         let brief = builder_brief(&BriefInput {
             plan: "Print {{checks}} and {{issue}}.",
