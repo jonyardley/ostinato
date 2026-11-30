@@ -124,20 +124,8 @@ impl ParkCode {
     #[must_use]
     pub fn question(self, detail: Option<&str>) -> String {
         let (situation, ask) = self.parts();
-        match detail.map(str::trim).filter(|text| !text.is_empty()) {
-            Some(text) => {
-                let (words, cut) = match text.char_indices().nth(DETAIL_CAP) {
-                    Some((end, _)) => (&text[..end], true),
-                    None => (text, false),
-                };
-                let fence = "`".repeat(longest_backtick_run(words).max(2) + 1);
-                let cut_line = if cut {
-                    "\n\nThat is the first 4,000 characters of what it said."
-                } else {
-                    ""
-                };
-                format!("{situation} It said:\n\n{fence}\n{words}\n{fence}{cut_line}\n\n{ask}")
-            }
+        match detail.and_then(quoted) {
+            Some(quote) => format!("{situation} It said:\n\n{quote}\n\n{ask}"),
             None => format!("{situation} {ask}"),
         }
     }
@@ -157,7 +145,43 @@ impl ParkCode {
     }
 }
 
+/// The question for a session that ended its turn with no commit on
+/// `branch`: `said` is its last message, untrusted and fenced as in
+/// [`ParkCode::question`], and `uncommitted` says its worktree holds work.
+#[must_use]
+pub fn no_commit_question(branch: &str, said: Option<&str>, uncommitted: bool) -> String {
+    let left = if uncommitted {
+        ", and left uncommitted work in its worktree"
+    } else {
+        ""
+    };
+    let situation = format!("The session ended its turn with no commit on `{branch}`{left}.");
+    let ask = ParkCode::Waiting.parts().1;
+    match said.and_then(quoted) {
+        Some(quote) => format!("{situation} Its last message was:\n\n{quote}\n\n{ask}"),
+        None => format!("{situation} Its transcript holds no message from it to quote. {ask}"),
+    }
+}
+
 const DETAIL_CAP: usize = 4_000;
+
+fn quoted(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (words, cut) = match text.char_indices().nth(DETAIL_CAP) {
+        Some((end, _)) => (&text[..end], true),
+        None => (text, false),
+    };
+    let fence = "`".repeat(longest_backtick_run(words).max(2) + 1);
+    let cut_line = if cut {
+        "\n\nThat is the first 4,000 characters of what it said."
+    } else {
+        ""
+    };
+    Some(format!("{fence}\n{words}\n{fence}{cut_line}"))
+}
 
 fn longest_backtick_run(text: &str) -> usize {
     let mut longest = 0;
@@ -307,6 +331,47 @@ mod tests {
             assert_eq!(code.question(Some(" \n ")), code.question(None));
             assert_eq!(code.question(Some("")), code.question(None));
         }
+    }
+
+    #[test]
+    fn a_turn_with_no_commit_names_the_branch_and_quotes_the_last_message() {
+        let question = no_commit_question("loop/7", Some(" The hook refused the commit.\n"), false);
+        assert_eq!(
+            question,
+            "The session ended its turn with no commit on `loop/7`. Its last message was:\n\n\
+             ```\nThe hook refused the commit.\n```\n\nWhat does it need?"
+        );
+        let question = no_commit_question("loop/7", Some("Stuck on ``` fences."), true);
+        assert!(
+            question.starts_with(
+                "The session ended its turn with no commit on `loop/7`, and left uncommitted \
+                 work in its worktree. Its last message was:\n\n````\nStuck on ``` fences.\n````\n"
+            ),
+            "{question}"
+        );
+        assert!(question.ends_with("What does it need?"), "{question}");
+    }
+
+    #[test]
+    fn a_turn_with_no_commit_and_nothing_to_quote_says_so() {
+        for said in [None, Some(""), Some(" \n")] {
+            assert_eq!(
+                no_commit_question("loop/7", said, false),
+                "The session ended its turn with no commit on `loop/7`. Its transcript holds no \
+                 message from it to quote. What does it need?"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_last_message_is_cut_like_other_quotes() {
+        let words = "é".repeat(70_000);
+        let question = no_commit_question("loop/7", Some(&words), false);
+        assert_eq!(question.matches('é').count(), DETAIL_CAP);
+        assert!(
+            question.contains("\n```\n\nThat is the first 4,000 characters of what it said.\n\n")
+        );
+        assert!(question.ends_with("What does it need?"));
     }
 
     fn after(code: Option<ParkCode>) -> Option<ParkCode> {

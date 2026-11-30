@@ -441,6 +441,39 @@ pub fn latest_write(
     Ok(LatestWrite::across(transcript, &subagents, &background))
 }
 
+/// The text of the last assistant message in the transcript of session
+/// `transcript_id`, run in `cwd`; `None` when there is no such file or
+/// no assistant text in it.
+#[must_use]
+pub fn last_said(dirs: &ClaudeDirs, cwd: &Path, transcript_id: &str) -> Option<String> {
+    let folder = project_folder(cwd).ok()?;
+    let path = dirs
+        .projects
+        .join(folder)
+        .join(format!("{transcript_id}.jsonl"));
+    let text = fs::read_to_string(path).ok()?;
+    text.lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line.get("type").and_then(Value::as_str) == Some("assistant"))
+        .find_map(|line| assistant_text(&line))
+}
+
+fn assistant_text(line: &Value) -> Option<String> {
+    let content = line.get("message")?.get("content")?;
+    let text = match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => return None,
+    };
+    Some(text).filter(|text| !text.trim().is_empty())
+}
+
 // Claude Code 2.1.332 replaces each UTF-16 unit that is not an ASCII letter or digit, and past 200 adds a hash.
 fn project_folder(cwd: &Path) -> Result<String, SessionError> {
     let text = cwd
@@ -1212,5 +1245,53 @@ mod tests {
         assert_eq!(latest(), None);
         std::os::unix::fs::symlink(root.join("elsewhere/log"), tasks.join("b4.output")).unwrap();
         assert_eq!(latest(), Some(5_000));
+    }
+
+    #[test]
+    fn the_last_assistant_text_is_read_from_the_transcript() {
+        let root = scratch("last-said");
+        let dirs = ClaudeDirs {
+            projects: root.join("projects"),
+            temp: root.join("temp"),
+        };
+        let cwd = Path::new("/work/repo-7");
+        let said = || last_said(&dirs, cwd, "s-1");
+        assert_eq!(said(), None);
+
+        let project = dirs.projects.join("-work-repo-7");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join("s-1.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                r#"{"type":"user","message":{"role":"user","content":"Build it."}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(said(), None);
+
+        fs::write(
+            &path,
+            concat!(
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"First."}]}}"#,
+                "\n",
+                "not json\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"The hook refused."},{"type":"tool_use","name":"Bash"},{"type":"text","text":"So I stopped."}]}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"  "}]}}"#,
+                "\n",
+                r#"{"type":"user","message":{"role":"user","content":"ok"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            said().as_deref(),
+            Some("The hook refused.\n\nSo I stopped.")
+        );
+        assert_eq!(last_said(&dirs, cwd, "s-2"), None);
     }
 }

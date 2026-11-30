@@ -25,7 +25,7 @@ use ostinato_loop::limits::{Limits, SPEND_WINDOW_HOURS};
 use ostinato_loop::lines::{
     AttemptRef, Stamp, Stop, attempt_ended, park_lines, picked, run_ended, run_started,
 };
-use ostinato_loop::park::ParkCode;
+use ostinato_loop::park::{ParkCode, no_commit_question};
 use ostinato_loop::price::price_sessions;
 use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId};
 use ostinato_loop::spend::spend_gate;
@@ -259,6 +259,7 @@ fn builder(
             .into());
     }
     watch.started = now().saturating_sub(debug_number(STARTED_AGO_VAR).unwrap_or(0));
+    let cut = head_of(&worktree.path);
     let id = match session::start(command, watch.claude) {
         Ok(id) => id,
         Err(err @ (SessionError::Untrusted { .. } | SessionError::NotProgram { .. })) => {
@@ -328,7 +329,8 @@ fn builder(
             }
         },
         Watched::Park(code, detail) => {
-            let said = park_in.park(code, Opened::Not, None, detail.as_deref(), &sessions, &priced);
+            let watched = (code, detail.as_deref());
+            let said = park_in.watched(watched, cut.as_deref(), watch.dirs, &sessions, &priced);
             format!("{said}{stopped}")
         }
         Watched::Interrupted => log.ended(
@@ -413,7 +415,59 @@ fn leftovers(worktree: &Worktree, opened: Opened) -> String {
             "Before adding the ready label again, remove the worktree `{folder}` in the checkout \
              and the branch `{branch}`, there and on GitHub, or the next run cannot start."
         ),
+        Opened::NotUncommitted => format!(
+            "The worktree `{folder}` holds uncommitted work: commit or copy it before removing \
+             the worktree. {}",
+            leftovers(worktree, Opened::Not)
+        ),
     }
+}
+
+/// When a session parked as `waiting` made no commit past `cut`, the
+/// question that says so with its last message, and where the draft
+/// stands; `None` when it committed or git cannot tell.
+fn no_commit(
+    worktree: &Worktree,
+    cut: Option<&str>,
+    dirs: &ClaudeDirs,
+    transcript: Option<&str>,
+) -> Option<(String, Opened)> {
+    let range = format!("{}..refs/heads/{}", cut?, worktree.branch);
+    let counted = git_untrusted(&worktree.path, &["rev-list", "--count", &range]).ok()?;
+    if !counted.status.success() {
+        return None;
+    }
+    let count: u64 = String::from_utf8(counted.stdout)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    if count != 0 {
+        return None;
+    }
+    let uncommitted = git_in(&worktree.path, &["status", "--porcelain"])
+        .is_ok_and(|status| status.status.success() && !status.stdout.trim_ascii().is_empty());
+    let said = transcript.and_then(|id| {
+        session::last_said(dirs, &worktree.path, id).or_else(|| {
+            let real = std::fs::canonicalize(&worktree.path).ok()?;
+            session::last_said(dirs, &real, id)
+        })
+    });
+    let opened = if uncommitted {
+        Opened::NotUncommitted
+    } else {
+        Opened::Not
+    };
+    Some((
+        no_commit_question(&worktree.branch, said.as_deref(), uncommitted),
+        opened,
+    ))
+}
+
+fn head_of(dir: &Path) -> Option<String> {
+    let out = git_in(dir, &["rev-parse", "--verify", "HEAD"]).ok()?;
+    let sha = String::from_utf8(out.stdout).ok()?;
+    out.status.success().then(|| sha.trim().to_owned())
 }
 
 // The draft and the wait for its CI
@@ -433,11 +487,13 @@ struct Built<'a> {
     priced: &'a BTreeMap<String, f64>,
 }
 
-/// Where the draft stands when an attempt ends: not tried, tried with no
-/// number known, or open as this number.
+/// Where the draft stands when an attempt ends: not tried, not tried
+/// with uncommitted work in the worktree, tried with no number known, or
+/// open as this number.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Opened {
     Not,
+    NotUncommitted,
     Unknown,
     Draft(u64),
 }
@@ -480,7 +536,7 @@ impl ParkIn<'_> {
             log.issue
         );
         let told = match opened {
-            Opened::Not => None,
+            Opened::Not | Opened::NotUncommitted => None,
             Opened::Unknown => Some(
                 "osti loop was stopped while it opened the draft pull request for this issue, \
                  so a draft may be open. Review it or close it by hand."
@@ -1040,6 +1096,24 @@ impl ParkIn<'_> {
             said.push_str(&part);
         }
         not_told(&untold, said)
+    }
+
+    /// Parks a session the watch stopped with `code`; one parked as
+    /// `waiting` with no commit past `cut` gets the question that says so.
+    fn watched(
+        &self,
+        (code, detail): (ParkCode, Option<&str>),
+        cut: Option<&str>,
+        dirs: &ClaudeDirs,
+        sessions: &[String],
+        priced: &BTreeMap<String, f64>,
+    ) -> String {
+        let transcript = sessions.first().map(String::as_str);
+        let (asked, opened) = (code == ParkCode::Waiting)
+            .then(|| no_commit(self.worktree, cut, dirs, transcript))
+            .flatten()
+            .map_or((None, Opened::Not), |(asked, opened)| (Some(asked), opened));
+        self.park(code, opened, asked.as_deref(), detail, sessions, priced)
     }
 
     /// A worktree or branch left by an earlier attempt: no attempt starts,

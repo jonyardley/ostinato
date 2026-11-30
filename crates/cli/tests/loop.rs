@@ -2328,3 +2328,100 @@ fn loop_issue_reads_only_the_branch_itself_from_origin() -> TestResult {
     let run = run_in(&world, &[])?;
     no_draft(&world, &run, NOT_PUSHED)
 }
+
+/// A session that goes idle with no state Claude Code names, after `start`,
+/// whose transcript ends with the builder's last message.
+fn idle(name: &str, start: String) -> Result<(World, Run), Box<dyn Error>> {
+    let fakes = Fakes {
+        start,
+        agents: &["issue-7"],
+        ..Fakes::default()
+    };
+    let world = world(name, &fakes, TOML)?;
+    let listed = std::fs::read_to_string(world.dir.join("agents-1.json"))?;
+    let stateless = listed
+        .replace(",\"state\":\"working\"", "")
+        .replace("\"status\":\"busy\"", "\"status\":\"idle\"");
+    assert!(!stateless.contains("state\""), "{stateless}");
+    for file in ["agents-1.json", "agents-last.json"] {
+        std::fs::write(world.dir.join(file), &stateless)?;
+    }
+    let folder: String = world
+        .worktree()
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let project = world.dir.join("claude/projects").join(folder);
+    std::fs::create_dir_all(&project)?;
+    std::fs::write(
+        project.join(format!("{SESSION}.jsonl")),
+        concat!(
+            r#"{"type":"user","message":{"role":"user","content":"Build it."}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"The pre-commit hook refused the commit, so the fix is staged."}]}}"#,
+            "\n",
+        ),
+    )?;
+    let run = run_in(&world, &[])?;
+    Ok((world, run))
+}
+
+#[test]
+fn loop_issue_parks_a_turn_with_no_commit_with_the_builders_last_message() -> TestResult {
+    let (world, run) = idle(
+        "no-commit",
+        format!("echo 'half done' > wip.txt\n{STARTED}"),
+    )?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("handwritten-daily-notes#7 parked with waiting"),
+        "{}",
+        run.stderr
+    );
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert_eq!(
+        comment,
+        "The session ended its turn with no commit on `loop/7`, and left uncommitted work in \
+         its worktree. Its last message was:\n\n```\nThe pre-commit hook refused the commit, so \
+         the fix is staged.\n```\n\nWhat does it need?\n\nThe worktree \
+         `.claude/worktrees/handwritten-daily-notes-7` holds uncommitted work: commit or copy \
+         it before removing the worktree. Before adding the ready label again, remove the \
+         worktree `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch \
+         `loop/7`, there and on GitHub, or the next run cannot start."
+    );
+    assert!(!comment.contains(&world.dir.to_string_lossy().into_owned()));
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(record.contains("\"reason\":\"waiting\""), "{record}");
+    assert!(record.contains("no commit on `loop/7`"), "{record}");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_turn_with_a_commit_as_before() -> TestResult {
+    let (world, run) = idle(
+        "idle-committed",
+        format!("echo 'half done' > wip.txt\n{COMMIT} -m 'Part one'\n{STARTED}"),
+    )?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert_eq!(comment, question(ParkCode::Waiting));
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_clean_turn_with_no_commit_with_todays_leftovers() -> TestResult {
+    let (world, run) = idle("no-commit-clean", STARTED.to_owned())?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert_eq!(
+        comment,
+        "The session ended its turn with no commit on `loop/7`. Its last message was:\n\n```\n\
+         The pre-commit hook refused the commit, so the fix is staged.\n```\n\nWhat does it \
+         need?\n\nBefore adding the ready label again, remove the worktree \
+         `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch `loop/7`, \
+         there and on GitHub, or the next run cannot start."
+    );
+    Ok(())
+}
