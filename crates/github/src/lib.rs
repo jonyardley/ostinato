@@ -704,10 +704,13 @@ fn is_sha(sha: &str) -> bool {
 #[non_exhaustive]
 pub enum Checks {
     /// Every required check has a successful run or status on the commit,
-    /// and nothing on it failed.
+    /// and nothing on it failed. On a draft, a required check that was
+    /// only skipped is set aside, and at least one other must succeed, so
+    /// a draft can pass while a main CI job skipped, as GitHub's merge does.
     Pass,
-    /// A check run or status failed, was cancelled or timed out, or a
-    /// required check was only skipped or neutral.
+    /// A check run or status failed, was cancelled or timed out, a
+    /// required check was only neutral, or only skipped when the pull
+    /// request is not a draft. On a draft, every required check skipped.
     Fail,
     /// A required check has no result yet, or is still to finish.
     Pending,
@@ -717,7 +720,7 @@ pub enum Checks {
 }
 
 /// The checks on commit `sha` in `repo`, against `base`'s required
-/// checks, as the agent.
+/// checks, as the agent, for a pull request that is a `draft` or not.
 ///
 /// # Errors
 ///
@@ -727,8 +730,9 @@ pub fn commit_checks(
     repo: &str,
     base: &str,
     sha: &str,
+    draft: bool,
 ) -> Result<Checks, GithubError> {
-    commit_checks_with(gh, repo, base, sha)
+    commit_checks_with(gh, repo, base, sha, draft)
 }
 
 /// The checks on commit `sha` in `repo` through `runner`. The required
@@ -738,7 +742,8 @@ pub fn commit_checks(
 /// app it is pinned to; the results from the commit's check runs and its
 /// commit statuses, both pinned to `sha`, so a later push never changes
 /// the answer. Any read that fails leaves the required checks unknown and
-/// is an error.
+/// is an error. On a `draft`, a required check that only skipped is set
+/// aside, since workflows such as pr-body skip on drafts.
 ///
 /// # Errors
 ///
@@ -752,6 +757,7 @@ pub fn commit_checks_with(
     repo: &str,
     base: &str,
     sha: &str,
+    draft: bool,
 ) -> Result<Checks, GithubError> {
     IssueRef::new(repo, 1).check()?;
     check_branch(base)?;
@@ -786,7 +792,7 @@ pub fn commit_checks_with(
     let runs = run_for_output(runner, "gh api", &["api", "--method=GET", &runs], "")?;
     let statuses = format!("repos/{repo}/commits/{sha}/status?per_page=100");
     let statuses = run_for_output(runner, "gh api", &["api", "--method=GET", &statuses], "")?;
-    judge(&required, &runs, &statuses)
+    judge(&required, &runs, &statuses, draft)
 }
 
 /// Each required check: its name, and the app it is pinned to, if any. A
@@ -906,6 +912,7 @@ enum Seen {
     Passed,
     Failed,
     Pending,
+    Skipped,
     SkippedOrNeutral,
 }
 
@@ -939,8 +946,14 @@ fn one_page<'a>(answer: &'a Value, list: &str, what: &str) -> Result<&'a Vec<Val
 /// checks. Any failure is a fail, required or not. Each required check
 /// then needs a success, from a check run by its pinned app when it has
 /// one, so a same-named run or status from elsewhere never counts; one
-/// only skipped or neutral is a fail.
-fn judge(required: &Required, runs: &str, statuses: &str) -> Result<Checks, GithubError> {
+/// only skipped or neutral is a fail. On a `draft`, one only skipped is
+/// set aside instead, and the rest need at least one success.
+fn judge(
+    required: &Required,
+    runs: &str,
+    statuses: &str,
+    draft: bool,
+) -> Result<Checks, GithubError> {
     let runs: Value = serde_json::from_str(runs).map_err(|_| unreadable("check runs"))?;
     let statuses: Value =
         serde_json::from_str(statuses).map_err(|_| unreadable("commit statuses"))?;
@@ -954,7 +967,8 @@ fn judge(required: &Required, runs: &str, statuses: &str) -> Result<Checks, Gith
         let conclusion = run.get("conclusion").and_then(Value::as_str);
         let seen = match (status, conclusion) {
             (Some("completed"), Some("success")) => Seen::Passed,
-            (Some("completed"), Some("neutral" | "skipped")) => Seen::SkippedOrNeutral,
+            (Some("completed"), Some("skipped")) => Seen::Skipped,
+            (Some("completed"), Some("neutral")) => Seen::SkippedOrNeutral,
             (Some("completed"), Some(other)) if !matches!(other, "stale" | "action_required") => {
                 Seen::Failed
             }
@@ -983,6 +997,7 @@ fn judge(required: &Required, runs: &str, statuses: &str) -> Result<Checks, Gith
         return Ok(Checks::Fail);
     }
     let mut pending = false;
+    let mut passed = false;
     for (name, app) in required {
         let results: Vec<Seen> = reports
             .iter()
@@ -991,14 +1006,18 @@ fn judge(required: &Required, runs: &str, statuses: &str) -> Result<Checks, Gith
             .collect();
         if results.is_empty() || results.contains(&Seen::Pending) {
             pending = true;
-        } else if !results.contains(&Seen::Passed) {
+        } else if results.contains(&Seen::Passed) {
+            passed = true;
+        } else if !(draft && results.iter().all(|seen| *seen == Seen::Skipped)) {
             return Ok(Checks::Fail);
         }
     }
     Ok(if pending {
         Checks::Pending
-    } else {
+    } else if passed || !draft {
         Checks::Pass
+    } else {
+        Checks::Fail
     })
 }
 
@@ -1324,7 +1343,97 @@ mod tests {
             .iter()
             .map(|name| ((*name).to_owned(), None))
             .collect();
-        judge(&required, &runs(check_runs), &statuses(commit_statuses)).unwrap()
+        judge(
+            &required,
+            &runs(check_runs),
+            &statuses(commit_statuses),
+            false,
+        )
+        .unwrap()
+    }
+
+    fn judged_draft(required: &[&str], check_runs: &[(&str, &str, Option<&str>)]) -> Checks {
+        let required = required
+            .iter()
+            .map(|name| ((*name).to_owned(), None))
+            .collect();
+        judge(&required, &runs(check_runs), &statuses(&[]), true).unwrap()
+    }
+
+    #[test]
+    fn on_a_draft_any_skipped_only_required_check_is_set_aside_if_another_passed() {
+        let required = ["check", "lint"];
+        let check = ("check", "completed", Some("skipped"));
+        let lint = ("lint", "completed", Some("success"));
+        assert_eq!(judged_draft(&required, &[check, lint]), Checks::Pass);
+        assert_eq!(judged(&required, &[check, lint], &[]), Checks::Fail);
+    }
+
+    #[test]
+    fn off_a_draft_an_empty_required_set_still_passes() {
+        let none = Required::new();
+        assert_eq!(
+            judge(&none, &runs(&[]), &statuses(&[]), false).unwrap(),
+            Checks::Pass
+        );
+        assert_eq!(
+            judge(&none, &runs(&[]), &statuses(&[]), true).unwrap(),
+            Checks::Fail
+        );
+    }
+
+    #[test]
+    fn on_a_draft_a_skipped_only_required_check_is_set_aside() {
+        let check = ("check", "completed", Some("success"));
+        let pr_body = ("pr-body", "completed", Some("skipped"));
+        let required = ["check", "pr-body"];
+        assert_eq!(judged_draft(&required, &[check, pr_body]), Checks::Pass);
+        assert_eq!(judged(&required, &[check, pr_body], &[]), Checks::Fail);
+        assert_eq!(judged_draft(&required, &[pr_body]), Checks::Pending);
+        assert_eq!(
+            judged_draft(
+                &required,
+                &[("check", "completed", Some("skipped")), pr_body]
+            ),
+            Checks::Fail
+        );
+        assert_eq!(judged_draft(&["pr-body"], &[pr_body]), Checks::Fail);
+        assert_eq!(
+            judged_draft(&required, &[("check", "in_progress", None), pr_body]),
+            Checks::Pending
+        );
+        assert_eq!(
+            judged_draft(
+                &required,
+                &[("check", "completed", Some("failure")), pr_body]
+            ),
+            Checks::Fail
+        );
+        assert_eq!(
+            judged_draft(
+                &required,
+                &[check, pr_body, ("lint", "completed", Some("failure"))]
+            ),
+            Checks::Fail
+        );
+        assert_eq!(
+            judged_draft(
+                &required,
+                &[check, ("pr-body", "completed", Some("neutral"))]
+            ),
+            Checks::Fail
+        );
+        assert_eq!(
+            judged_draft(
+                &required,
+                &[check, pr_body, ("pr-body", "completed", Some("neutral"))]
+            ),
+            Checks::Fail
+        );
+        assert_eq!(
+            judged_draft(&required, &[check, pr_body, ("pr-body", "queued", None)]),
+            Checks::Pending
+        );
     }
 
     #[test]
@@ -1458,7 +1567,7 @@ mod tests {
                     Ran::printed(runs(&[("check", "completed", Some("success"))]))
                 })
             });
-            let err = commit_checks_with(&gh, "o/r", "main", SHA).unwrap_err();
+            let err = commit_checks_with(&gh, "o/r", "main", SHA, false).unwrap_err();
             assert!(matches!(err, GithubError::Failed { .. }), "{status} {err}");
             assert_eq!(endpoints(&gh), [RULES, CLASSIC]);
         }
@@ -1498,7 +1607,7 @@ mod tests {
             .into()
         );
         let pr_body = statuses(&[("pr-body", "success")]);
-        let judged = |runs: &str, statuses: &str| judge(&required, runs, statuses).unwrap();
+        let judged = |runs: &str, statuses: &str| judge(&required, runs, statuses, false).unwrap();
         assert_eq!(
             judged(&pinned_runs(&[("check", 15368)]), &pr_body),
             Checks::Pass
@@ -1538,7 +1647,7 @@ mod tests {
         .unwrap();
         assert_eq!(required.len(), 3);
         let none = statuses(&[]);
-        let judged = |runs: &str| judge(&required, runs, &none).unwrap();
+        let judged = |runs: &str| judge(&required, runs, &none, false).unwrap();
         for one in [15368, 777, 999] {
             assert_eq!(
                 judged(&pinned_runs(&[("check", one)])),
@@ -1587,7 +1696,7 @@ mod tests {
                 NOT_PROTECTED.to_owned()
             }))
         });
-        let err = commit_checks_with(&gh, "o/r", "main", SHA).unwrap_err();
+        let err = commit_checks_with(&gh, "o/r", "main", SHA, false).unwrap_err();
         assert!(matches!(err, GithubError::Answer(_)), "{err}");
         assert_eq!(endpoints(&gh), [RULES]);
     }
@@ -1615,7 +1724,7 @@ mod tests {
             }))
         });
         assert_eq!(
-            commit_checks_with(&gh, "o/r", "main", SHA).unwrap(),
+            commit_checks_with(&gh, "o/r", "main", SHA, false).unwrap(),
             Checks::NoRequiredChecks
         );
         assert_eq!(endpoints(&gh), [RULES, CLASSIC]);
@@ -1627,7 +1736,7 @@ mod tests {
             }))
         });
         assert_eq!(
-            commit_checks_with(&no_checks, "o/r", "main", SHA).unwrap(),
+            commit_checks_with(&no_checks, "o/r", "main", SHA, false).unwrap(),
             Checks::NoRequiredChecks
         );
         assert_eq!(endpoints(&no_checks), [RULES, CLASSIC]);
@@ -1641,7 +1750,7 @@ mod tests {
             })
         });
         assert_eq!(
-            commit_checks_with(&skipped, "o/r", "main", SHA).unwrap(),
+            commit_checks_with(&skipped, "o/r", "main", SHA, false).unwrap(),
             Checks::NoRequiredChecks
         );
     }
@@ -1662,7 +1771,7 @@ mod tests {
             }))
         });
         assert_eq!(
-            commit_checks_with(&gh, "o/r", "main", SHA).unwrap(),
+            commit_checks_with(&gh, "o/r", "main", SHA, false).unwrap(),
             Checks::Pass
         );
         assert_eq!(
@@ -1685,7 +1794,7 @@ mod tests {
                 Ran::failed("exit 1", "HTTP 502: Bad Gateway\n")
             })
         });
-        let err = commit_checks_with(&gh, "o/r", "main", SHA).unwrap_err();
+        let err = commit_checks_with(&gh, "o/r", "main", SHA, false).unwrap_err();
         assert!(matches!(err, GithubError::Failed { .. }), "{err}");
     }
 
@@ -1703,7 +1812,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    commit_checks_with(&gh, "o/r", base, sha),
+                    commit_checks_with(&gh, "o/r", base, sha, false),
                     Err(GithubError::Invalid(_))
                 ),
                 "{base} {sha}"
@@ -1725,7 +1834,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    judge(&required, printed, &none),
+                    judge(&required, printed, &none, false),
                     Err(GithubError::Answer(_))
                 ),
                 "{printed}"
@@ -1735,7 +1844,7 @@ mod tests {
         for printed in ["{}", r#"{"total_count":2,"statuses":[]}"#] {
             assert!(
                 matches!(
-                    judge(&required, &no_runs, printed),
+                    judge(&required, &no_runs, printed, false),
                     Err(GithubError::Answer(_))
                 ),
                 "{printed}"

@@ -1933,6 +1933,17 @@ fn loop_issue_parks_after_the_draft_when_ci_fails() -> TestResult {
 }
 
 #[test]
+fn loop_issue_passes_ci_when_a_required_check_skips_on_the_draft() -> TestResult {
+    let fakes = Fakes {
+        required: r#"echo '{"protected":true,"protection":{"required_status_checks":{"contexts":["check","pr-body"]}}}'"#,
+        runs: r#"echo '{"total_count":2,"check_runs":[{"name":"check","status":"completed","conclusion":"success","app":{"id":15368}},{"name":"pr-body","status":"completed","conclusion":"skipped","app":{"id":15368}}]}'"#.to_owned(),
+        ..Fakes::default()
+    };
+    let (world, run) = run("draft-skips", &fakes)?;
+    drafted(&world, &run)
+}
+
+#[test]
 fn loop_issue_parks_after_the_draft_when_main_requires_no_checks() -> TestResult {
     let fakes = Fakes {
         required: r#"echo '{"protected":false}'"#,
