@@ -4,7 +4,7 @@
 //! first step that fails, then runs the session until it finishes or
 //! parks, then opens the draft as the agent and waits for its CI. Bare `osti loop` and `osti loop stop` are not built yet.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
@@ -330,7 +330,8 @@ fn builder(
         },
         Watched::Park(code, detail) => {
             let watched = (code, detail.as_deref());
-            let said = park_in.watched(watched, cut.as_deref(), watch.dirs, &sessions, &priced);
+            let cut = cut.as_deref().filter(|_| stopped.is_empty());
+            let said = park_in.watched(watched, cut, watch.dirs, &sessions, &priced);
             format!("{said}{stopped}")
         }
         Watched::Interrupted => log.ended(
@@ -433,8 +434,14 @@ fn no_commit(
     (dirs, transcript): (&ClaudeDirs, Option<&str>),
     detail: Option<&str>,
 ) -> Option<(Asked, Opened)> {
-    let range = format!("{}..refs/heads/{}", cut?, worktree.branch);
-    let counted = git_untrusted(&worktree.path, &["rev-list", "--count", &range]).ok()?;
+    let cut = cut?;
+    let branch = format!("refs/heads/{}", worktree.branch);
+    let not_cut = format!("^{cut}");
+    let counted = git_untrusted(
+        &worktree.path,
+        &["rev-list", "--count", &not_cut, &branch, "HEAD", "--"],
+    )
+    .ok()?;
     if !counted.status.success() {
         return None;
     }
@@ -446,16 +453,7 @@ fn no_commit(
     if count != 0 {
         return None;
     }
-    let status = [
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.untrackedCache=false",
-        "status",
-        "--porcelain",
-    ];
-    let uncommitted = git_untrusted(&worktree.path, &status)
-        .is_ok_and(|status| status.status.success() && !status.stdout.trim_ascii().is_empty());
+    let uncommitted = uncommitted(&worktree.path, cut);
     let said = transcript.and_then(|id| {
         session::last_said(dirs, &worktree.path, id).or_else(|| {
             let real = std::fs::canonicalize(&worktree.path).ok()?;
@@ -472,6 +470,50 @@ fn no_commit(
         recorded: no_commit_record(&worktree.branch, uncommitted, detail, said.as_deref()),
     };
     Some((asked, opened))
+}
+
+/// Whether the worktree at `dir` holds work not committed past `cut`:
+/// edited tracked files, staged changes or untracked files. It runs no
+/// fsmonitor and no filter the session may have configured, and counts a
+/// failed read as work, so the owner is told to keep it.
+fn uncommitted(dir: &Path, cut: &str) -> bool {
+    let mut settings = vec![
+        ("core.fsmonitor".to_owned(), "false"),
+        ("core.untrackedCache".to_owned(), "false"),
+    ];
+    let filters = git_untrusted(
+        dir,
+        &["config", "--name-only", "--get-regexp", r"^filter\."],
+    );
+    let Ok(filters) = filters else {
+        return true;
+    };
+    let names: BTreeSet<String> = String::from_utf8_lossy(&filters.stdout)
+        .lines()
+        .filter_map(|key| Some(key.strip_prefix("filter.")?.rsplit_once('.')?.0.to_owned()))
+        .collect();
+    for name in names {
+        for (key, value) in [("clean", ""), ("process", ""), ("required", "false")] {
+            settings.push((format!("filter.{name}.{key}"), value));
+        }
+    }
+    let reads: [&[&str]; 3] = [
+        &["diff-files", "--name-only"],
+        &["diff-index", "--cached", "--name-only", cut, "--"],
+        &["ls-files", "--others", "--exclude-standard"],
+    ];
+    reads.iter().any(|args| {
+        let mut command = untrusted(dir, args);
+        command.env("GIT_CONFIG_COUNT", settings.len().to_string());
+        for (at, (key, value)) in settings.iter().enumerate() {
+            command
+                .env(format!("GIT_CONFIG_KEY_{at}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{at}"), value);
+        }
+        command.output().map_or(true, |out| {
+            !out.status.success() || !out.stdout.trim_ascii().is_empty()
+        })
+    })
 }
 
 /// osti's question for a park, as the issue is told it and as the run
@@ -1709,6 +1751,10 @@ fn git_in(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
 
 // The GitHub commit list is the real gate; reading past local replace refs, grafts and commit graphs is extra protection.
 fn git_untrusted(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
+    untrusted(dir, args).output()
+}
+
+fn untrusted(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -1721,7 +1767,7 @@ fn git_untrusted(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
     command
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_GRAFT_FILE", "/dev/null");
-    command.output()
+    command
 }
 
 fn clear_git_vars(command: &mut Command) {

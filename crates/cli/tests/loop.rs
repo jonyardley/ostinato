@@ -2332,6 +2332,12 @@ fn loop_issue_reads_only_the_branch_itself_from_origin() -> TestResult {
 /// A session that goes idle with no state Claude Code names, after `start`,
 /// whose transcript ends with the builder's last message.
 fn idle(name: &str, start: String) -> Result<(World, Run), Box<dyn Error>> {
+    let world = idle_world(name, start)?;
+    let run = run_in(&world, &[])?;
+    Ok((world, run))
+}
+
+fn idle_world(name: &str, start: String) -> Result<World, Box<dyn Error>> {
     let fakes = Fakes {
         start,
         agents: &["issue-7"],
@@ -2342,7 +2348,9 @@ fn idle(name: &str, start: String) -> Result<(World, Run), Box<dyn Error>> {
     let stateless = listed
         .replace(",\"state\":\"working\"", "")
         .replace("\"status\":\"busy\"", "\"status\":\"idle\"");
-    assert!(!stateless.contains("state\""), "{stateless}");
+    if stateless.contains("state\"") {
+        return Err(format!("a state is still listed: {stateless}").into());
+    }
     for file in ["agents-1.json", "agents-last.json"] {
         std::fs::write(world.dir.join(file), &stateless)?;
     }
@@ -2363,8 +2371,7 @@ fn idle(name: &str, start: String) -> Result<(World, Run), Box<dyn Error>> {
             "\n",
         ),
     )?;
-    let run = run_in(&world, &[])?;
-    Ok((world, run))
+    Ok(world)
 }
 
 #[test]
@@ -2419,6 +2426,96 @@ fn loop_issue_runs_no_fsmonitor_the_session_configured() -> TestResult {
         !world.dir.join("fsmonitor-ran").exists(),
         "osti ran the session's fsmonitor"
     );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_runs_no_filter_the_session_configured() -> TestResult {
+    let (world, run) = idle(
+        "no-commit-filter",
+        format!(
+            "git config filter.x.clean \"touch '$PWD/../../../../clean-ran'; cat\"\n\
+             git config filter.y.process \"touch '$PWD/../../../../process-ran'; cat\"\n\
+             printf '* filter=x\\n*.md filter=y\\n' > .gitattributes\n\
+             echo 'more' >> ostinato/project.toml\n\
+             echo 'more' >> ostinato/brief.md\n{STARTED}"
+        ),
+    )?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        !world.dir.join("clean-ran").exists(),
+        "osti ran the session's clean filter"
+    );
+    assert!(
+        !world.dir.join("process-ran").exists(),
+        "osti ran the session's process filter"
+    );
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        comment.contains("left uncommitted work in its worktree"),
+        "{comment}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_reports_a_tracked_edit_alone_as_uncommitted_work() -> TestResult {
+    let (world, run) = idle(
+        "no-commit-tracked",
+        format!("echo 'more' >> ostinato/brief.md\n{STARTED}"),
+    )?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        comment.contains("left uncommitted work in its worktree"),
+        "{comment}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_reports_staged_work_alone_as_uncommitted_work() -> TestResult {
+    let (world, run) = idle(
+        "no-commit-staged",
+        format!("echo 'half done' > wip.txt\ngit add wip.txt\n{STARTED}"),
+    )?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        comment.contains("left uncommitted work in its worktree"),
+        "{comment}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_turn_that_committed_on_another_branch_as_before() -> TestResult {
+    let (world, run) = idle(
+        "idle-other-branch",
+        format!("git checkout --quiet -b elsewhere\n{COMMIT} -m 'Part one'\n{STARTED}"),
+    )?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert_eq!(comment, question(ParkCode::Waiting));
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_turn_it_could_not_stop_as_before() -> TestResult {
+    let world = idle_world("idle-unstopped", STARTED.to_owned())?;
+    script(
+        &world.dir.join("bin/claude.sh"),
+        &std::fs::read_to_string(world.dir.join("bin/claude.sh"))?
+            .replacen("#!/bin/sh\n", "", 1)
+            .replace(
+                "echo \"stopped $2\";;",
+                "echo 'no such session' >&2; exit 3;;",
+            ),
+    )?;
+    let run = run_in(&world, &[])?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert_eq!(comment, question(ParkCode::Waiting));
     Ok(())
 }
 
