@@ -113,8 +113,9 @@ review and lane size". Local to Ostinato:
   backticks, subshells, `bash -c` or `eval`. Pass long text by file
   (`git commit -F`, `--body-file`). Detail: docs/repo-hooks.md.
 - Loop mode: a session started by `osti loop` stops at the draft, which
-  osti opens, never marks ready, and edits only its issue's lane files.
-  ostinato/brief.md is its brief.
+  osti opens, never marks ready, and edits only the files its plan's
+  "Files" section names; its hand-over note names any other lane's files
+  among them. ostinato/brief.md is its brief.
 
 ## Commands
 

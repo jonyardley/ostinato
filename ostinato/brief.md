@@ -18,7 +18,7 @@ When every line is done, end with the hand-over note.
 
 ## Your files
 
-Edit only the files your issue's lane owns, from the ownership table in `CLAUDE.md`. If you need a change in another lane's file, do not make it: stop, and say in the hand-over note which file and what change.
+Edit only the files your plan's "Files" section names. If any of them belong to another lane in the ownership table in `CLAUDE.md`, say in the hand-over note which files and whose lane. If you need a change to a file the plan does not name, do not make it: stop, and say in the hand-over note which file and what change.
 
 ## Rules
 
