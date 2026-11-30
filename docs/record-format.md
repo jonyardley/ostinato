@@ -157,6 +157,11 @@ The attempt stopped with a question for the owner.
 | `attempt` | whole number from 1, optional | Which attempt |
 | `sessions` | list of text, optional | The sessions behind it |
 
+A loop may add the extra field `unannounced`, with the text `"true"`, when
+it could not post its comment on the issue, so the owner was never told of
+the park. A label that failed alone does not set it. A `parked` line
+without it was announced.
+
 Codes are free text, so a loop may write one this list does not hold, but
 the weekly report reads this list, so a loop adds its codes here. Codes in
 use:
