@@ -32,8 +32,9 @@ fn scratch(name: &str) -> Result<PathBuf, Box<dyn Error>> {
     Ok(dir)
 }
 
-/// Runs `command` with `stdin`, git's and gh's variables cleared, so a run
-/// from inside a git hook reads the temp repos, not this one.
+/// Runs `command` with `stdin`, git's and gh's variables cleared and git's
+/// global and system config ignored, so a run from inside a git hook, or
+/// under a global `core.hooksPath`, reads the temp repos, not this one.
 fn feed(command: &mut Command, stdin: &str) -> Result<Output, Box<dyn Error>> {
     feed_with_gh_repo(command, stdin, None)
 }
@@ -49,7 +50,10 @@ fn feed_with_gh_repo(
             command.env_remove(name);
         }
     }
-    command.env_remove("GH_REPO");
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GH_REPO");
     if let Some(gh_repo) = gh_repo {
         command.env("GH_REPO", gh_repo);
     }
@@ -419,6 +423,7 @@ fn main_clone(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
         workspace().join("scripts/hooks/pre-commit"),
         root.join("scripts/hooks/pre-commit"),
     )?;
+    std::fs::copy(workspace().join(".gitignore"), root.join(".gitignore"))?;
     git(&root, &["add", "."])?;
     git(&root, &["commit", "-q", "-m", "hooks"])?;
     git(
@@ -480,9 +485,22 @@ fn install_hooks_puts_both_hooks_outside_the_checkout() -> TestResult {
     let (out, root) = install(&home, CARGO_OK)?;
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let given = std::fs::read_to_string(home.join("cargo-args"))?;
-    for flag in ["install", "--locked", "--path crates/repo-tools", "--force"] {
+    for flag in [
+        "install",
+        "--locked",
+        "--path crates/repo-tools",
+        "--force",
+        "--target-dir ",
+    ] {
         assert!(given.contains(flag), "{flag} missing from: {given}");
     }
+    let target = given
+        .split("--target-dir ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .ok_or("no --target-dir")?;
+    assert!(!Path::new(target).starts_with(&root), "{target}");
+    assert!(!Path::new(target).exists(), "{target} left behind");
     assert!(installed(&home).is_file());
     let hooks = home.join(".local/share/ostinato/hooks");
     let pre_commit = hooks.join("pre-commit");
@@ -505,9 +523,78 @@ fn a_failed_install_leaves_git_alone() -> TestResult {
     let home = dir.join("home");
     std::fs::create_dir_all(&home)?;
     let (out, root) = install(&home, "echo broken >&2; exit 101")?;
-    assert_ne!(out.status.code(), Some(0));
-    assert_eq!(hooks_path(&root)?, "");
-    assert!(!home.join(".local/share/ostinato/hooks/pre-commit").exists());
+    nothing_installed(&out, &root, &home, "cargo could not build")?;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Checks a failed install said nothing was installed and left git and
+/// both hooks alone.
+fn nothing_installed(out: &Output, root: &Path, home: &Path, why: &str) -> TestResult {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8(out.stderr.clone())?;
+    assert!(
+        stderr.contains(why) && stderr.contains("Nothing was installed"),
+        "{why} missing: {stderr}"
+    );
+    assert_eq!(hooks_path(root)?, "");
+    assert!(!installed(home).exists());
+    let hooks = home.join(".local/share/ostinato/hooks");
+    for name in ["pre-commit", "pre-commit.new"] {
+        assert!(!hooks.join(name).exists(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_build_that_leaves_no_tool_installs_nothing() -> TestResult {
+    let dir = scratch("install-no-tool")?;
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home)?;
+    let (out, root) = install(&home, "exit 0")?;
+    nothing_installed(&out, &root, &home, "left no tool")?;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_hooks_ignores_agent_worktrees_in_the_checkout() -> TestResult {
+    let dir = scratch("install-nested")?;
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home)?;
+    let root = main_clone(&dir)?;
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lane",
+            ".claude/worktrees/lane",
+        ],
+    )?;
+    let out = install_in(&root, &home, CARGO_OK)?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(installed(&home).is_file());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn install_hooks_refuses_a_linked_worktree() -> TestResult {
+    let dir = scratch("install-linked")?;
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home)?;
+    let root = main_clone(&dir)?;
+    git(&root, &["switch", "-q", "--detach"])?;
+    let linked = dir.join("linked");
+    git(
+        &root,
+        &["worktree", "add", "-q", &linked.to_string_lossy(), "main"],
+    )?;
+    let out = install_in(&linked, &home, CARGO_OK)?;
+    refused(&out, &root, &home, "run it from the main checkout")?;
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

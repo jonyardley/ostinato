@@ -67,18 +67,21 @@ strict checks above do not run on them:
 
 ## Where it runs from
 
-- `just install-hooks` (scripts/install-hooks.sh) installs the tool with
-  `cargo install --locked` into `~/.local/share/ostinato/bin`, copies the
-  pre-commit hook to `~/.local/share/ostinato/hooks` and points git's
-  `core.hooksPath` there. The hook runs that copy and builds nothing, so a
-  call costs no build, the first one included.
+- `just install-hooks` (scripts/install-hooks.sh) builds the tool with
+  `cargo install --locked` in a fresh temporary folder, never the
+  checkout's target/, then puts it in `~/.local/share/ostinato/bin`,
+  copies the pre-commit hook to `~/.local/share/ostinato/hooks` and points
+  git's `core.hooksPath` there. Nothing goes live until the build
+  succeeds, and the hooks path is set last. The hook runs that copy and
+  builds nothing, so a call costs no build, the first one included.
 - Run it in a terminal from the main checkout on main, once per clone,
   and again when the hook's version goes up. Git's `core.hooksPath` is
   set per clone, so another clone of Ostinato needs its own run. What it
-  installs is trusted from then on, so it refuses unless the checkout is
-  on main, matches origin/main after a fetch and has a clean tree, and
-  says which of those failed.
-- A sandboxed session cannot change what either hook runs. The sandbox
+  installs is trusted from then on, so it refuses unless it runs in the
+  main checkout, not a linked worktree, on main, matching origin/main
+  after a fetch, with a clean tree, and says which of those failed.
+- A loop session, sandboxed with the loop's install, cannot change what
+  either hook runs. The sandbox
   lets a command write only to its worktree, the temporary folder and
   cargo's advisory folder, and `blockWritesOutsideWorkingDirectories`
   keeps the file tools in the worktree too, so `~/.local/share/ostinato`
