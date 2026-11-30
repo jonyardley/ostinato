@@ -30,7 +30,8 @@ git fetch --quiet origin main || refuse "could not fetch origin/main."
   refuse "main does not match origin/main; pull or push first."
 [ -z "$(git status --porcelain)" ] || refuse "the tree has uncommitted or untracked changes."
 
-stage=$(mktemp -d)
+# macOS mktemp ignores TMPDIR without a template, and a loop session's sandbox refuses the system temp folder (#113).
+stage=$(mktemp -d "${TMPDIR:-/tmp}/ostinato-install-hooks.XXXXXX")
 trap 'rm -rf "$stage"; rm -f "$bin/$tool.new" "$hooks/pre-commit.new"' EXIT
 
 failed() {
