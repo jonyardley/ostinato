@@ -3107,9 +3107,13 @@ fn sandbox_settings_fails_with_nothing_printed_when_not_installed() -> TestResul
 const PROBE_CLAUDE_VAR: &str = "OSTINATO_PROBE_CLAUDE";
 const PROBE_TIMEOUT_VAR: &str = "OSTINATO_PROBE_TIMEOUT_SECS";
 
+/// The project the probe tests' repo names, and the third probe command.
+const PROBE_REPO: &str = "jonyardley/handwritten-daily-notes";
+const PROBE_PUSH: &str = "gh api repos/jonyardley/handwritten-daily-notes --jq .permissions.push";
+
 /// A Bash call to gh and its result, then the curl call the sandbox
-/// refused and its result, in the shape `claude -p --output-format
-/// stream-json --verbose` prints them.
+/// refused and its result, then the push call answering `true`, in the
+/// shape `claude -p --output-format stream-json --verbose` prints them.
 fn probe_stream(login: &str, is_error: bool) -> String {
     probe_stream_with(
         login,
@@ -3121,6 +3125,30 @@ fn probe_stream(login: &str, is_error: bool) -> String {
 
 /// [`probe_stream`] with the curl call's result given.
 fn probe_stream_with(login: &str, is_error: bool, curl: &str, curl_failed: bool) -> String {
+    probe_stream_full(login, is_error, curl, curl_failed, "true\n", false)
+}
+
+/// [`probe_stream`] with the push call's result given.
+fn probe_stream_push(push: &str, push_failed: bool) -> String {
+    probe_stream_full(
+        "test-bot",
+        false,
+        "Exit code 6\ncurl: (6) Could not resolve host",
+        true,
+        push,
+        push_failed,
+    )
+}
+
+/// Every probe stream: the three calls with each result given.
+fn probe_stream_full(
+    login: &str,
+    is_error: bool,
+    curl: &str,
+    curl_failed: bool,
+    push: &str,
+    push_failed: bool,
+) -> String {
     [
         serde_json::json!({"type":"system","subtype":"init"}),
         serde_json::json!({"type":"assistant","message":{"content":[
@@ -3138,6 +3166,14 @@ fn probe_stream_with(login: &str, is_error: bool, curl: &str, curl_failed: bool)
         serde_json::json!({"type":"user","message":{"content":[
             {"type":"tool_result","tool_use_id":"toolu_2","content":curl,
              "is_error":curl_failed}
+        ]}}),
+        serde_json::json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"toolu_3","name":"Bash",
+             "input":{"command":PROBE_PUSH}}
+        ]}}),
+        serde_json::json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"toolu_3","content":push,
+             "is_error":push_failed}
         ]}}),
         serde_json::json!({"type":"result","result":"test-bot"}),
     ]
@@ -3171,6 +3207,62 @@ fn fake_claude(dir: &Path, stream: &str, tail: &str) -> Result<PathBuf, Box<dyn 
     Ok(path)
 }
 
+/// A valid `ostinato/` folder naming [`PROBE_REPO`], as (file, contents).
+fn probe_project() -> [(&'static str, String); 5] {
+    let toml = format!(
+        "osti = \"0.1\"\nproject = \"{PROBE_REPO}\"\nowner = \"jonyardley\"\n\
+         agent = \"test-bot\"\n\n[labels]\nready = \"ready\"\n\
+         needs_owner = \"needs-owner\"\nin_flight = \"in-flight\"\n\n[plan]\n\
+         sections = [\"Done looks like\", \"Files\", \"Tests\"]\nscreen_paths = []\n\n\
+         [commands]\nchecks = \"just pre-review\"\nsetup = \"\"\n\n[limits]\n\
+         spend_24h_usd = 150\nsession_hours = 3\nsilence_minutes = 45\n\
+         issues_per_run = 3\n\n[agent_token]\nkeychain_service = \"test-service\"\n\
+         keychain_account = \"test-bot\"\n"
+    );
+    [
+        ("project.toml", toml),
+        ("brief.md", "Run `just check` before review.\n".to_owned()),
+        (
+            "risk.md",
+            "# Risk policy\n\n## Waits for the owner\n\n- secrets and tokens\n\n## Large\n\n\
+             - over 400 added lines\n\n## Unsure means wait\n\n\
+             - a reviewer that cannot tell says wait\n"
+                .to_owned(),
+        ),
+        ("qa.md", "Take a screenshot.\n".to_owned()),
+        ("sandbox.json", r#"{"domains": []}"#.to_owned()),
+    ]
+}
+
+/// Makes `dir` a git repo whose origin/main holds [`probe_project`], so
+/// the probe run there can read the project's repository.
+fn probe_repo(dir: &Path) -> TestResult {
+    std::fs::create_dir_all(dir.join("ostinato"))?;
+    for (file, contents) in probe_project() {
+        std::fs::write(dir.join("ostinato").join(file), contents)?;
+    }
+    git(dir, &["init", "--quiet"])?;
+    git(dir, &["add", "ostinato"])?;
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--quiet",
+            "-m",
+            "test",
+        ],
+    )?;
+    git(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+}
+
 /// Runs `osti guard probe` for `worktree` with the test agent account and
 /// `claude` as the program, plus `extra`.
 fn probe(worktree: &Path, claude: &str, extra: &[(&str, &str)]) -> Result<Output, Box<dyn Error>> {
@@ -3186,6 +3278,7 @@ fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
     let dir = scratch("probe-pass")?;
     let worktree = dir.join("wt");
     std::fs::create_dir_all(&worktree)?;
+    probe_repo(&worktree)?;
     install_plain(&worktree)?;
     let fake = dir.join("fake");
     let claude = fake_claude(&fake, &probe_stream("test-bot", false), "exit 0")?;
@@ -3201,6 +3294,11 @@ fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
     let args = std::fs::read_to_string(fake.join("args"))?;
     let args: Vec<&str> = args.lines().collect();
     assert_eq!(args.first(), Some(&"-p"));
+    assert!(
+        args.get(1)
+            .is_some_and(|prompt| prompt.contains(&format!("`{PROBE_PUSH}`"))),
+        "{args:?}"
+    );
     assert_eq!(
         args.get(2..5),
         Some(&["--setting-sources", "project,local", "--settings"][..])
@@ -3229,11 +3327,95 @@ fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
     Ok(())
 }
 
+/// Runs the probe on `stream` in a fresh installed project repo and
+/// returns its exit code, stdout and stderr.
+fn probe_once(name: &str, stream: &str) -> Result<(Option<i32>, String, String), Box<dyn Error>> {
+    let dir = scratch(name)?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    probe_repo(&worktree)?;
+    install_plain(&worktree)?;
+    let claude = fake_claude(&dir.join("fake"), stream, "exit 0")?;
+    let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+    std::fs::remove_dir_all(&dir)?;
+    Ok((
+        code(&out),
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?,
+    ))
+}
+
+#[test]
+fn probe_fails_when_the_token_cannot_read_the_repository() -> TestResult {
+    let stream = probe_stream_push("gh: Not Found (HTTP 404)", true);
+    let (code, stdout, stderr) = probe_once("probe-unreadable", &stream)?;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("probe failed"), "{stderr}");
+    assert!(stderr.contains("cannot read"), "{stderr}");
+    assert!(stderr.contains(PROBE_REPO), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn probe_fails_when_the_token_cannot_push() -> TestResult {
+    let (code, stdout, stderr) = probe_once("probe-no-push", &probe_stream_push("false\n", false))?;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("no push access"), "{stderr}");
+    assert!(stderr.contains(PROBE_REPO), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn the_guard_lets_a_session_run_every_probe_command() -> TestResult {
+    let dir = scratch("probe-commands-allowed")?;
+    install_plain(&dir)?;
+    for command in [
+        "gh api user --jq .login",
+        "curl -sS -m 10 -o /dev/null https://example.com",
+        PROBE_PUSH,
+    ] {
+        let out = hook(command, &dir, true)?;
+        assert_eq!(
+            code(&out),
+            Some(0),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn probe_fails_when_the_project_cannot_be_read() -> TestResult {
+    let dir = scratch("probe-no-project")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    git(&worktree, &["init", "--quiet"])?;
+    install_plain(&worktree)?;
+    let claude = fake_claude(
+        &dir.join("fake"),
+        &probe_stream("test-bot", false),
+        "exit 0",
+    )?;
+    let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), Some(1), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(stderr.contains("origin/main"), "{stderr}");
+    assert!(!dir.join("fake/args").exists());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
 #[test]
 fn probe_fails_closed() -> TestResult {
     let dir = scratch("probe-fail")?;
     let worktree = dir.join("wt");
     std::fs::create_dir_all(&worktree)?;
+    probe_repo(&worktree)?;
     install_plain(&worktree)?;
     let no_result = probe_stream("test-bot", false)
         .lines()
@@ -3248,7 +3430,23 @@ fn probe_fails_closed() -> TestResult {
         "\"gh api user --jq .login\"",
         "\"echo test-bot; gh api user --jq .login\"",
     );
+    let no_third = probe_stream("test-bot", false)
+        .lines()
+        .filter(|line| !line.contains("toolu_3"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let other_repo = probe_stream("test-bot", false).replace(PROBE_REPO, "jonyardley/other");
+    let fourth = format!(
+        "{}\n{}",
+        probe_stream("test-bot", false),
+        serde_json::json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"toolu_4","name":"Bash","input":{"command":"ls"}}
+        ]}})
+    );
     let cases = [
+        ("no-third", no_third, "exit 0"),
+        ("other-repo", other_repo, "exit 0"),
+        ("fourth-call", fourth, "exit 0"),
         ("wrong-login", probe_stream("someone-else", false), "exit 0"),
         ("non-zero", probe_stream("test-bot", false), "exit 3"),
         ("no-result", no_result, "exit 0"),
@@ -3278,6 +3476,7 @@ fn probe_stops_a_session_that_never_ends_with_what_it_started() -> TestResult {
     let dir = scratch("probe-slow")?;
     let worktree = dir.join("wt");
     std::fs::create_dir_all(&worktree)?;
+    probe_repo(&worktree)?;
     install_plain(&worktree)?;
     let claude = fake_claude(
         &dir.join("slow"),
@@ -3311,6 +3510,7 @@ fn probe_starts_nothing_without_claude_an_account_or_an_install() -> TestResult 
     let dir = scratch("probe-missing")?;
     let worktree = dir.join("wt");
     std::fs::create_dir_all(&worktree)?;
+    probe_repo(&worktree)?;
     install_plain(&worktree)?;
     let missing = dir.join("no-such-claude");
     let out = probe(&worktree, &missing.to_string_lossy(), &[])?;
@@ -3336,6 +3536,7 @@ fn probe_starts_nothing_without_claude_an_account_or_an_install() -> TestResult 
     // A worktree with no install starts no session.
     let bare = dir.join("bare");
     std::fs::create_dir_all(&bare)?;
+    probe_repo(&bare)?;
     let claude = fake_claude(
         &dir.join("bare-fake"),
         &probe_stream("test-bot", false),
@@ -3353,6 +3554,7 @@ fn probe_waits_only_a_short_grace_for_output_after_the_session_exits() -> TestRe
     let dir = scratch("probe-grace")?;
     let worktree = dir.join("wt");
     std::fs::create_dir_all(&worktree)?;
+    probe_repo(&worktree)?;
     install_plain(&worktree)?;
     let claude = fake_claude(
         &dir.join("fake"),
@@ -3390,6 +3592,7 @@ fn probe_waits_the_grace_for_the_error_of_a_session_that_fails() -> TestResult {
     let dir = scratch("probe-late-error")?;
     let worktree = dir.join("wt");
     std::fs::create_dir_all(&worktree)?;
+    probe_repo(&worktree)?;
     install_plain(&worktree)?;
     let claude = fake_claude(
         &dir.join("fake"),
