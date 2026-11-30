@@ -15,7 +15,7 @@ pub fn run(args: &ProjectArgs) -> CmdResult {
             if checked.problems.is_empty() {
                 match &checked.commit {
                     Some(commit) => println!(
-                        "ostinato/ is valid, read from origin/main at {commit} (local copy, not fetched)."
+                        "ostinato/ is valid, read from origin/main at {commit} (local copy, not fetched; run git fetch first if main has moved)."
                     ),
                     None => println!("ostinato/ is valid, read from the working tree."),
                 }

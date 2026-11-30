@@ -1354,6 +1354,9 @@ fn loop_issue_refuses_without_the_claude_program() -> TestResult {
             &[("OSTINATO_LOOP_CLAUDE", ""), ("OSTINATO_CLAUDE", claude)],
         )?;
         refused(&run, said, "gh");
+        if claude.is_empty() {
+            assert!(run.stderr.contains("docs/loop.md"), "{}", run.stderr);
+        }
         assert!(run.calls.is_empty(), "{claude}: {}", run.calls);
     }
     assert_eq!(world.lines()?, Vec::<String>::new());

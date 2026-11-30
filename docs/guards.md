@@ -1038,6 +1038,9 @@ install in environment variables, as `OSTINATO_GUARD_OSTI` is:
 | `OSTINATO_AGENT_EMAIL` | Commit author and committer email | `356601309+ostinato-agent@users.noreply.github.com` |
 | `OSTINATO_GUARD_SECURITY` | The Keychain program by full path; `/usr/bin/security` when unset. The tests name a stand-in | |
 
+[docs/loop.md, First run](loop.md#first-run) says which command needs
+which variable, with the steps to probe by hand.
+
 The service, account and email are required. A project with no agent
 account says so with `OSTINATO_AGENT=none`, and its sessions act as
 whoever runs them, except that the sandbox still denies the owner's gh

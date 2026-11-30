@@ -283,6 +283,8 @@ A project supplies one folder, `ostinato/`, at its root.
    variable in its error. Keep `CLAUDE_CONFIG_DIR` the same for osti and
    the session, or osti cannot find the session's transcript
    ([docs/loop.md](docs/loop.md), The claude program and its sessions).
+   [docs/loop.md, First run](docs/loop.md#first-run) lists every variable a
+   first run needs and the steps for `osti guard probe`.
 
 ## Using it
 
