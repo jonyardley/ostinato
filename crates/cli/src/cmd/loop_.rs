@@ -1317,7 +1317,8 @@ fn claude_program() -> Result<PathBuf, String> {
         .ok_or_else(|| {
             format!(
                 "{CLAUDE_VAR} is not set; set it to the absolute path of the claude program \
-                 itself, not a script or shell shim in front of it (docs/loop.md, First run)"
+                 itself, not a script or shell shim in front of it (docs/loop.md in the \
+                 Ostinato repository, First run)"
             )
         })?;
     session::check_program(&path).map_err(|err| format!("{CLAUDE_VAR}: {err}"))?;

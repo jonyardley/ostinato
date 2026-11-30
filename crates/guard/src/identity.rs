@@ -146,7 +146,7 @@ impl Agent {
                 "no agent GitHub identity given: set {} (and {NAME_VAR} if the \
                  commit name is not the account), or set {AGENT_VAR}=none if \
                  this project has no agent account and its sessions may act \
-                 as you (docs/loop.md, First run)",
+                 as you (docs/loop.md in the Ostinato repository, First run)",
                 missing.join(", ")
             )));
         };

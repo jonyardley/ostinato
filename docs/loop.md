@@ -258,8 +258,14 @@ docs/guards.md, Telling the install, says what each agent variable does.
 
 `osti loop` needs only `OSTINATO_CLAUDE`. It reads the agent's Keychain
 service, account and name from `ostinato/project.toml`, asks GitHub for
-the account's id to build the email, and gives the session all four
-itself. The agent variables are for the guard commands run by hand.
+the account's id to build the email, and sets all four on the
+`osti guard install`, `osti guard probe` and `osti guard sandbox-settings`
+it runs for each issue. The agent variables are for the guard commands
+run by hand.
+
+`osti guard probe` does not read `OSTINATO_CLAUDE`. It runs `claude` from
+`PATH`, by hand and in the probe `osti loop` runs, so `claude` must be on
+the `PATH` of whoever runs osti.
 
 Before `osti project check`, run `git fetch` in the project's main
 checkout. The check reads the local copy of origin/main and does not
@@ -269,15 +275,19 @@ To probe by hand, from the project's main checkout, with the agent
 variables set:
 
     git fetch
-    git worktree add -b probe PATH origin/main
+    git worktree add -b osti-probe PATH origin/main
     osti guard install --worktree PATH
     osti guard probe --worktree PATH
-    git worktree remove PATH
-    git branch -D probe
+    git worktree remove --force PATH
+    git branch -D osti-probe
 
-The probe reads `ostinato/project.toml` from origin/main of the directory
-it runs in, so run it from the main checkout, not from inside the
-worktree. It leaves the worktree behind, which the last two lines remove.
+If an earlier probe left an `osti-probe` branch, delete it first with
+`git branch -D osti-probe`. The probe reads `ostinato/project.toml` from
+origin/main of the directory it runs in, so run it from the main
+checkout, not from inside the worktree. It leaves the worktree behind,
+which the last two lines remove. `--force` is there because
+`osti guard install` writes `.claude/settings.local.json`, and git
+refuses to remove a worktree holding an untracked file.
 `osti loop` makes its own worktree for each issue and does not need these
 steps.
 

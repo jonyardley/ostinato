@@ -2467,25 +2467,6 @@ fn seen_after(shell: &str, env_file: &Path, dir: &Path) -> Result<String, Box<dy
 }
 
 #[test]
-fn install_names_the_variables_and_the_first_run_page_when_no_identity_is_given() -> TestResult {
-    let dir = scratch("agent-first-run")?;
-    let worktree = dir.to_string_lossy().into_owned();
-    let out = osti(
-        &["guard", "install", "--worktree", &worktree],
-        "",
-        &dir,
-        &[(OSTI_VAR, env!("CARGO_BIN_EXE_osti")), (AGENT_VAR, "")],
-    )?;
-    assert_ne!(out.status.code(), Some(0));
-    let said = String::from_utf8(out.stderr)?;
-    for var in [SERVICE_VAR, ACCOUNT_VAR, EMAIL_VAR, "docs/loop.md"] {
-        assert!(said.contains(var), "{var}: {said}");
-    }
-    std::fs::remove_dir_all(&dir)?;
-    Ok(())
-}
-
-#[test]
 fn install_without_agent_settings_fails_and_writes_nothing() -> TestResult {
     let dir = scratch("agent-missing")?;
     let worktree = dir.to_string_lossy().into_owned();
@@ -2497,10 +2478,15 @@ fn install_without_agent_settings_fails_and_writes_nothing() -> TestResult {
     )?;
     assert_ne!(out.status.code(), Some(0));
     let said = String::from_utf8(out.stderr)?;
-    assert!(
-        said.contains(SERVICE_VAR) && said.contains("OSTINATO_AGENT=none"),
-        "{said}"
-    );
+    for want in [
+        SERVICE_VAR,
+        ACCOUNT_VAR,
+        EMAIL_VAR,
+        "OSTINATO_AGENT=none",
+        "docs/loop.md in the Ostinato repository, First run",
+    ] {
+        assert!(said.contains(want), "{want}: {said}");
+    }
     assert!(!dir.join(".claude").exists());
 
     // Half the settings fail too, naming what is missing.

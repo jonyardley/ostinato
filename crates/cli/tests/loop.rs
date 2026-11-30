@@ -1355,7 +1355,12 @@ fn loop_issue_refuses_without_the_claude_program() -> TestResult {
         )?;
         refused(&run, said, "gh");
         if claude.is_empty() {
-            assert!(run.stderr.contains("docs/loop.md"), "{}", run.stderr);
+            assert!(
+                run.stderr
+                    .contains("docs/loop.md in the Ostinato repository, First run"),
+                "{}",
+                run.stderr
+            );
         }
         assert!(run.calls.is_empty(), "{claude}: {}", run.calls);
     }
