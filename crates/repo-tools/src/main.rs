@@ -5,7 +5,8 @@ use std::process::ExitCode;
 
 use ostinato_repo_tools::{lints, pr_body, ready};
 
-const USAGE: &str = "usage: ostinato-repo-tools <pr-body [PR] | ready-hook | check-lints>";
+const USAGE: &str =
+    "usage: ostinato-repo-tools <pr-body [PR] | ready-hook [--version N] | check-lints>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -18,6 +19,7 @@ fn main() -> ExitCode {
         ["pr-body"] => pr_body::main(None),
         ["pr-body", pr] => pr_body::main(Some(pr)),
         ["ready-hook"] => ready::main(),
+        ["ready-hook", "--version", expected] => ready::main_expecting(expected),
         ["check-lints"] => lints::main(),
         // The hook's settings name `ready-hook`; anything else refuses there
         // too, with exit 2, so a typo in the settings cannot fail open.

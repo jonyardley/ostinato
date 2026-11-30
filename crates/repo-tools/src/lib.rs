@@ -6,8 +6,8 @@
 //!   "## Review" sections are filled in ([`pr_body`]), run by CI and by
 //!   `just pr-body`.
 //! - `ready-hook`: the Claude Code hook that refuses `gh pr ready` while
-//!   those sections are empty ([`ready`]), run through
-//!   scripts/hooks/guard-ready.sh from .claude/settings.json.
+//!   those sections are empty ([`ready`]), run from .claude/settings.json
+//!   as the copy `just install-hooks` puts in the home folder.
 //! - `check-lints`: the lint escape check ([`lints`]), run by `just check`.
 //!
 //! Owned by the foundation, like the scripts it replaced.

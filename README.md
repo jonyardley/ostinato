@@ -307,7 +307,7 @@ You need Rust (rustup installs the version in `rust-toolchain.toml`),
 [just](https://github.com/casey/just), cargo-deny and gitleaks.
 
 ```sh
-just install-hooks   # once per clone: every commit runs just pre-commit
+just install-hooks   # once per machine, from main: installs both hooks outside the checkout
 just check           # everything CI runs
 just pre-review      # the same, before a pull request's review
 just install         # puts osti on your PATH

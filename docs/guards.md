@@ -1886,23 +1886,11 @@ session.
   git command there would read the git folder that file names.
 - A project's `excludedCommands` run outside the sandbox with the
   owner's full access. The install keeps them without a word.
-- Code the session can change and that later runs outside the sandbox
-  gets out of it. Three such places:
-  - A hook that runs code from the worktree. Ostinato's own repository
-    hook in `.claude/settings.json` runs `scripts/hooks/guard-ready.sh`,
-    which builds and runs crates/repo-tools from the worktree, outside
-    the sandbox. A sandboxed command can rewrite that script, so in an
-    Ostinato worktree the next Bash call runs it as the owner, with the
-    owner's credentials in reach. Closing this needs the hook to run
-    code from outside the worktree, or those paths in `denyWrite`; both
-    are the foundation's files, not this install's. Intrada's hooks need
-    the same look.
-  - A hooks folder that git config moves into the worktree. Ostinato's
-    own checkout sets `core.hooksPath` to `scripts/hooks`, so its
-    pre-commit hook is a file in the worktree, which a sandboxed command
-    can rewrite and the owner's next commit there runs. The `hooks`
-    entries above cover only the git folder's own hooks. This is the
-    same foundation finding as the hook above.
+- Code the session can change runs as the owner when the owner builds,
+  tests or commits in that worktree: Ostinato's pre-commit hook runs the
+  worktree's `just pre-commit`, as any build of the branch would. Its
+  ready hook and the pre-commit hook file themselves run from outside
+  the worktree (docs/repo-hooks.md).
 - Tokens outlive their sessions. Every session's env file stays in
   `~/.claude/session-env`, and the sandbox cannot deny that folder (each
   session's own file is in it), so a later session can read an earlier

@@ -119,13 +119,14 @@ review and lane size". Local to Ostinato:
 is the same command under the name for the step before review.
 `just pre-commit` is what the pre-commit hook runs (the same checks, but
 secrets in staged files only and no cargo deny advisories offline),
-`just install` puts osti on your PATH, `just install-hooks` points git at
-scripts/hooks (once per clone) and `just pr-body [PR]` checks a description
-by hand. The justfile comments hold the detail.
+`just install` puts osti on your PATH, `just install-hooks` installs both
+repository hooks outside every checkout (once per machine, from main, in a
+terminal; every Bash call is refused until it has run) and `just pr-body
+[PR]` checks a description by hand. The justfile comments hold the detail.
 
 ## Known limits
 
-- The ready hook's build, failure and trust limits are in docs/repo-hooks.md,
-  including the one command that rebuilds it by hand in a fresh clone.
+- The ready hook's install, failure and trust limits are in
+  docs/repo-hooks.md.
 - `osti guard` exits 2 on any error or panic, because Claude Code refuses
   a command only on exit 2.

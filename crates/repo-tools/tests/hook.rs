@@ -1,7 +1,7 @@
 //! The tools run as CI and Claude Code run them, checking the real exit
 //! codes: the ready hook on its own, the hook as .claude/settings.json
-//! runs it (through scripts/hooks/guard-ready.sh), and `pr-body` on a CI
-//! event.
+//! runs it (the copy `just install-hooks` puts in the home folder), the
+//! install itself, and `pr-body` on a CI event.
 //!
 //! Helpers return a `Result` and the tests use `?`, as CLAUDE.md asks.
 
@@ -10,6 +10,8 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+use ostinato_repo_tools::ready::HOOK_VERSION;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -250,35 +252,25 @@ fn script(path: &Path, body: &str) -> TestResult {
     Ok(())
 }
 
-/// A project folder holding the real wrapper script, and a folder with a
-/// stand in cargo that exits `cargo_exit`.
-fn project(name: &str, cargo_exit: u8) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    let dir = scratch(name)?;
-    let root = dir.join("project");
-    std::fs::create_dir_all(root.join("scripts/hooks"))?;
-    std::fs::copy(
-        workspace().join("scripts/hooks/guard-ready.sh"),
-        root.join("scripts/hooks/guard-ready.sh"),
-    )?;
-    let bin = dir.join("bin");
-    script(&bin.join("cargo"), &format!("exit {cargo_exit}"))?;
-    Ok((root, bin))
+/// Where `just install-hooks` puts the tool under a home folder.
+fn installed(home: &Path) -> PathBuf {
+    home.join(".local/share/ostinato/bin/ostinato-repo-tools")
 }
 
-fn tool_path(root: &Path) -> PathBuf {
-    root.join("target/repo-tools/debug/ostinato-repo-tools")
-}
-
-/// Runs the settings command as Claude Code does, with `sh -c`.
-fn run_settings(root: Option<&Path>, bin: &Path, stdin: &str) -> Result<Output, Box<dyn Error>> {
+/// Runs the settings command as Claude Code does, with `sh -c`, from an
+/// empty project folder, with `home` as the home folder.
+fn run_settings(home: Option<&Path>, stdin: &str) -> Result<Output, Box<dyn Error>> {
+    let project = scratch("settings-project")?;
     let mut command = Command::new("sh");
     command
         .arg("-c")
         .arg(settings_command()?)
+        .current_dir(&project)
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
-    if let Some(root) = root {
-        command.env("CLAUDE_PROJECT_DIR", root);
+        .env("PATH", "/usr/bin:/bin")
+        .env("CLAUDE_PROJECT_DIR", &project);
+    if let Some(home) = home {
+        command.env("HOME", home);
     }
     feed(&mut command, stdin)
 }
@@ -286,78 +278,34 @@ fn run_settings(root: Option<&Path>, bin: &Path, stdin: &str) -> Result<Output, 
 const EDIT: &str = r#"{"tool_name": "Edit"}"#;
 
 #[test]
-fn the_settings_hook_runs_the_tool() -> TestResult {
-    let (root, bin) = project("settings-ok", 0)?;
-    let tool = tool_path(&root);
+fn the_settings_hook_runs_only_the_installed_tool() -> TestResult {
+    let command = settings_command()?;
+    for worktree in ["CLAUDE_PROJECT_DIR", "cargo", "scripts/", "target/"] {
+        assert!(!command.contains(worktree), "{worktree} in: {command}");
+    }
+    let expected = format!("ready-hook --version {HOOK_VERSION} ");
+    assert!(command.contains(&expected), "{expected} missing: {command}");
+    let home = scratch("settings-ok")?;
+    let tool = installed(&home);
     std::fs::create_dir_all(tool.parent().ok_or("no parent")?)?;
     std::fs::copy(TOOL, &tool)?;
-    assert_eq!(
-        run_settings(Some(&root), &bin, EDIT)?.status.code(),
-        Some(0)
-    );
-    let out = run_settings(Some(&root), &bin, "{}")?;
+    assert_eq!(run_settings(Some(&home), EDIT)?.status.code(), Some(0));
+    let out = run_settings(Some(&home), "{}")?;
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8(out.stderr)?.contains(PREFIX));
-    // The build is locked to Cargo.lock and offline.
-    let args = root.join("cargo-args");
-    script(
-        &bin.join("cargo"),
-        &format!("echo \"$@\" > '{}'; exit 0", args.display()),
-    )?;
-    assert_eq!(
-        run_settings(Some(&root), &bin, EDIT)?.status.code(),
-        Some(0)
-    );
-    let given = std::fs::read_to_string(&args)?;
-    for flag in ["build", "--locked", "--offline", "-p ostinato-repo-tools"] {
-        assert!(given.contains(flag), "{flag} missing from: {given}");
-    }
-    // A failed build runs the last good one.
-    script(&bin.join("cargo"), "echo broken >&2; exit 101")?;
-    assert_eq!(
-        run_settings(Some(&root), &bin, EDIT)?.status.code(),
-        Some(0)
-    );
-    std::fs::remove_dir_all(root.parent().ok_or("no parent")?)?;
+    std::fs::remove_dir_all(&home)?;
     Ok(())
 }
 
 #[test]
 fn the_settings_hook_fails_closed() -> TestResult {
-    // No project folder at all.
-    let (root, bin) = project("settings-closed", 0)?;
-    let out = run_settings(None, &bin, EDIT)?;
+    // No home folder at all, and one with nothing installed.
+    assert_eq!(run_settings(None, EDIT)?.status.code(), Some(2));
+    let home = scratch("settings-closed")?;
+    let out = run_settings(Some(&home), EDIT)?;
     assert_eq!(out.status.code(), Some(2));
-    // A project folder with no wrapper script: sh exits 127, which the
-    // settings command turns into 2.
-    let empty = root.parent().ok_or("no parent")?.join("empty");
-    std::fs::create_dir_all(&empty)?;
-    assert_eq!(
-        run_settings(Some(&empty), &bin, EDIT)?.status.code(),
-        Some(2)
-    );
-    // The build succeeds but leaves no binary.
-    assert_eq!(
-        run_settings(Some(&root), &bin, EDIT)?.status.code(),
-        Some(2)
-    );
-    // The build fails and there is no earlier one.
-    script(&bin.join("cargo"), "echo broken >&2; exit 101")?;
-    let out = run_settings(Some(&root), &bin, EDIT)?;
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8(out.stderr)?;
-    assert!(
-        stderr.contains("could not build") && stderr.contains("broken"),
-        "{stderr}"
-    );
-    // No cargo on the path at all.
-    std::fs::remove_file(bin.join("cargo"))?;
-    assert_eq!(
-        run_settings(Some(&root), &bin, EDIT)?.status.code(),
-        Some(2)
-    );
+    assert!(String::from_utf8(out.stderr)?.contains("just install-hooks"));
     // A tool that fails in any way but exit 0 refuses.
-    script(&bin.join("cargo"), "exit 0")?;
     for body in [
         "exit 1",
         "exit 101",
@@ -365,17 +313,134 @@ fn the_settings_hook_fails_closed() -> TestResult {
         "kill -9 $$",
         "kill -SEGV $$",
     ] {
-        script(&tool_path(&root), body)?;
-        let out = run_settings(Some(&root), &bin, EDIT)?;
+        script(&installed(&home), body)?;
+        let out = run_settings(Some(&home), EDIT)?;
         assert_eq!(out.status.code(), Some(2), "{body}");
     }
     // A tool that is there but cannot run.
-    std::fs::write(tool_path(&root), "not a program")?;
+    std::fs::write(installed(&home), "not a program")?;
+    assert_eq!(run_settings(Some(&home), EDIT)?.status.code(), Some(2));
+    std::fs::remove_dir_all(&home)?;
+    Ok(())
+}
+
+fn hook_expecting(version: &str) -> Result<Output, Box<dyn Error>> {
+    feed(
+        Command::new(TOOL).args(["ready-hook", "--version", version]),
+        EDIT,
+    )
+}
+
+#[test]
+fn an_installed_tool_older_than_the_settings_refuses() -> TestResult {
+    for version in [
+        HOOK_VERSION.to_string(),
+        HOOK_VERSION.saturating_sub(1).to_string(),
+    ] {
+        assert_eq!(
+            hook_expecting(&version)?.status.code(),
+            Some(0),
+            "{version}"
+        );
+    }
+    for version in [
+        (HOOK_VERSION + 1).to_string(),
+        "x".to_owned(),
+        String::new(),
+    ] {
+        let out = hook_expecting(&version)?;
+        assert_eq!(out.status.code(), Some(2), "{version}");
+        let stderr = String::from_utf8(out.stderr)?;
+        assert!(
+            stderr.contains(PREFIX) && stderr.contains("just install-hooks"),
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// Runs scripts/install-hooks.sh in a fresh git repo holding the real
+/// pre-commit hook, with `home` as the home folder and a stand in cargo
+/// whose body is `cargo`.
+fn install(home: &Path, cargo: &str) -> Result<(Output, PathBuf), Box<dyn Error>> {
+    let dir = home.parent().ok_or("no parent")?;
+    let root = repo(dir, None)?;
+    std::fs::create_dir_all(root.join("scripts/hooks"))?;
+    std::fs::copy(
+        workspace().join("scripts/hooks/pre-commit"),
+        root.join("scripts/hooks/pre-commit"),
+    )?;
+    let bin = dir.join("bin");
+    script(&bin.join("cargo"), cargo)?;
+    let git = feed(Command::new("which").arg("git"), "")?;
+    let git = String::from_utf8(git.stdout)?;
+    let git_dir = Path::new(git.trim()).parent().ok_or("no git")?;
+    let out = feed(
+        Command::new("sh")
+            .arg(workspace().join("scripts/install-hooks.sh"))
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", home)
+            .env(
+                "PATH",
+                format!("{}:{}:/usr/bin:/bin", bin.display(), git_dir.display()),
+            ),
+        "",
+    )?;
+    Ok((out, root))
+}
+
+fn hooks_path(root: &Path) -> Result<String, Box<dyn Error>> {
+    let out = feed(
+        Command::new("git")
+            .args(["config", "--get", "core.hooksPath"])
+            .current_dir(root),
+        "",
+    )?;
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+#[test]
+fn install_hooks_puts_both_hooks_outside_the_checkout() -> TestResult {
+    let dir = scratch("install-ok")?;
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home)?;
+    // The stand in cargo writes a tool where `cargo install --root` would.
+    let cargo = r#"echo "$@" > "$HOME/cargo-args"
+while [ $# -gt 0 ]; do [ "$1" = --root ] && root=$2; shift; done
+mkdir -p "$root/bin" && printf '#!/bin/sh\nexit 0\n' > "$root/bin/ostinato-repo-tools" && chmod 755 "$root/bin/ostinato-repo-tools""#;
+    let (out, root) = install(&home, cargo)?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let given = std::fs::read_to_string(home.join("cargo-args"))?;
+    for flag in ["install", "--locked", "--path crates/repo-tools", "--force"] {
+        assert!(given.contains(flag), "{flag} missing from: {given}");
+    }
+    assert!(installed(&home).is_file());
+    let hooks = home.join(".local/share/ostinato/hooks");
+    let pre_commit = hooks.join("pre-commit");
     assert_eq!(
-        run_settings(Some(&root), &bin, EDIT)?.status.code(),
-        Some(2)
+        std::fs::read(&pre_commit)?,
+        std::fs::read(workspace().join("scripts/hooks/pre-commit"))?
     );
-    std::fs::remove_dir_all(root.parent().ok_or("no parent")?)?;
+    assert_ne!(
+        std::fs::metadata(&pre_commit)?.permissions().mode() & 0o111,
+        0
+    );
+    assert_eq!(hooks_path(&root)?, hooks.to_string_lossy());
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_failed_install_leaves_git_alone() -> TestResult {
+    let dir = scratch("install-failed")?;
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home)?;
+    let (out, root) = install(&home, "echo broken >&2; exit 101")?;
+    assert_ne!(out.status.code(), Some(0));
+    assert_eq!(hooks_path(&root)?, "");
+    assert!(!home.join(".local/share/ostinato/hooks/pre-commit").exists());
+    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
 

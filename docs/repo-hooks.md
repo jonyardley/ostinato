@@ -4,8 +4,8 @@ This repository runs a hook before every Bash and Monitor command a Claude
 Code session makes here. Its job is to stop a session marking a pull request
 ready before its review is done, and to stop it hiding a `gh pr ready` or a
 merge where the hook cannot read it. It is set in .claude/settings.json and
-runs scripts/hooks/guard-ready.sh, which runs `ostinato-repo-tools
-ready-hook` from crates/repo-tools.
+runs `ostinato-repo-tools ready-hook` (crates/repo-tools), from the copy
+`just install-hooks` puts outside every checkout.
 
 This is not `osti guard`, the hook that unattended loops run; that one is
 documented in docs/guards.md.
@@ -65,34 +65,53 @@ strict checks above do not run on them:
   and names no command by a variable. A pattern given to gh, git, a
   wrapper, a declaring builtin, `function`, `for` or `case` still counts.
 
-## How it builds
+## Where it runs from
 
-- On every Bash and Monitor call the hook builds its tool into
-  target/repo-tools, with `--locked` and `--offline`, so the first call in a
-  fresh clone waits for that build.
-- When a later build fails, it runs the last good build, which may be older
-  than the source.
-- With no build at all, crates not yet downloaded included, it refuses every
-  command until one succeeds. Build it by hand with `cargo fetch --locked`
-  and then
-  `CARGO_TARGET_DIR=target/repo-tools cargo build --locked --offline -p ostinato-repo-tools`.
+- `just install-hooks` (scripts/install-hooks.sh) installs the tool with
+  `cargo install --locked` into `~/.local/share/ostinato/bin`, copies the
+  pre-commit hook to `~/.local/share/ostinato/hooks` and points git's
+  `core.hooksPath` there. The hook runs that copy and builds nothing, so a
+  call costs no build, the first one included.
+- Run it in a terminal from the main checkout on main, once per machine,
+  and again when the hook's version goes up. What it installs is trusted
+  from then on, so never run it in a session's worktree.
+- A sandboxed session cannot change what either hook runs. The sandbox
+  lets a command write only to its worktree, the temporary folder and
+  cargo's advisory folder, and `blockWritesOutsideWorkingDirectories`
+  keeps the file tools in the worktree too, so `~/.local/share/ostinato`
+  is out of reach. Git's hooks path lives in the shared git config, which
+  the loop's install already denies. From the worktree the hook reads only
+  .claude/settings.json, which the install's `denyWrite` and Claude Code
+  already protect, so no worktree path is added to `denyWrite`.
+- The settings name the hook version they expect (`ready-hook --version
+  N`). An installed copy older than that refuses every command until
+  `just install-hooks` runs again. Raise `HOOK_VERSION` in
+  crates/repo-tools/src/ready.rs, and the number in the settings, whenever
+  the hook's rules change; a test checks the two match.
 
 ## How it fails
 
-- The hook fails closed: a missing script, tool or cargo, a crash and any
-  exit but 0 or 2 all refuse, through `|| exit 2` and `onFailure: "block"`
-  in the settings.
+- The hook fails closed: no home folder, no installed tool, an installed
+  tool older than the settings expect, a crash and any exit but 0 or 2 all
+  refuse, through the settings command's own check, `|| exit 2` and
+  `onFailure: "block"`. A missing install says to run `just install-hooks`.
 - `onFailure` needs Claude Code 2.1.295 or later; before that, a hook that
   times out (after 600 seconds) lets the command through. CI's PR
   description job is the backstop.
 
 ## Known limits
 
-- The hook trusts the working tree and target/repo-tools. A session can edit
-  the hook's source, or swap the built tool under target/repo-tools
-  (gitignored) so that the next build reports it fresh and the hook lets
-  everything through. CI's PR description job is the backstop; the real
-  lock is issue #11, a GitHub identity for agents that cannot merge.
+- A change to the hook's rules takes effect only once `just install-hooks`
+  runs again. Only a raised version makes the old copy refuse; a change
+  without one runs the older rules until the next install.
+- The pre-commit hook file sits outside the worktree, but what it runs,
+  `just pre-commit`, is the worktree's justfile, tests and build scripts.
+  The owner's commit in a session's worktree runs the session's code, as
+  any build or test of that branch would.
+- A session without the sandbox can still write anywhere the owner can,
+  `~/.local/share/ostinato` included. CI's PR description job is the
+  backstop; the real lock is issue #11, a GitHub identity for agents that
+  cannot merge.
 - The hook cannot see inside a gh alias set up earlier, a gh extension, a
   just recipe or a script file; it reads only the command in front of it.
 - A pattern that builds a command name passes once it is only an argument
