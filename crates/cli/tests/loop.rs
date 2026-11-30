@@ -1207,12 +1207,12 @@ fn loop_issue_refuses_a_title_renamed_by_an_outsider_or_after_the_label() -> Tes
     refused_issue(
         "outsider-rename",
         &renamed("outsider", "10:00")?,
-        "written or edited by outsider",
+        "its title was renamed by outsider",
     )?;
     refused_issue(
         "late-rename",
         &renamed("jonyardley", "13:00")?,
-        "edited after the ready-to-build label",
+        "its title was renamed after the ready-to-build label",
     )
 }
 
