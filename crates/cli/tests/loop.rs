@@ -1807,6 +1807,42 @@ fn loop_issue_counts_an_unknown_state_as_a_missed_look() -> TestResult {
 }
 
 #[test]
+fn loop_issue_parks_an_unknown_state_naming_what_claude_reported() -> TestResult {
+    let world = world("unknown-named", &session(&["issue-7", "issue-14"]), TOML)?;
+    script(
+        &world.dir.join("bin/claude.sh"),
+        &std::fs::read_to_string(world.dir.join("bin/claude.sh"))?
+            .replacen("#!/bin/sh\n", "", 1)
+            .replace(STARTED, &format!("{COMMIT} -m 'Add it'\n{STARTED}")),
+    )?;
+    let run = run_in(&world, &[])?;
+    parked(
+        &world,
+        &run,
+        ParkCode::Waiting,
+        &as_strs(&ended("waiting", "parked", None)),
+    )?;
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(
+        record.contains(r#"(state \"pondering\", status \"busy\")"#),
+        "{record}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_finishes_a_session_blocked_after_its_turn_ended() -> TestResult {
+    let world = world("blocked-ended", &session(&["issue-7", "issue-13"]), TOML)?;
+    script(
+        &world.dir.join("bin/claude.sh"),
+        &std::fs::read_to_string(world.dir.join("bin/claude.sh"))?
+            .replacen("#!/bin/sh\n", "", 1)
+            .replace(STARTED, &format!("{NOTE}\n{COMMIT} -m 'Add it'\n{STARTED}")),
+    )?;
+    drafted(&world, &run_in(&world, &[])?)
+}
+
+#[test]
 fn loop_issue_finishes_a_done_session_without_reading_its_writes() -> TestResult {
     let world = world("unreadable-writes", &session(&["issue-8"]), TOML)?;
     std::fs::create_dir_all(world.dir.join("claude"))?;
@@ -2409,7 +2445,7 @@ fn loop_issue_parks_a_turn_with_no_commit_with_the_builders_last_message() -> Te
         question,
         "The session stopped with no commit on `loop/7`, and left uncommitted work in its \
          worktree. osti's watch said:\n\n```\nclaude agents says session 0a1b2c3d is in a state \
-         osti does not know\n```\n\nIts last message was:\n\n```\nThe pre-commit hook refused \
+         osti does not know (state none, status \"idle\")\n```\n\nIts last message was:\n\n```\nThe pre-commit hook refused \
          the commit, so the fix is staged.\n```\n\nWhat does it need?"
     );
     Ok(())

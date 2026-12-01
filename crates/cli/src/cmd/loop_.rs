@@ -1351,8 +1351,11 @@ impl Watch<'_> {
         };
         let transcript = Some(listed.transcript_id.clone());
         let unclear = match listed.state {
-            SessionState::NoProcess => Some((ParkCode::NoProcess, "has no process")),
-            SessionState::Unknown => Some((ParkCode::Waiting, "is in a state osti does not know")),
+            SessionState::NoProcess => Some((ParkCode::NoProcess, "has no process".to_owned())),
+            SessionState::Unknown => Some((
+                ParkCode::Waiting,
+                format!("is in a state osti does not know ({})", listed.reported),
+            )),
             _ => None,
         };
         if let Some((code, what)) = unclear {

@@ -149,6 +149,8 @@ pub struct Listed {
     pub cwd: PathBuf,
     /// What Claude Code says the session waits for, in its own words.
     pub waiting_for: Option<String>,
+    /// The `state` and `status` Claude Code reported, as it wrote them.
+    pub reported: String,
 }
 
 /// Where Claude Code writes a session's files: transcripts under
@@ -389,10 +391,21 @@ pub fn state(claude: &Path, id: &SessionId, worktree: &Path) -> Result<Listing, 
             .get("waitingFor")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        reported: reported(entry),
     }))
 }
 
+fn reported(entry: &Map<String, Value>) -> String {
+    let field = |key| {
+        entry
+            .get(key)
+            .map_or_else(|| "none".to_owned(), Value::to_string)
+    };
+    format!("state {}, status {}", field("state"), field("status"))
+}
+
 // The waitingFor strings are those Claude Code 2.1.332 sets; a permission prompt was captured as state blocked.
+// Claude Code 2.1.333 also marks a session blocked, with no waitingFor, when its turn ended on a message it judged to need the owner (seen in ~/.claude/jobs/*/state.json, #142).
 fn state_of(entry: &Map<String, Value>) -> SessionState {
     if let Some(on) = entry.get("waitingFor").filter(|on| !on.is_null()) {
         return SessionState::Waiting(match on.as_str() {
@@ -412,8 +425,17 @@ fn state_of(entry: &Map<String, Value>) -> SessionState {
         Some("working") if has_pid => SessionState::Working,
         Some("working") => SessionState::NoProcess,
         Some("done" | "stopped") => SessionState::Finished,
+        Some("blocked") if turn_ended(entry, has_pid) => SessionState::Finished,
         Some("failed") => SessionState::Failed,
         _ => SessionState::Unknown,
+    }
+}
+
+fn turn_ended(entry: &Map<String, Value>, has_pid: bool) -> bool {
+    match entry.get("status").and_then(Value::as_str) {
+        Some("idle") => true,
+        None => !has_pid,
+        Some(_) => false,
     }
 }
 
@@ -990,6 +1012,8 @@ mod tests {
                 "/work/repo-12",
                 SessionState::Waiting(WaitingOn::Permission),
             ),
+            ("607182a3", "/work/repo-13", SessionState::Finished),
+            ("7182a3b4", "/work/repo-14", SessionState::Unknown),
         ] {
             assert_eq!(
                 listed(short, folder).map(|l| l.state),
@@ -998,6 +1022,14 @@ mod tests {
             );
         }
         assert_eq!(listed("ffffffff", "/work/repo-7"), None);
+        assert_eq!(
+            listed("7182a3b4", "/work/repo-14").unwrap().reported,
+            r#"state "pondering", status "busy""#
+        );
+        assert_eq!(
+            listed("2c3d4e5f", "/work/repo-9").unwrap().reported,
+            r#"state "done", status none"#
+        );
     }
 
     #[test]
@@ -1078,8 +1110,20 @@ mod tests {
             of(r#"{"pid":null,"state":"working"}"#),
             SessionState::NoProcess
         );
-        assert_eq!(of(r#"{"state":"blocked"}"#), SessionState::Unknown);
+        assert_eq!(of(r#"{"state":"blocked"}"#), SessionState::Finished);
+        assert_eq!(
+            of(r#"{"pid":1,"status":"idle","state":"blocked"}"#),
+            SessionState::Finished
+        );
         assert_eq!(of(r#"{"pid":1,"state":"blocked"}"#), SessionState::Unknown);
+        assert_eq!(
+            of(r#"{"status":"busy","state":"blocked"}"#),
+            SessionState::Unknown
+        );
+        assert_eq!(
+            of(r#"{"pid":1,"status":"busy","state":"blocked"}"#),
+            SessionState::Unknown
+        );
         assert_eq!(
             of(r#"{"pid":1,"state":"pondering"}"#),
             SessionState::Unknown
@@ -1191,6 +1235,7 @@ mod tests {
             transcript_id: "s-1".to_owned(),
             cwd: PathBuf::from("/work/repo-7"),
             waiting_for: None,
+            reported: String::new(),
         };
         let latest = || {
             latest_write(&dirs, &listed)
@@ -1230,6 +1275,7 @@ mod tests {
             transcript_id: "s-1".to_owned(),
             cwd: PathBuf::from("/work/repo-7"),
             waiting_for: None,
+            reported: String::new(),
         };
         let latest = || {
             latest_write(&dirs, &listed)
