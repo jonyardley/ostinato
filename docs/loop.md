@@ -68,7 +68,18 @@ One build at a time. For each issue:
    commits (step 10).
 7. **Review, then QA.** The reviewer, then QA, one after the other on the
    same commit, each a fresh session osti starts. Neither starts before the
-   builder's hand-over note exists.
+   builder's hand-over note exists. They run in the builder's worktree on
+   its last commit, which must be checked out with nothing uncommitted.
+   The reviewer's brief holds the diff from the commit the builder started
+   on, cut at a line end past 200 KB with a pointer to `git diff` for the
+   rest (debug builds read `OSTINATO_LOOP_DIFF_CAP` in bytes). osti reads
+   each verdict from the session's last message: the reviewer's "No
+   findings." or its findings, QA's "Pass:" or "Fail:" line per "Done
+   looks like" line. Findings or a "Fail:" line park with `failed_rounds`
+   until the fix rounds exist. A verdict osti cannot read, no last message,
+   or a checker that commits, moves the branch or leaves anything
+   uncommitted parks with `no_draft`. Each finished session gets a `stage`
+   line (`built`, `reviewed`, `qa`), and `attempt_ended` prices all three.
 8. **Fix rounds.** After the builder's first attempt, up to two fix
    rounds, each a fresh builder session given the plan, all the findings
    and the current diff, never the old chat and never a resume. If the
@@ -134,9 +145,8 @@ way. The Checks line is the builder's own word, so it shows the checks
 were reported, not that they passed; CI on the draft is the real check.
 The reviewer reads that note in place of the builder's chat, so it judges
 the code as written.
-QA never sees the diff, so it tests what the thing does. Until #93's second
-part starts these sessions, osti fills the reviewer and QA briefs but does
-not run them; QA is given the plan whole, and how to run the build.
+QA never sees the diff, so it tests what the thing does. QA is given the
+plan whole, and the note's "How to run it" part.
 
 ## Ready
 
@@ -367,10 +377,10 @@ The old loop's codes:
 | Waiting on nothing named, or on something the loop does not know | `waiting` |
 | A session that failed with an error | `session_failed` |
 | Working with no process behind it | `no_process` |
-| A turn that ended with no draft and no park note, or a builder that ended with no hand-over note | `no_draft` |
+| A turn that ended with no draft and no park note, a builder that ended with no hand-over note, a reviewer or QA verdict osti cannot read, or a session that changed the builder's last commit or left work uncommitted | `no_draft` |
 | The worktree could not be made | `no_worktree` |
 | A question, or a plan choice the owner has not made; also a main with no required checks | `needs_decision` |
-| Findings from the reviewer, QA or CI after the second fix round; until the fix rounds exist (lane 10, #71), CI failing once | `failed_rounds` |
+| Findings from the reviewer, QA or CI after the second fix round; until the fix rounds exist (lane 10, #71), the reviewer's findings, a QA "Fail:" line or CI failing, once | `failed_rounds` |
 
 `waiting` and `session_failed` are not yet in docs/record-format.md's list;
 lane 3a (#64) adds them there. The old loop also parked with `silence`,
@@ -446,5 +456,16 @@ Starting a session, has both commands and this rule.
   loop's own reads of untrusted commits clear them. `osti loop` refuses to
   start while `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` or
   `GIT_COMMON_DIR` is set; other `GIT_` variables reach the project read.
+- **The reviewer's diff base.** The diff starts at the commit the builder
+  started on, not at main, so a worktree picked back up (#94) would show
+  the reviewer only the latest session's commits.
+- **Stray files park.** A builder that leaves untracked or uncommitted
+  files now parks with `no_draft` before the reviewer starts, where it
+  used to reach the draft. QA that leaves anything behind parks the same
+  way, so build output from running the thing, in a folder the project
+  does not ignore, is the likeliest false park.
+- **The diff on Linux.** The brief goes to `claude` as one argument, and
+  Linux refuses one over 128 KB, so a diff near the 200 KB cap would fail
+  to start there. osti runs on macOS today.
 - **The Mac must be awake.** The loop keeps it awake while it runs; it does
   not start itself.
