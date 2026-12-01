@@ -149,7 +149,10 @@ fn start(only: Option<u64>) -> CmdResult {
     }
     let reads = (gh.as_os_str(), (security.as_path(), &agent_program));
     let queue = match only {
-        Some(issue) => vec![(issue, Some(trusted_plan(reads, settings, issue)?))],
+        Some(issue) => vec![(
+            issue,
+            Some(trusted_plan(reads, settings, issue).map_err(Unready::said)?),
+        )],
         None => ready_issues(&gh, settings)?
             .into_iter()
             .map(|issue| (issue, None))
@@ -193,7 +196,7 @@ impl Setup<'_> {
             );
         }
         let reads = (self.gh, (self.security, self.agent_program));
-        let mut attempts = 0;
+        let (mut attempts, mut drafts) = (0, 0);
         let mut last: CmdResult = Ok(ExitCode::SUCCESS);
         for (issue, plan) in queue {
             if self.interrupt.raised() {
@@ -205,15 +208,17 @@ impl Setup<'_> {
                     "osti loop: the run reached its limit of {} issues",
                     limits.issues_per_run
                 );
-                return record.end(attempts, Some(Stop::IssuesCap), Ok(ExitCode::SUCCESS));
+                let result = if one { last } else { drafted(attempts, drafts) };
+                return record.end(attempts, Some(Stop::IssuesCap), result);
             }
             let (plan, title) = match plan.map_or_else(|| trusted_plan(reads, settings, issue), Ok)
             {
                 Ok(plan) => plan,
-                Err(why) => {
+                Err(Unready::Refused(why)) => {
                     eprintln!("osti loop: {why}");
                     continue;
                 }
+                Err(Unready::Unread(why)) => return record.end(attempts, None, Err(why.into())),
             };
             let log = match Log::open(&settings.project, issue, record) {
                 Ok(log) => log,
@@ -231,12 +236,16 @@ impl Setup<'_> {
                 return record.end(attempts, Some(Stop::SpendCap), Err(said.into()));
             }
             record.begin(&settings.project, limits)?;
-            let result = self.attempt(&log, &plan, &title);
+            let result = self.attempt(&log, &plan, &title, one);
             attempts += u32::from(log.picked.get());
             let ends = match log.end.get() {
-                Some(End::Draft | End::NoAttempt) => None,
+                Some(End::Draft) => {
+                    drafts += 1;
+                    None
+                }
+                Some(End::NoAttempt) => None,
                 Some(End::Parked(code)) if !ends_run(code) => None,
-                Some(End::Parked(code)) => Some(Stop::after_park(code)),
+                Some(End::Parked(code) | End::Halted(code)) => Some(Stop::after_park(code)),
                 Some(End::Failed) | None => Some(None),
             };
             if let Some(stop) = ends {
@@ -247,22 +256,50 @@ impl Setup<'_> {
             }
             last = result;
         }
-        record.end(
-            attempts,
-            None,
-            if one { last } else { Ok(ExitCode::SUCCESS) },
-        )
+        let result = if one { last } else { drafted(attempts, drafts) };
+        record.end(attempts, None, result)
     }
+}
+
+/// A bare run's exit: a failure when it made attempts and none ended in a draft.
+fn drafted(attempts: u32, drafts: u32) -> CmdResult {
+    if attempts > 0 && drafts == 0 {
+        return Err(format!("the run made {attempts} attempts and none ended in a draft").into());
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// An issue's plan text and title.
 type Plan = (String, String);
 
+/// Why an issue's plan was not taken: GitHub could not be read, which
+/// would meet every later issue too, or the ready rules refused it.
+enum Unready {
+    Unread(String),
+    Refused(String),
+}
+
+impl Unready {
+    fn said(self) -> String {
+        match self {
+            Self::Unread(why) | Self::Refused(why) => why,
+        }
+    }
+}
+
 /// Whether a park ends the whole run rather than going on to the next
-/// issue: a limit, a worktree osti could not make, or a decision that
-/// every later draft would need too.
+/// issue: a limit, a worktree osti could not make, a session that could
+/// not start or vanished, or a decision that every later draft would need
+/// too.
 fn ends_run(code: ParkCode) -> bool {
-    code.stops_run() || matches!(code, ParkCode::NoWorktree | ParkCode::NeedsDecision)
+    code.stops_run()
+        || matches!(
+            code,
+            ParkCode::NoWorktree
+                | ParkCode::NeedsDecision
+                | ParkCode::SessionFailed
+                | ParkCode::NoProcess
+        )
 }
 
 /// What every attempt in one run shares.
@@ -284,7 +321,7 @@ struct Setup<'a> {
 impl Setup<'_> {
     /// Builds one ready issue, from its worktree to its draft or park,
     /// leaving what ended it in `log`.
-    fn attempt(&self, log: &Log, plan: &str, title: &str) -> CmdResult {
+    fn attempt(&self, log: &Log, plan: &str, title: &str, one: bool) -> CmdResult {
         let (settings, issue) = (&self.project.settings, log.issue);
         let worktree = Worktree::for_issue(self.checkout, &settings.project, issue);
         let park_in = ParkIn {
@@ -295,6 +332,7 @@ impl Setup<'_> {
             git: self.agent_git,
             checkout: self.checkout,
             worktree: &worktree,
+            one,
         };
         make(&park_in)?;
         let sandbox = match guard(self.osti, self.env, &worktree.path, &settings.labels.ready) {
@@ -835,12 +873,20 @@ impl ParkIn<'_> {
             Ok(agent) => agent,
             Err(err) => {
                 let why = format!("could not act as the agent: {err}");
-                return park(Opened::Not, ParkCode::NoDraft, NOT_OPENED, &why);
+                let parked = park(Opened::Not, ParkCode::NoDraft, NOT_OPENED, &why);
+                log.halt();
+                return parked;
             }
         };
         let head = match self.push_branch(&agent) {
             Ok(head) => head,
-            Err((asked, detail)) => return park(Opened::Not, ParkCode::NoDraft, &asked, &detail),
+            Err((asked, detail, whole_run)) => {
+                let parked = park(Opened::Not, ParkCode::NoDraft, &asked, &detail);
+                if whole_run {
+                    log.halt();
+                }
+                return parked;
+            }
         };
         let branches = Branches {
             base: BASE,
@@ -856,7 +902,9 @@ impl ParkIn<'_> {
             Ok(draft) => draft,
             Err(err) => {
                 let why = format!("could not open the draft: {err}");
-                return park(Opened::Unknown, ParkCode::NoDraft, MAY_BE_OPEN, &why);
+                let parked = park(Opened::Unknown, ParkCode::NoDraft, MAY_BE_OPEN, &why);
+                log.halt();
+                return parked;
             }
         };
         let pr = draft.pr.number;
@@ -962,10 +1010,13 @@ impl ParkIn<'_> {
     /// Checks the builder's local branch past main, pushes its head to
     /// GitHub as the agent and returns it once origin holds it, or says why
     /// not. Nothing is pushed for an empty branch, a commit that would close
-    /// an issue, or a branch GitHub already holds at another commit.
-    fn push_branch(&self, agent: &AgentGh) -> Result<String, (String, String)> {
+    /// an issue, or a branch GitHub already holds at another commit. The
+    /// flag says the failure would meet every later issue too: git or
+    /// GitHub, not the builder's branch.
+    fn push_branch(&self, agent: &AgentGh) -> Result<String, (String, String, bool)> {
         let (checkout, branch) = (self.checkout, &self.worktree.branch);
-        let unreadable = |why: String| (NOT_OPENED.to_owned(), why);
+        let unreadable = |why: String| (NOT_OPENED.to_owned(), why, true);
+        let builders = |why: String| (NOT_OPENED.to_owned(), why, false);
         let git = |args: &[&str], what: &str| checked(git_untrusted(checkout, args), what);
         let shallow =
             git(&["rev-parse", "--is-shallow-repository"], "git rev-parse").map_err(unreadable)?;
@@ -981,7 +1032,7 @@ impl ParkIn<'_> {
             )
             .map_err(unreadable)
         };
-        let local = sha(&format!("refs/heads/{branch}"))?;
+        let local = sha(&format!("refs/heads/{branch}")).map_err(|(_, why, _)| builders(why))?;
         // The session can write this repo's refs, so main is fetched afresh by full name.
         let base_ref = format!("refs/remotes/origin/{BASE}");
         git(
@@ -999,14 +1050,14 @@ impl ParkIn<'_> {
         let range = format!("{base}..{local}");
         let log =
             git(&["log", "-z", "--format=%H%x00%B", &range], "git log").map_err(unreadable)?;
-        let commits = commits(&log).map_err(unreadable)?;
+        let commits = commits(&log).map_err(builders)?;
         if commits.is_empty() {
             let asked = format!(
                 "The builder finished with a hand-over note but made no commits on `{branch}`, \
                  so osti opened no draft. Should the loop try again, or does the plan need a \
                  change?"
             );
-            return Err((asked, format!("{range} holds no commits")));
+            return Err((asked, format!("{range} holds no commits"), false));
         }
         let closing = short_shas(&closing_commits(&commits));
         if !closing.is_empty() {
@@ -1015,10 +1066,14 @@ impl ParkIn<'_> {
                  issue reference, which would close that issue on merge, so osti opened no \
                  draft. Should the loop try again, or will you reword them by hand?"
             );
-            return Err((asked, format!("commits {closing} would close an issue")));
+            return Err((
+                asked,
+                format!("commits {closing} would close an issue"),
+                false,
+            ));
         }
         let wanted = format!("refs/heads/{branch}");
-        let on_github = || -> Result<Option<String>, (String, String)> {
+        let on_github = || -> Result<Option<String>, (String, String, bool)> {
             let remote =
                 git(&["ls-remote", "origin", &wanted], "git ls-remote").map_err(unreadable)?;
             Ok(remote
@@ -1038,25 +1093,10 @@ impl ParkIn<'_> {
                 return Err((
                     asked,
                     format!("origin's {branch} is at {found}, not {local}"),
+                    false,
                 ));
             }
-            None => {
-                let url = format!("https://github.com/{}.git", self.settings.project);
-                let objects = objects_of(checkout).map_err(unreadable)?;
-                let failed = match agent.push(self.git, &objects, &url, (&local, branch)) {
-                    Ok(ran) => ran
-                        .failure
-                        .map(|status| format!("git push failed ({status}): {}", ran.stderr.trim())),
-                    Err(err) => Some(format!("could not run git push: {err}")),
-                };
-                if let Some(why) = failed {
-                    let asked = format!(
-                        "osti could not push the builder's last commit to `{branch}` on \
-                         GitHub, so it opened no draft. Should the loop try again?"
-                    );
-                    return Err((asked, why));
-                }
-            }
+            None => self.push(agent, &local)?,
         }
         match on_github()? {
             Some(found) if found == local => Ok(local),
@@ -1065,6 +1105,29 @@ impl ParkIn<'_> {
                 found.as_deref().unwrap_or("nothing")
             ))),
         }
+    }
+
+    /// Pushes `local` to the builder's branch on GitHub as the agent; any
+    /// failure would meet every later issue too.
+    fn push(&self, agent: &AgentGh, local: &str) -> Result<(), (String, String, bool)> {
+        let branch = &self.worktree.branch;
+        let url = format!("https://github.com/{}.git", self.settings.project);
+        let objects =
+            objects_of(self.checkout).map_err(|why| (NOT_OPENED.to_owned(), why, true))?;
+        let failed = match agent.push(self.git, &objects, &url, (local, branch)) {
+            Ok(ran) => ran
+                .failure
+                .map(|status| format!("git push failed ({status}): {}", ran.stderr.trim())),
+            Err(err) => Some(format!("could not run git push: {err}")),
+        };
+        if let Some(why) = failed {
+            let asked = format!(
+                "osti could not push the builder's last commit to `{branch}` on GitHub, so it \
+                 opened no draft. Should the loop try again?"
+            );
+            return Err((asked, why, true));
+        }
+        Ok(())
     }
 
     /// Reads the draft's own commits from GitHub as the agent: the head
@@ -1129,13 +1192,17 @@ impl ParkIn<'_> {
 
     fn passed(&self, built: &Built<'_>, pr: u64) -> CmdResult {
         let log = self.log;
-        log.end.set(Some(End::Draft));
-        log.write(&[attempt_ended(
+        let written = log.write(&[attempt_ended(
             log.stamp(),
             log.attempt(built.sessions),
             Outcome::Draft,
             built.priced,
-        )])?;
+        )]);
+        if let Err(err) = written {
+            log.end.set(Some(End::Failed));
+            return Err(err.into());
+        }
+        log.end.set(Some(End::Draft));
         eprintln!(
             "osti loop: {}'s draft pull request #{pr} passed CI; the worktree {} and the branch \
              {} stay for the owner",
@@ -1263,11 +1330,13 @@ impl RunLog {
 }
 
 /// How an attempt ended, for the run to go on or stop: a draft, a park,
-/// no attempt at all (a leftover worktree), or a failure or a signal.
+/// a park whose cause would meet every later issue too, no attempt at all
+/// (a leftover worktree), or a failure or a signal.
 #[derive(Clone, Copy)]
 enum End {
     Draft,
     Parked(ParkCode),
+    Halted(ParkCode),
     NoAttempt,
     Failed,
 }
@@ -1356,6 +1425,13 @@ impl Log {
         Ok(())
     }
 
+    /// Marks a park as one whose cause would meet every later issue too.
+    fn halt(&self) {
+        if let Some(End::Parked(code)) = self.end.get() {
+            self.end.set(Some(End::Halted(code)));
+        }
+    }
+
     fn failed(&self, why: String) -> String {
         self.ended(Outcome::Failed, &[], &BTreeMap::new(), why)
     }
@@ -1389,6 +1465,8 @@ struct ParkIn<'a> {
     git: &'a Pinned,
     checkout: &'a Path,
     worktree: &'a Worktree,
+    /// `--issue N`: a leftover worktree is told on the issue, not skipped quietly.
+    one: bool,
 }
 
 impl ParkIn<'_> {
@@ -1426,6 +1504,9 @@ impl ParkIn<'_> {
             }
         }
         let problems = log.write(&lines).err();
+        if problems.is_some() {
+            log.end.set(Some(End::Failed));
+        }
         let mut said = if code == ParkCode::NoWorktree {
             format!("{} parked with {}", log.item, code.as_str())
         } else {
@@ -1466,7 +1547,9 @@ impl ParkIn<'_> {
     }
 
     /// A worktree or branch left by an earlier attempt: no attempt starts,
-    /// and the issue says what to remove.
+    /// and under `--issue N` the issue says what to remove. A bare run
+    /// skips it quietly, since an open draft awaiting review leaves one
+    /// and every run would say so again.
     fn left_over(&self, err: &WorktreeError) -> String {
         let log = self.log;
         let comment = format!(
@@ -1482,6 +1565,9 @@ impl ParkIn<'_> {
             self.worktree.branch
         );
         log.end.set(Some(End::NoAttempt));
+        if !self.one {
+            return said;
+        }
         let untold = self.tell(None, &comment);
         not_told(&untold, said)
     }
@@ -1774,11 +1860,11 @@ fn trusted_plan(
     (gh, (security, agent)): (&OsStr, (&Path, &Pinned)),
     settings: &ostinato_project::Settings,
     issue: u64,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), Unready> {
     let (owner, name) = settings
         .project
         .split_once('/')
-        .ok_or_else(|| format!("{:?} is not owner/repo", settings.project))?;
+        .ok_or_else(|| Unready::Unread(format!("{:?} is not owner/repo", settings.project)))?;
     let read = [
         "api".to_owned(),
         "graphql".to_owned(),
@@ -1792,14 +1878,15 @@ fn trusted_plan(
         format!("number={issue}"),
     ];
     let read: Vec<&str> = read.iter().map(String::as_str).collect();
-    let json = answer(gh, &read, "the issue's plan text")?;
-    let (plan, title, facts) =
-        issue_facts(&json).map_err(|why| format!("could not read the issue's plan text: {why}"))?;
+    let unread = |why| Unready::Unread(format!("could not read the issue's plan text: {why}"));
+    let json = answer(gh, &read, "the issue's plan text").map_err(Unready::Unread)?;
+    let (plan, title, facts) = issue_facts(&json).map_err(unread)?;
     if plan.is_empty() {
-        return Err("GitHub gave nothing for the issue's plan text".into());
+        return Err(Unready::Refused(
+            "GitHub gave nothing for the issue's plan text".into(),
+        ));
     }
-    let extra = ready::extra(&json, &settings.project)
-        .map_err(|why| format!("could not read the issue's plan text: {why}"))?;
+    let extra = ready::extra(&json, &settings.project).map_err(unread)?;
     let rules = Rules::of(settings);
     let failed = ready::check(&facts, &plan, &extra, &rules);
     if !failed.is_empty() {
@@ -1817,7 +1904,7 @@ fn trusted_plan(
                     |()| "; osti said so on the issue".to_owned(),
                 ),
         };
-        return Err(format!("{said}{told}"));
+        return Err(Unready::Refused(format!("{said}{told}")));
     }
     Ok((plan, title))
 }

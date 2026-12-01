@@ -3149,3 +3149,242 @@ fn loop_ends_the_run_at_a_park_every_later_draft_would_meet() -> TestResult {
     assert_eq!(lines.iter().filter(|l| l.starts_with("picked")).count(), 1);
     Ok(())
 }
+
+/// Checks a bare run ended at issue 7 with `said`, never reading issue 8.
+fn ended_at_seven(world: &World, run: &Run, said: &str) {
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains(said), "{}", run.stderr);
+    assert!(!run.calls.contains("number=8"), "{}", run.calls);
+    assert!(!worktree_of(world, 8).exists(), "{}", run.stderr);
+}
+
+#[test]
+fn loop_ends_the_run_when_a_session_fails_to_start() -> TestResult {
+    let fakes = Fakes {
+        start: "echo 'it broke' >&2; exit 1".to_owned(),
+        ..two_ready(&["7:issue-7"])
+    };
+    let (world, run) = ready_run("session-failed-ends", &fakes, TOML)?;
+    ended_at_seven(&world, &run, "parked with session_failed");
+    let lines = world.lines()?;
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("run_ended attempts=1")
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_a_session_vanishes() -> TestResult {
+    let world = world("no-process-ends", &two_ready(&["7:issue-7"]), TOML)?;
+    transcript(&world)?;
+    for file in ["agents-1.json", "agents-last.json"] {
+        std::fs::write(world.dir.join(file), "[]")?;
+    }
+    let run = run_ready(&world, &[])?;
+    ended_at_seven(&world, &run, "parked with no_process");
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_it_cannot_act_as_the_agent() -> TestResult {
+    let fakes = Fakes {
+        security: "echo 'no such item' >&2; exit 44",
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("agent-ends", &fakes, TOML)?;
+    ended_at_seven(&world, &run, "could not act as the agent");
+    assert!(
+        run.stderr.contains("parked with no_draft"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_github_will_not_open_the_draft() -> TestResult {
+    let fakes = Fakes {
+        pr_create: "echo 'HTTP 502' >&2; exit 1",
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("create-ends", &fakes, TOML)?;
+    ended_at_seven(&world, &run, "could not open the draft");
+    Ok(())
+}
+
+#[test]
+fn loop_goes_on_after_a_builder_left_no_commits() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "case \"$PWD\" in *-7) {NOTE}\n{STARTED};;\n\
+             *) {NOTE}\n{COMMIT} -m 'Add the thing'\n{STARTED};; esac"
+        ),
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("no-commits-goes-on", &fakes, TOML)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let parked = "handwritten-daily-notes#7 parked with no_draft";
+    assert!(run.stderr.contains(parked), "{}", run.stderr);
+    let drafted = "handwritten-daily-notes#8's draft pull request #13 passed CI";
+    assert!(run.stderr.contains(drafted), "{}", run.stderr);
+    assert!(worktree_of(&world, 8).exists(), "{}", run.stderr);
+    Ok(())
+}
+
+#[test]
+fn loop_skips_a_left_over_worktree_quietly_run_after_run() -> TestResult {
+    let world = world(
+        "left-over-quiet",
+        &two_ready(&["8:issue-7", "8:issue-8"]),
+        TOML,
+    )?;
+    transcript(&world)?;
+    git(&world.checkout(), &["branch", "loop/7"])?;
+    let first = run_ready(&world, &[])?;
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let drafted = "handwritten-daily-notes#8's draft pull request #13 passed CI";
+    assert!(first.stderr.contains(drafted), "{}", first.stderr);
+    let second = run_ready(&world, &[])?;
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    for run in [&first, &second] {
+        assert!(
+            run.stderr.contains("left by an earlier attempt at #7"),
+            "{}",
+            run.stderr
+        );
+        assert!(!run.calls.contains("issue comment"), "{}", run.calls);
+        assert!(!world.dir.join("comment").exists(), "{}", run.stderr);
+    }
+    assert!(
+        second.stderr.contains("left by an earlier attempt at #8"),
+        "{}",
+        second.stderr
+    );
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.extend(
+        [
+            "run_ended attempts=1",
+            "run_started",
+            "run_ended attempts=0",
+        ]
+        .map(str::to_owned),
+    );
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_an_issue_cannot_be_read() -> TestResult {
+    let ready = issue(PLAN, "jonyardley", "10:00", "jonyardley");
+    let fakes = Fakes {
+        list: r#"echo '[{"number":8},{"number":7}]'"#,
+        plan: format!("case \"$*\" in *number=8) echo 'HTTP 502' >&2; exit 1;; *) {ready};; esac"),
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("read-fails-ends", &fakes, TOML)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        error_line(&run).contains("could not read the issue's plan text"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("number=7"), "{}", run.calls);
+    assert!(!worktree_of(&world, 7).exists(), "{}", run.stderr);
+    assert_eq!(world.lines()?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A bare run whose record turns read-only while issue 7's CI is read.
+fn record_locked(name: &str, conclusion: &str) -> Result<(World, Run), Box<dyn Error>> {
+    let fakes = Fakes {
+        runs: format!(
+            "chmod a-w \"$D\"/records/*.jsonl\n{}",
+            runs("completed", conclusion)
+        ),
+        ..two_ready(BOTH_DRAFT)
+    };
+    ready_run(name, &fakes, TOML)
+}
+
+#[test]
+fn loop_ends_the_run_when_it_cannot_record_a_pass() -> TestResult {
+    let (world, run) = record_locked("pass-unwritten", "success")?;
+    ended_at_seven(&world, &run, "could not write to the record");
+    assert_eq!(
+        world.lines()?,
+        [
+            "run_started".to_owned(),
+            "picked attempt=1".to_owned(),
+            format!("draft attempt=1 sessions=[{SESSION}]"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_it_cannot_record_a_park() -> TestResult {
+    let (world, run) = record_locked("park-unwritten", "failure")?;
+    ended_at_seven(&world, &run, "could not write to the record");
+    assert!(
+        run.stderr.contains("parked with failed_rounds"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_fails_a_run_whose_attempts_all_parked() -> TestResult {
+    let fakes = Fakes {
+        agents: &["issue-12"],
+        ..Fakes::default()
+    };
+    let (world, run) = ready_run("all-parked", &fakes, TOML)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        error_line(&run).contains("the run made 1 attempts and none ended in a draft"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        world.lines()?.last().map(String::as_str),
+        Some("run_ended attempts=1")
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_at_a_signal_between_issues() -> TestResult {
+    let fakes = Fakes {
+        runs: format!("kill -TERM $PPID\n{}", runs("completed", "success")),
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("signal-between", &fakes, TOML)?;
+    ended_at_seven(&world, &run, "osti loop was stopped between issues");
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=1".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_with_no_ready_issue_writes_nothing() -> TestResult {
+    let fakes = Fakes {
+        list: "echo '[]'",
+        ..Fakes::default()
+    };
+    let (world, run) = ready_run("none-ready", &fakes, TOML)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("no open issue carries the ready-to-build label"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("api graphql"), "{}", run.calls);
+    assert_eq!(world.lines()?, Vec::<String>::new());
+    Ok(())
+}

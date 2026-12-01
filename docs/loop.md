@@ -60,8 +60,13 @@ One build at a time. For each issue:
 4. **Pick.** The loop lists the open issues carrying the ready label,
    oldest first, once at the start of the run, and checks each against
    the ready rules just before it would build it. One that fails gets the
-   not-ready comment and is skipped. Picking back up a worktree left by a stopped attempt is planned
-   (#94); until then the owner adds the ready label again.
+   not-ready comment and is skipped. If osti cannot read an issue from
+   GitHub, the run ends, since every later issue would fail the same way.
+   An issue with a worktree or branch left from an earlier attempt, such
+   as one whose draft waits for review, is skipped with a line on
+   standard error and no comment; `osti loop --issue N` comments on it
+   instead. Picking back up a worktree left by a stopped attempt is
+   planned (#94); until then the owner adds the ready label again.
 5. **Worktree and guard.** The loop makes the worktree, runs `osti guard
    install` with the agent's identity, and starts the builder's session
    in it with the builder's brief. No session handles two issues.
@@ -97,11 +102,15 @@ One build at a time. For each issue:
     those figures; release builds ignore both.
 11. **Merge.** Today nothing merges: the owner merges every pull request
     until the risk check (#75) exists. See Risk.
-12. **Next.** After a draft or a park the loop takes the next ready
-    issue, inside the caps. A park at a limit (`silence`, `time_cap`), a
-    `no_worktree` or `needs_decision` park, or a failure to set up a
-    session (the guard install, the claude program, the record) ends the
-    whole run instead, as does a signal.
+12. **Next.** After a draft, or a park caused by the builder's own work,
+    the loop takes the next ready issue, inside the caps. Anything that
+    would hit every later issue too ends the whole run instead: a park at
+    a limit (`silence`, `time_cap`); a `no_worktree`, `needs_decision`,
+    `session_failed` or `no_process` park; a `no_draft` park because osti
+    could not act as the agent, push the branch or open the draft; a
+    failure to set up a session (the guard install, the claude program)
+    or to write the record; and a signal. A run that made attempts, none
+    of them ending in a draft that passed CI, exits 1.
 
 Each step posts its note on the issue through `osti write`.
 
@@ -369,9 +378,11 @@ What osti does at each limit today:
   attempt.
 - **The usage limit.** Not detected yet.
 
-One run writes one `run_started`, before its first attempt, and one
-`run_ended` holding how many attempts it made. A run that finds no ready
-issue writes neither.
+A run writes `run_started` once its first issue passes the ready rules,
+and one `run_ended` holding how many attempts it made. A run that finds
+no ready issue, refuses every issue it finds, cannot read its first
+issue or has `issues_per_run = 0` writes neither. A run whose issues all
+have leftover worktrees writes both, with `attempts=0`.
 
 ### Park reason codes
 
@@ -462,10 +473,11 @@ Starting a session, has both commands and this rule.
   No session merges by hand. Lane 14 (#75) builds it once real pull
   requests exist.
 - **One build at a time.** No parallel issues.
-- **The ready list.** It is read once per run, at most 100 issues, from
-  GitHub's issue list filtered by the ready label's name, so a label whose
-  name holds a comma is read as several labels. An issue labelled ready
-  after the run starts waits for the next run.
+- **The ready list.** It is read once per run, one page of 100 items,
+  from GitHub's issue list filtered by the ready label's name, so a label
+  whose name holds a comma is read as several labels. Pull requests with
+  the label count towards the 100 before osti drops them. An issue
+  labelled ready after the run starts waits for the next run.
 - **Git variables when reading `ostinato/`.** crates/project reads the
   folder from `refs/remotes/origin/main` unless asked for the working
   tree, and its git calls keep any `GIT_` variables set around osti. The
