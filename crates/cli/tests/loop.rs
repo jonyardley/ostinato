@@ -39,11 +39,6 @@ fn not_built(args: &[&str]) -> TestResult {
 }
 
 #[test]
-fn loop_is_not_built_yet() -> TestResult {
-    not_built(&["loop"])
-}
-
-#[test]
 fn loop_stop_is_not_built_yet() -> TestResult {
     not_built(&["loop", "stop"])
 }
@@ -91,10 +86,11 @@ const REQUIRED: &str =
 /// GitHub would, past any replace ref.
 const PR_COMMITS: &str = "printf '['; git -C \"$D/checkout\" --no-replace-objects log --reverse \
                           --format='{\"sha\":\"%H\",\"commit\":{\"message\":\"%s\"}}' \
-                          refs/heads/main..refs/heads/loop/7 | paste -sd, -; printf ']'";
+                          refs/heads/main..refs/heads/$b | paste -sd, -; printf ']'";
 
-/// The draft's head as GitHub has it; `$n` counts the reads of the draft.
-const PR_HEAD: &str = "$(git -C \"$D/checkout\" rev-parse refs/heads/loop/7)";
+/// The draft's head as GitHub has it; `$n` counts the reads of the draft,
+/// and `$b` is its branch: draft 13 is issue 8's, any other issue 7's.
+const PR_HEAD: &str = "$(git -C \"$D/checkout\" rev-parse refs/heads/$b)";
 
 /// The draft's check runs: one named `check` with `status` and `conclusion`.
 fn runs(status: &str, conclusion: &str) -> String {
@@ -121,6 +117,7 @@ struct Fakes {
     pr_create: &'static str,
     tell: &'static str,
     label: &'static str,
+    list: &'static str,
 }
 
 impl Default for Fakes {
@@ -142,6 +139,7 @@ impl Default for Fakes {
             pr_create: "echo https://github.com/jonyardley/handwritten-daily-notes/pull/12",
             tell: "true",
             label: "true",
+            list: r#"echo '[{"number":7}]'"#,
         }
     }
 }
@@ -291,7 +289,8 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
     script(
         &dir.join("bin/gh.sh"),
         &format!(
-            "D='{d}'\necho \"gh $*\" >> '{d}/calls'\ncase \"$1 $2\" in\n\
+            "D='{d}'\necho \"gh $*\" >> '{d}/calls'\nb=loop/7\n\
+             case \"$3\" in */pulls/13*) b=loop/8;; esac\ncase \"$1 $2\" in\n\
              'api users/ostinato-agent') env > '{d}/gh-env'; {};;\n\
              'repo view') env >> '{d}/gh-env'; {};;\n\
              'api graphql') env >> '{d}/gh-env'; {};;\n\
@@ -299,11 +298,12 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
              'issue comment') cat > '{d}/comment'; {tell};;\n\
              'pr create') cat > '{d}/pr-body'\n{};;\n\
              'api --method=GET') case \"$3\" in\n\
-             */pulls/12/commits*) {};;\n\
-             */pulls/12) n=$(( $(cat \"$D/pulls-count\" 2>/dev/null || echo 0) + 1 ))\n\
+             */issues) {list};;\n\
+             */pulls/1[23]/commits*) {};;\n\
+             */pulls/1[23]) n=$(( $(cat \"$D/pulls-count\" 2>/dev/null || echo 0) + 1 ))\n\
              echo $n > \"$D/pulls-count\"\n\
              printf '{{\"head\":{{\"sha\":\"%s\"}},\"commits\":%s}}' \"{}\" \
-             \"$(git -C \"$D/checkout\" rev-list --count refs/heads/main..refs/heads/loop/7)\";;\n\
+             \"$(git -C \"$D/checkout\" rev-list --count refs/heads/main..refs/heads/$b)\";;\n\
              */rules/branches/main*) echo '[]';;\n*/branches/main) {};;\n\
              */check-runs*) {};;\n\
              */status*) echo '{{\"total_count\":0,\"statuses\":[]}}';;\n\
@@ -318,7 +318,8 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
             fakes.required,
             fakes.runs,
             tell = fakes.tell,
-            label = fakes.label
+            label = fakes.label,
+            list = fakes.list
         ),
     )?;
     script(
@@ -350,14 +351,19 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
     )
 }
 
+/// Writes one listing per name, in order; a name such as `8:issue-8` is
+/// listed in issue 8's worktree, any other in issue 7's.
 fn agents(dir: &Path, names: &[&str]) -> TestResult {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/session/agents.json");
     let all: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(fixture)?)?;
-    let worktree = dir.join("checkout/.claude/worktrees/handwritten-daily-notes-7");
     for (n, name) in names.iter().enumerate() {
+        let (issue, name) = name.split_once(':').unwrap_or(("7", name));
+        let worktree = dir.join(format!(
+            "checkout/.claude/worktrees/handwritten-daily-notes-{issue}"
+        ));
         let mut entry = all
             .iter()
-            .find(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(*name))
+            .find(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(name))
             .and_then(serde_json::Value::as_object)
             .ok_or(format!("no {name} in the fixture"))?
             .clone();
@@ -493,6 +499,12 @@ fn run_at(world: &World, cwd: &Path, env: &[(&str, &str)]) -> Result<Run, Box<dy
     finish(world, child)
 }
 
+/// Runs bare `osti loop` in `world`'s checkout, with its stand-ins and `env`.
+fn run_ready(world: &World, env: &[(&str, &str)]) -> Result<Run, Box<dyn Error>> {
+    let child = osti_loop(world, &world.checkout(), env, &["loop"])?.spawn()?;
+    finish(world, child)
+}
+
 fn finish(world: &World, child: std::process::Child) -> Result<Run, Box<dyn Error>> {
     let pid = child.id();
     let out = child.wait_with_output()?;
@@ -511,6 +523,16 @@ fn loop_command(
     cwd: &Path,
     env: &[(&str, &str)],
 ) -> Result<Command, Box<dyn Error>> {
+    osti_loop(world, cwd, env, &["loop", "--issue", "7"])
+}
+
+/// osti with `args` in `cwd` with `world`'s stand-ins and `env`, not yet run.
+fn osti_loop(
+    world: &World,
+    cwd: &Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> Result<Command, Box<dyn Error>> {
     let dir = &world.dir;
     for file in [
         "calls",
@@ -528,7 +550,7 @@ fn loop_command(
     let mut command = Command::new(env!("CARGO_BIN_EXE_osti"));
     clear_git_vars(&mut command);
     command
-        .args(["loop", "--issue", "7"])
+        .args(args)
         .current_dir(cwd)
         .env("OSTINATO_LOOP_GH", dir.join("bin/gh.sh"))
         .env("OSTINATO_LOOP_OSTI", dir.join("bin/osti"))
@@ -2919,5 +2941,189 @@ fn loop_issue_parks_a_clean_turn_with_no_commit_with_todays_leftovers() -> TestR
          `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch `loop/7`, \
          there and on GitHub, or the next run cannot start."
     );
+    Ok(())
+}
+
+// Bare `osti loop`: each ready issue in turn
+
+const TWO_READY: &str = r#"echo '[{"number":7},{"number":8},{"number":9,"pull_request":{}}]'"#;
+
+/// Draft 12 for issue 7's branch, draft 13 for issue 8's.
+const TWO_DRAFTS: &str = "case \"$*\" in *loop/8*) \
+                          echo https://github.com/jonyardley/handwritten-daily-notes/pull/13;; \
+                          *) echo https://github.com/jonyardley/handwritten-daily-notes/pull/12;; esac";
+
+/// Issues 7 and 8 both ready, each building to a draft.
+fn two_ready(agents: &'static [&'static str]) -> Fakes {
+    Fakes {
+        list: TWO_READY,
+        pr_create: TWO_DRAFTS,
+        agents,
+        ..Fakes::default()
+    }
+}
+
+const BOTH_DRAFT: &[&str] = &["7:issue-7", "7:issue-8", "8:issue-7", "8:issue-8"];
+
+fn draft_lines(attempt: &str) -> [String; 3] {
+    [
+        format!("picked attempt={attempt}"),
+        format!("draft attempt={attempt} sessions=[{SESSION}]"),
+        format!("attempt_ended attempt={attempt} outcome=draft sessions=[{SESSION}]"),
+    ]
+}
+
+/// A world for bare `osti loop` whose sessions are priced, and one run in it.
+fn ready_run(name: &str, fakes: &Fakes, toml: &str) -> Result<(World, Run), Box<dyn Error>> {
+    let world = world(name, fakes, toml)?;
+    transcript(&world)?;
+    let run = run_ready(&world, &[])?;
+    Ok((world, run))
+}
+
+fn worktree_of(world: &World, issue: u64) -> PathBuf {
+    world
+        .checkout()
+        .join(format!(".claude/worktrees/handwritten-daily-notes-{issue}"))
+}
+
+#[test]
+fn loop_takes_a_second_ready_issue_after_a_draft() -> TestResult {
+    let (world, run) = ready_run("next-after-draft", &two_ready(BOTH_DRAFT), TOML)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for (issue, pr) in [(7, 12), (8, 13)] {
+        let said = format!("handwritten-daily-notes#{issue}'s draft pull request #{pr} passed CI");
+        assert!(run.stderr.contains(&said), "{}", run.stderr);
+        assert!(worktree_of(&world, issue).exists(), "{}", run.stderr);
+    }
+    assert!(!run.calls.contains("loop/9"), "{}", run.calls);
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=2".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_takes_the_next_ready_issue_after_a_park() -> TestResult {
+    let fakes = two_ready(&["7:issue-12", "8:issue-7", "8:issue-8"]);
+    let (world, run) = ready_run("next-after-park", &fakes, TOML)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let parked = "handwritten-daily-notes#7 parked with permission_prompt";
+    assert!(run.stderr.contains(parked), "{}", run.stderr);
+    let drafted = "handwritten-daily-notes#8's draft pull request #13 passed CI";
+    assert!(run.stderr.contains(drafted), "{}", run.stderr);
+    let mut want = vec![
+        "run_started".to_owned(),
+        "picked attempt=1".to_owned(),
+        format!("parked attempt=1 reason=permission_prompt sessions=[{SESSION}]"),
+        format!("attempt_ended attempt=1 outcome=parked sessions=[{SESSION}]"),
+    ];
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=2".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_skips_an_issue_that_is_not_ready_and_says_why_on_it() -> TestResult {
+    let not_ready = issue(PLAN, "jonyardley", "10:00", "someone-else");
+    let ready = issue(PLAN, "jonyardley", "10:00", "jonyardley");
+    let fakes = Fakes {
+        plan: format!("case \"$*\" in *number=7) {not_ready};; *) {ready};; esac"),
+        ..two_ready(&["8:issue-7", "8:issue-8"])
+    };
+    let (world, run) = ready_run("skip-not-ready", &fakes, TOML)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("#7 is not trusted to brief the builder")
+            && run.stderr.contains("osti said so on the issue"),
+        "{}",
+        run.stderr
+    );
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(comment.contains("osti not-ready"), "{comment}");
+    assert!(!worktree_of(&world, 7).exists(), "{}", run.stderr);
+    let drafted = "handwritten-daily-notes#8's draft pull request #13 passed CI";
+    assert!(run.stderr.contains(drafted), "{}", run.stderr);
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=1".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_stops_at_its_issues_per_run_limit() -> TestResult {
+    let toml = format!("{TOML}\n[limits]\nissues_per_run = 1\n");
+    let (world, run) = ready_run("issues-cap", &two_ready(BOTH_DRAFT), &toml)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("reached its limit of 1 issues"),
+        "{}",
+        run.stderr
+    );
+    assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=1 stopped=issues_cap".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_stops_at_the_spend_limit_before_the_next_issue() -> TestResult {
+    let toml = format!("{TOML}\n[limits]\nspend_24h_usd = 0.0001\n");
+    let (world, run) = ready_run("spend-cap-next", &two_ready(BOTH_DRAFT), &toml)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("at or past the $0.0001 limit; no session started"),
+        "{}",
+        run.stderr
+    );
+    assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=1 stopped=spend_cap".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_an_issue_fails_to_set_up() -> TestResult {
+    let fakes = Fakes {
+        install: "exit 3",
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("setup-fails", &fakes, TOML)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains("osti guard install"), "{}", run.stderr);
+    assert!(!run.calls.contains("number=8"), "{}", run.calls);
+    assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
+    assert_eq!(
+        world.lines()?,
+        [
+            "run_started",
+            "picked attempt=1",
+            "attempt_ended attempt=1 outcome=failed",
+            "run_ended attempts=1",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_builds_only_that_issue() -> TestResult {
+    let world = world("one-issue-only", &two_ready(BOTH_DRAFT), TOML)?;
+    transcript(&world)?;
+    let run = run_in(&world, &[])?;
+    drafted(&world, &run)?;
+    assert!(!run.calls.contains("state=open"), "{}", run.calls);
+    assert!(!run.calls.contains("number=8"), "{}", run.calls);
+    assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
+    assert_eq!(world.lines()?.len(), 5);
     Ok(())
 }

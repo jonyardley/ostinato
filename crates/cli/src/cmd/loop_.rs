@@ -2,8 +2,11 @@
 //! docs/loop.md is the design. `osti loop --issue N` prepares one issue's
 //! guarded builder session with `ostinato_loop::start`, refusing at the
 //! first step that fails, then runs the session until it finishes or
-//! parks, then opens the draft as the agent and waits for its CI. Bare `osti loop` and `osti loop stop` are not built yet.
+//! parks, then opens the draft as the agent and waits for its CI. Bare
+//! `osti loop` does the same for each open issue with the ready label,
+//! oldest first, inside the run's limits. `osti loop stop` is not built yet.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -83,13 +86,12 @@ const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!)
 pub fn run(args: &LoopArgs) -> CmdResult {
     match (&args.action, args.issue) {
         (Some(LoopAction::Stop), _) => Err("osti loop stop is not built yet".into()),
-        (None, Some(issue)) => start(issue),
-        (None, None) => Err("osti loop is not built yet".into()),
+        (None, only) => start(only),
     }
 }
 
-/// Prepares issue `issue`'s session, in the order docs/loop.md gives.
-fn start(issue: u64) -> CmdResult {
+/// Runs issue `only`, or else each ready issue in turn, in the order docs/loop.md gives.
+fn start(only: Option<u64>) -> CmdResult {
     if let Some(name) = REPO_VARS
         .iter()
         .find(|name| std::env::var_os(name).is_some())
@@ -145,56 +147,222 @@ fn start(issue: u64) -> CmdResult {
         )
         .into());
     }
-    let (plan, title) = trusted_plan(&gh, (&security, &agent_program), settings, issue)?;
+    let reads = (gh.as_os_str(), (security.as_path(), &agent_program));
+    let queue = match only {
+        Some(issue) => vec![(issue, Some(trusted_plan(reads, settings, issue)?))],
+        None => ready_issues(&gh, settings)?
+            .into_iter()
+            .map(|issue| (issue, None))
+            .collect(),
+    };
     let limits = Limits::from_settings(&settings.limits)?;
     let dirs = ClaudeDirs::for_user()?;
 
     let interrupt = Interrupt::install()
         .map_err(|err| format!("could not catch Ctrl-C and kill signals: {err}"))?;
-    let log = Log::open(&settings.project, issue)?;
-    log.begin(&settings.project, &limits)?;
+    let record = RunLog::open(&settings.project)?;
     let _awake = Awake::start();
 
-    let worktree = Worktree::for_issue(&checkout, &settings.project, issue);
-    let park_in = ParkIn {
-        log: &log,
-        settings,
-        security: &security,
-        gh: &agent_program,
-        git: &agent_git,
-        checkout: &checkout,
-        worktree: &worktree,
-    };
-    make(&park_in)?;
-    let sandbox = match guard(&osti, &env, &worktree.path, &settings.labels.ready) {
-        Ok(sandbox) => sandbox,
-        Err(err) => return Err(log.failed(format!("{err}; {}", unmake(&worktree))).into()),
-    };
-
-    let brief = builder_brief(&BriefInput {
-        issue,
-        plan: &plan,
-        project_brief: &project.brief,
-        checks: &settings.commands.checks,
-    });
-    let command = builder_command(&sandbox, &brief, &worktree.path, &log.run);
-    eprintln!(
-        "osti loop: #{issue} is ready to start: {} in {}, run {}, with a brief of {} characters",
-        claude.display(),
-        command.dir.display(),
-        log.run,
-        brief.chars().count()
-    );
-    let watch = Watch {
+    let setup = Setup {
+        gh: &gh,
+        osti: &osti,
+        env: &env,
         claude: &claude,
-        worktree: &worktree.path,
-        dirs: &dirs,
+        security: &security,
+        agent_program: &agent_program,
+        agent_git: &agent_git,
+        checkout: &checkout,
+        project: &project,
         limits: &limits,
-        started: 0,
+        dirs: &dirs,
         interrupt: &interrupt,
-        every: poll_every(),
     };
-    builder(&park_in, &command, watch, &title)
+    setup.each(&record, queue, only.is_some())
+}
+
+impl Setup<'_> {
+    /// Builds each issue in `queue` in turn, checking the limits and each
+    /// unchecked issue's plan first, until the queue or a limit ends the
+    /// run. `one` keeps `--issue N`'s exit: the attempt's own.
+    fn each(&self, record: &RunLog, queue: Vec<(u64, Option<Plan>)>, one: bool) -> CmdResult {
+        let (settings, limits) = (&self.project.settings, self.limits);
+        if queue.is_empty() {
+            eprintln!(
+                "osti loop: no open issue carries the {} label",
+                settings.labels.ready
+            );
+        }
+        let reads = (self.gh, (self.security, self.agent_program));
+        let mut attempts = 0;
+        let mut last: CmdResult = Ok(ExitCode::SUCCESS);
+        for (issue, plan) in queue {
+            if self.interrupt.raised() {
+                let said = "osti loop was stopped between issues".to_owned();
+                return record.end(attempts, None, Err(said.into()));
+            }
+            if attempts >= limits.issues_per_run {
+                eprintln!(
+                    "osti loop: the run reached its limit of {} issues",
+                    limits.issues_per_run
+                );
+                return record.end(attempts, Some(Stop::IssuesCap), Ok(ExitCode::SUCCESS));
+            }
+            let (plan, title) = match plan.map_or_else(|| trusted_plan(reads, settings, issue), Ok)
+            {
+                Ok(plan) => plan,
+                Err(why) => {
+                    eprintln!("osti loop: {why}");
+                    continue;
+                }
+            };
+            let log = match Log::open(&settings.project, issue, record) {
+                Ok(log) => log,
+                Err(err) => return record.end(attempts, None, Err(err)),
+            };
+            let spend = spend_gate(
+                &read_spend(&record.path, now(), SPEND_WINDOW_HOURS),
+                limits.spend_24h_usd,
+            );
+            if let Err(why) = spend {
+                let said = format!("{why}; no session started");
+                if let Err(err) = record.begin(&settings.project, limits) {
+                    return Err(format!("{said}; {err}").into());
+                }
+                return record.end(attempts, Some(Stop::SpendCap), Err(said.into()));
+            }
+            record.begin(&settings.project, limits)?;
+            let result = self.attempt(&log, &plan, &title);
+            attempts += u32::from(log.picked.get());
+            let ends = match log.end.get() {
+                Some(End::Draft | End::NoAttempt) => None,
+                Some(End::Parked(code)) if !ends_run(code) => None,
+                Some(End::Parked(code)) => Some(Stop::after_park(code)),
+                Some(End::Failed) | None => Some(None),
+            };
+            if let Some(stop) = ends {
+                return record.end(attempts, stop, result);
+            }
+            if !one && let Err(said) = &result {
+                eprintln!("osti loop: {said}");
+            }
+            last = result;
+        }
+        record.end(
+            attempts,
+            None,
+            if one { last } else { Ok(ExitCode::SUCCESS) },
+        )
+    }
+}
+
+/// An issue's plan text and title.
+type Plan = (String, String);
+
+/// Whether a park ends the whole run rather than going on to the next
+/// issue: a limit, a worktree osti could not make, or a decision that
+/// every later draft would need too.
+fn ends_run(code: ParkCode) -> bool {
+    code.stops_run() || matches!(code, ParkCode::NoWorktree | ParkCode::NeedsDecision)
+}
+
+/// What every attempt in one run shares.
+struct Setup<'a> {
+    gh: &'a OsStr,
+    osti: &'a OsStr,
+    env: &'a AgentEnv,
+    claude: &'a Path,
+    security: &'a Path,
+    agent_program: &'a Pinned,
+    agent_git: &'a Pinned,
+    checkout: &'a Path,
+    project: &'a ostinato_project::Project,
+    limits: &'a Limits,
+    dirs: &'a ClaudeDirs,
+    interrupt: &'a Interrupt,
+}
+
+impl Setup<'_> {
+    /// Builds one ready issue, from its worktree to its draft or park,
+    /// leaving what ended it in `log`.
+    fn attempt(&self, log: &Log, plan: &str, title: &str) -> CmdResult {
+        let (settings, issue) = (&self.project.settings, log.issue);
+        let worktree = Worktree::for_issue(self.checkout, &settings.project, issue);
+        let park_in = ParkIn {
+            log,
+            settings,
+            security: self.security,
+            gh: self.agent_program,
+            git: self.agent_git,
+            checkout: self.checkout,
+            worktree: &worktree,
+        };
+        make(&park_in)?;
+        let sandbox = match guard(self.osti, self.env, &worktree.path, &settings.labels.ready) {
+            Ok(sandbox) => sandbox,
+            Err(err) => return Err(log.failed(format!("{err}; {}", unmake(&worktree))).into()),
+        };
+
+        let brief = builder_brief(&BriefInput {
+            issue,
+            plan,
+            project_brief: &self.project.brief,
+            checks: &settings.commands.checks,
+        });
+        let command = builder_command(&sandbox, &brief, &worktree.path, &log.run);
+        eprintln!(
+            "osti loop: #{issue} is ready to start: {} in {}, run {}, with a brief of {} characters",
+            self.claude.display(),
+            command.dir.display(),
+            log.run,
+            brief.chars().count()
+        );
+        let watch = Watch {
+            claude: self.claude,
+            worktree: &worktree.path,
+            dirs: self.dirs,
+            limits: self.limits,
+            started: 0,
+            interrupt: self.interrupt,
+            every: poll_every(),
+        };
+        builder(&park_in, &command, watch, title)
+    }
+}
+
+/// The open issues carrying the ready label, oldest first and pull
+/// requests left out, as the owner's gh reads them.
+fn ready_issues(gh: &OsStr, settings: &ostinato_project::Settings) -> Result<Vec<u64>, String> {
+    let path = format!("repos/{}/issues", settings.project);
+    let label = format!("labels={}", settings.labels.ready);
+    let read = [
+        "api",
+        "--method=GET",
+        &path,
+        "-f",
+        "state=open",
+        "-f",
+        &label,
+        "-f",
+        "sort=created",
+        "-f",
+        "direction=asc",
+        "-f",
+        "per_page=100",
+    ];
+    let json = answer(gh, &read, "the ready issues")?;
+    let unreadable = |why: &str| format!("could not read the ready issues: {why}");
+    let all: Value = serde_json::from_str(&json).map_err(|err| unreadable(&err.to_string()))?;
+    all.as_array()
+        .ok_or_else(|| unreadable("GitHub's answer is not a list"))?
+        .iter()
+        .filter(|issue| issue.get("pull_request").is_none())
+        .map(|issue| {
+            issue
+                .get("number")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| unreadable("an issue has no number"))
+        })
+        .collect()
 }
 
 /// Makes the worktree and writes `picked`, or says why not: a leftover
@@ -961,15 +1129,13 @@ impl ParkIn<'_> {
 
     fn passed(&self, built: &Built<'_>, pr: u64) -> CmdResult {
         let log = self.log;
-        log.write(&[
-            attempt_ended(
-                log.stamp(),
-                log.attempt(built.sessions),
-                Outcome::Draft,
-                built.priced,
-            ),
-            run_ended(log.stamp(), 1, None),
-        ])?;
+        log.end.set(Some(End::Draft));
+        log.write(&[attempt_ended(
+            log.stamp(),
+            log.attempt(built.sessions),
+            Outcome::Draft,
+            built.priced,
+        )])?;
         eprintln!(
             "osti loop: {}'s draft pull request #{pr} passed CI; the worktree {} and the branch \
              {} stay for the owner",
@@ -1035,6 +1201,77 @@ impl Clock for Stoppable<'_> {
     }
 }
 
+/// The run's record: one file per project, this run's name in it, and
+/// whether `run_started` is written, which waits for the first issue that
+/// gets as far as the spend limit.
+struct RunLog {
+    path: PathBuf,
+    run: String,
+    started: Cell<bool>,
+}
+
+impl RunLog {
+    fn open(project: &str) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            path: record_path(&records_dir()?, project)?,
+            run: format!("r-{}-{}", now(), std::process::id()),
+            started: Cell::new(false),
+        })
+    }
+
+    fn begin(&self, project: &str, limits: &Limits) -> Result<(), String> {
+        if !self.started.get() {
+            self.write(&[run_started(self.stamp(), project, limits)])?;
+            self.started.set(true);
+        }
+        Ok(())
+    }
+
+    fn stamp(&self) -> Stamp<'_> {
+        Stamp {
+            at: now(),
+            run: &self.run,
+        }
+    }
+
+    fn write(&self, lines: &[Line]) -> Result<(), String> {
+        for line in lines {
+            append(&self.path, line).map_err(|err| {
+                format!(
+                    "could not write to the record {}: {err}",
+                    self.path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Writes `run_ended` once the run has started, and returns `result`
+    /// with any write failure added.
+    fn end(&self, attempts: u32, stop: Option<Stop>, result: CmdResult) -> CmdResult {
+        if !self.started.get() {
+            return result;
+        }
+        let Err(err) = self.write(&[run_ended(self.stamp(), attempts, stop)]) else {
+            return result;
+        };
+        match result {
+            Ok(_) => Err(err.into()),
+            Err(said) => Err(format!("{said}; {err}").into()),
+        }
+    }
+}
+
+/// How an attempt ended, for the run to go on or stop: a draft, a park,
+/// no attempt at all (a leftover worktree), or a failure or a signal.
+#[derive(Clone, Copy)]
+enum End {
+    Draft,
+    Parked(ParkCode),
+    NoAttempt,
+    Failed,
+}
+
 struct Log {
     path: PathBuf,
     run: String,
@@ -1042,11 +1279,13 @@ struct Log {
     item: String,
     url: String,
     attempt: u32,
+    picked: Cell<bool>,
+    end: Cell<Option<End>>,
 }
 
 impl Log {
-    fn open(project: &str, issue: u64) -> Result<Self, Box<dyn Error>> {
-        let path = record_path(&records_dir()?, project)?;
+    fn open(project: &str, issue: u64, record: &RunLog) -> Result<Self, Box<dyn Error>> {
+        let path = record.path.clone();
         let name = project.split_once('/').map_or(project, |(_, name)| name);
         let item = format!("{name}#{issue}");
         let attempt = match ostinato_record::read(&path) {
@@ -1073,34 +1312,20 @@ impl Log {
         };
         Ok(Self {
             path,
-            run: format!("r-{}-{}", now(), std::process::id()),
+            run: record.run.clone(),
             issue,
             item,
             url: format!("https://github.com/{project}/issues/{issue}"),
             attempt,
+            picked: Cell::new(false),
+            end: Cell::new(None),
         })
     }
 
-    fn begin(&self, project: &str, limits: &Limits) -> Result<(), Box<dyn Error>> {
-        let spend = spend_gate(
-            &read_spend(&self.path, now(), SPEND_WINDOW_HOURS),
-            limits.spend_24h_usd,
-        );
-        if let Err(why) = spend {
-            let wrote = self
-                .write(&[
-                    run_started(self.stamp(), project, limits),
-                    run_ended(self.stamp(), 0, Some(Stop::SpendCap)),
-                ])
-                .err()
-                .map_or_else(String::new, |err| format!("; {err}"));
-            return Err(format!("{why}; no session started{wrote}").into());
-        }
-        Ok(self.write(&[run_started(self.stamp(), project, limits)])?)
-    }
-
     fn pick(&self) -> Result<(), String> {
-        self.write(&[picked(self.stamp(), self.attempt(&[]))])
+        self.write(&[picked(self.stamp(), self.attempt(&[]))])?;
+        self.picked.set(true);
+        Ok(())
     }
 
     fn stamp(&self) -> Stamp<'_> {
@@ -1142,10 +1367,13 @@ impl Log {
         priced: &BTreeMap<String, f64>,
         why: String,
     ) -> String {
-        let lines = [
-            attempt_ended(self.stamp(), self.attempt(sessions), outcome, priced),
-            run_ended(self.stamp(), 1, None),
-        ];
+        self.end.set(Some(End::Failed));
+        let lines = [attempt_ended(
+            self.stamp(),
+            self.attempt(sessions),
+            outcome,
+            priced,
+        )];
         match self.write(&lines) {
             Ok(()) => why,
             Err(err) => format!("{why}; {err}"),
@@ -1178,8 +1406,8 @@ impl ParkIn<'_> {
         priced: &BTreeMap<String, f64>,
     ) -> String {
         let log = self.log;
-        let (mut lines, stop) =
-            park_lines(log.stamp(), log.attempt(sessions), code, detail, priced);
+        log.end.set(Some(End::Parked(code)));
+        let (mut lines, _) = park_lines(log.stamp(), log.attempt(sessions), code, detail, priced);
         if let Some((_, recorded)) = asked {
             for line in &mut lines {
                 if let Event::Parked { question, .. } = &mut line.event {
@@ -1187,7 +1415,6 @@ impl ParkIn<'_> {
                 }
             }
         }
-        lines.push(run_ended(log.stamp(), 1, stop));
         let asked = asked.map_or_else(|| code.question(None), |(told, _)| told.to_owned());
         let question = format!("{asked}\n\n{}", leftovers(self.worktree, opened));
         let untold = self.tell(Some(&self.settings.labels.needs_owner), &question);
@@ -1239,7 +1466,7 @@ impl ParkIn<'_> {
     }
 
     /// A worktree or branch left by an earlier attempt: no attempt starts,
-    /// so the run ends with none, and the issue says what to remove.
+    /// and the issue says what to remove.
     fn left_over(&self, err: &WorktreeError) -> String {
         let log = self.log;
         let comment = format!(
@@ -1247,18 +1474,15 @@ impl ParkIn<'_> {
              did not start. {}",
             leftovers(self.worktree, Opened::Not)
         );
-        let mut said = format!(
+        let said = format!(
             "{err}, left by an earlier attempt at #{}; remove the worktree {} and the branch {} \
              before trying again",
             log.issue,
             self.worktree.path.display(),
             self.worktree.branch
         );
+        log.end.set(Some(End::NoAttempt));
         let untold = self.tell(None, &comment);
-        if let Err(err) = log.write(&[run_ended(log.stamp(), 0, None)]) {
-            said.push_str("; ");
-            said.push_str(&err);
-        }
         not_told(&untold, said)
     }
 
@@ -1547,8 +1771,7 @@ fn agent_as(
 /// The issue's plan text and title, once it is ready by every rule; a
 /// refusal is said once on the issue, as the agent.
 fn trusted_plan(
-    gh: &OsStr,
-    (security, agent): (&Path, &Pinned),
+    (gh, (security, agent)): (&OsStr, (&Path, &Pinned)),
     settings: &ostinato_project::Settings,
     issue: u64,
 ) -> Result<(String, String), String> {
