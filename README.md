@@ -272,6 +272,8 @@ A project supplies one folder, `ostinato/`, at its root.
    `cargo install --locked --git https://github.com/jonyardley/ostinato --tag v0.1.0 ostinato-cli`.
 3. Give sessions the agent account, `ostinato-agent`, with its token in
    the Keychain under the service and account `project.toml` names.
+   `osti guard probe --worktree PATH` confirms that a session there
+   reaches GitHub as the agent.
 4. Create the labels: ready, needs-owner and in-flight, or the names in
    `[labels]`.
 5. Protect main with a ruleset that has no bypass, so the agent account
