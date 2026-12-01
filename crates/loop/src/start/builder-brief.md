@@ -7,9 +7,9 @@ nothing else.
    then the code that makes it pass.
 2. Run the project's checks command, under "The checks" below, until it
    passes.
-3. Commit your work and push it with `git push origin {{branch}}`; the
-   branch tracks nothing, so a bare `git push` fails. Do not open a pull
-   request: osti opens the draft from your hand-over note.
+3. Commit your work on `{{branch}}`. Do not push it and do not open a pull
+   request: once you finish, osti pushes the branch and opens the draft
+   from your hand-over note.
 4. If you need something only the owner has (a key, a sign-in, a device),
    the plan does not say, or you are stuck twice on the same thing, stop
    and say so in the hand-over note.

@@ -13,8 +13,8 @@ use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ostinato_github::{
-    AgentGh, Branches, IssueRef, add_label_with, comment_with, commit_checks, create_draft_pr,
-    pr_commits_with, pr_head_with,
+    AgentGh, Branches, IssueRef, Pinned, add_label_with, comment_with, commit_checks,
+    create_draft_pr, pr_commits_with, pr_head_with,
 };
 use ostinato_loop::finish::{
     CiResult, Clock, Commit, POLL_ERRORS_TOLERATED, agent_gh, closing_commits, draft_body,
@@ -100,6 +100,7 @@ fn start(issue: u64) -> CmdResult {
     let osti = program(OSTI_VAR, || Ok(std::env::current_exe()?.into_os_string()))?;
     let security = PathBuf::from(program(SECURITY_VAR, || Ok("/usr/bin/security".into()))?);
     let claude = claude_program()?;
+    let (agent_program, agent_git) = agent_programs()?;
 
     let top = checked(
         git_in(Path::new("."), &["rev-parse", "--show-toplevel"]),
@@ -157,6 +158,8 @@ fn start(issue: u64) -> CmdResult {
         log: &log,
         settings,
         security: &security,
+        gh: &agent_program,
+        git: &agent_git,
         checkout: &checkout,
         worktree: &worktree,
     };
@@ -621,22 +624,16 @@ impl ParkIn<'_> {
         let park = |opened, code, asked: &str, detail: &str| {
             self.stop_or_park(built, interrupt, opened, (code, asked, detail))
         };
-        let head = match self.pushed_head() {
-            Ok(head) => head,
-            Err((asked, detail)) => return park(Opened::Not, ParkCode::NoDraft, &asked, &detail),
-        };
-        let token = &settings.agent_token;
-        let agent = match agent_gh(
-            self.security,
-            (&token.keychain_service, &token.keychain_account),
-            Duration::from_secs(30),
-            self.checkout,
-        ) {
+        let agent = match self.agent() {
             Ok(agent) => agent,
             Err(err) => {
                 let why = format!("could not act as the agent: {err}");
                 return park(Opened::Not, ParkCode::NoDraft, NOT_OPENED, &why);
             }
+        };
+        let head = match self.push_branch(&agent) {
+            Ok(head) => head,
+            Err((asked, detail)) => return park(Opened::Not, ParkCode::NoDraft, &asked, &detail),
         };
         let branches = Branches {
             base: BASE,
@@ -755,8 +752,11 @@ fn ci_park(waited: Result<CiResult, String>) -> (ParkCode, &'static str, String)
 }
 
 impl ParkIn<'_> {
-    /// The pushed head of the builder's branch once its commits close no issue, or why not.
-    fn pushed_head(&self) -> Result<String, (String, String)> {
+    /// Checks the builder's local branch past main, pushes its head to
+    /// GitHub as the agent and returns it once origin holds it, or says why
+    /// not. Nothing is pushed for an empty branch, a commit that would close
+    /// an issue, or a branch GitHub already holds at another commit.
+    fn push_branch(&self, agent: &AgentGh) -> Result<String, (String, String)> {
         let (checkout, branch) = (self.checkout, &self.worktree.branch);
         let unreadable = |why: String| (NOT_OPENED.to_owned(), why);
         let git = |args: &[&str], what: &str| checked(git_untrusted(checkout, args), what);
@@ -775,29 +775,8 @@ impl ParkIn<'_> {
             .map_err(unreadable)
         };
         let local = sha(&format!("refs/heads/{branch}"))?;
-        let wanted = format!("refs/heads/{branch}");
-        let remote = git(&["ls-remote", "origin", &wanted], "git ls-remote").map_err(unreadable)?;
-        let pushed = remote
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .find(|(_, name)| name.trim() == wanted)
-            .map_or("nothing", |(sha, _)| sha.trim())
-            .to_owned();
-        if pushed != local {
-            let asked = format!(
-                "The builder finished with a hand-over note but did not push its last commit \
-                 to `{branch}` on GitHub, so osti opened no draft. Should the loop try again?"
-            );
-            return Err((
-                asked,
-                format!("origin's {branch} is at {pushed}, not {local}"),
-            ));
-        }
-        // The session can write this repo's refs, so both are fetched afresh by full name.
-        let (base_ref, head_ref) = (
-            format!("refs/remotes/origin/{BASE}"),
-            format!("refs/remotes/origin/{branch}"),
-        );
+        // The session can write this repo's refs, so main is fetched afresh by full name.
+        let base_ref = format!("refs/remotes/origin/{BASE}");
         git(
             &[
                 "fetch",
@@ -805,19 +784,12 @@ impl ParkIn<'_> {
                 "--no-tags",
                 "origin",
                 &format!("+refs/heads/{BASE}:{base_ref}"),
-                &format!("+refs/heads/{branch}:{head_ref}"),
             ],
             "git fetch",
         )
         .map_err(unreadable)?;
-        let (base, head) = (sha(&base_ref)?, sha(&head_ref)?);
-        if head != pushed {
-            return Err((
-                NOT_OPENED.to_owned(),
-                format!("origin's {branch} moved from {pushed} to {head} while osti read it"),
-            ));
-        }
-        let range = format!("{base}..{head}");
+        let base = sha(&base_ref)?;
+        let range = format!("{base}..{local}");
         let log =
             git(&["log", "-z", "--format=%H%x00%B", &range], "git log").map_err(unreadable)?;
         let commits = commits(&log).map_err(unreadable)?;
@@ -838,7 +810,54 @@ impl ParkIn<'_> {
             );
             return Err((asked, format!("commits {closing} would close an issue")));
         }
-        Ok(head)
+        let wanted = format!("refs/heads/{branch}");
+        let on_github = || -> Result<Option<String>, (String, String)> {
+            let remote =
+                git(&["ls-remote", "origin", &wanted], "git ls-remote").map_err(unreadable)?;
+            Ok(remote
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .find(|(_, name)| name.trim() == wanted)
+                .map(|(sha, _)| sha.trim().to_owned()))
+        };
+        match on_github()? {
+            Some(found) if found == local => {}
+            Some(found) => {
+                let asked = format!(
+                    "`{branch}` on GitHub is at another commit than the builder's last one, so \
+                     osti pushed nothing and opened no draft. Should the loop try again, or will \
+                     you look at the branch by hand?"
+                );
+                return Err((
+                    asked,
+                    format!("origin's {branch} is at {found}, not {local}"),
+                ));
+            }
+            None => {
+                let url = format!("https://github.com/{}.git", self.settings.project);
+                let objects = objects_of(checkout).map_err(unreadable)?;
+                let failed = match agent.push(self.git, &objects, &url, (&local, branch)) {
+                    Ok(ran) => ran
+                        .failure
+                        .map(|status| format!("git push failed ({status}): {}", ran.stderr.trim())),
+                    Err(err) => Some(format!("could not run git push: {err}")),
+                };
+                if let Some(why) = failed {
+                    let asked = format!(
+                        "osti could not push the builder's last commit to `{branch}` on \
+                         GitHub, so it opened no draft. Should the loop try again?"
+                    );
+                    return Err((asked, why));
+                }
+            }
+        }
+        match on_github()? {
+            Some(found) if found == local => Ok(local),
+            found => Err(unreadable(format!(
+                "origin's {branch} is at {}, not {local}, after the push",
+                found.as_deref().unwrap_or("nothing")
+            ))),
+        }
     }
 
     /// Reads the draft's own commits from GitHub as the agent: the head
@@ -1099,6 +1118,8 @@ struct ParkIn<'a> {
     log: &'a Log,
     settings: &'a ostinato_project::Settings,
     security: &'a Path,
+    gh: &'a Pinned,
+    git: &'a Pinned,
     checkout: &'a Path,
     worktree: &'a Worktree,
 }
@@ -1202,18 +1223,24 @@ impl ParkIn<'_> {
         not_told(&untold, said)
     }
 
+    /// The pinned gh as the agent, each call run from a new private folder
+    /// in the temporary folder, outside every checkout.
+    fn agent(&self) -> Result<AgentGh, ostinato_loop::finish::TokenError> {
+        let token = &self.settings.agent_token;
+        agent_gh(
+            self.security,
+            (&token.keychain_service, &token.keychain_account),
+            Duration::from_secs(30),
+            (self.gh, &std::env::temp_dir()),
+        )
+    }
+
     /// Adds `label`, if any, and posts `comment` as the agent; says what failed.
     fn tell(&self, label: Option<&str>, comment: &str) -> Told {
         let mut problems = Vec::new();
         let mut reached = false;
-        let token = &self.settings.agent_token;
         let issue = IssueRef::new(&self.settings.project, self.log.issue);
-        match agent_gh(
-            self.security,
-            (&token.keychain_service, &token.keychain_account),
-            Duration::from_secs(30),
-            self.checkout,
-        ) {
+        match self.agent() {
             Err(err) => problems.push(format!("could not act as the agent: {err}")),
             Ok(agent) => {
                 if let Some(label) = label
@@ -1750,6 +1777,23 @@ fn git_in(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
     command.arg("-C").arg(dir).args(args).stdin(Stdio::null());
     clear_git_vars(&mut command);
     command.output()
+}
+
+/// The objects folder of the repository `checkout` belongs to.
+fn objects_of(checkout: &Path) -> Result<PathBuf, String> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = checked(git_untrusted(checkout, &args), "git rev-parse")?;
+    Ok(Path::new(common.trim()).join("objects"))
+}
+
+/// The gh and git osti runs as the agent, pinned from `PATH`.
+fn agent_programs() -> Result<(Pinned, Pinned), String> {
+    let path = std::env::var_os("PATH");
+    let pin = |name: &str| {
+        Pinned::find(name, path.as_deref())
+            .map_err(|err| format!("{name}, which osti runs as the agent: {err}"))
+    };
+    Ok((pin("gh")?, pin("git")?))
 }
 
 // The GitHub commit list is the real gate; reading past local replace refs, grafts and commit graphs is extra protection.

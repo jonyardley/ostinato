@@ -9,7 +9,7 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ostinato_github::{AgentGh, Checks, IssueRef};
+use ostinato_github::{AgentGh, Checks, IssueRef, Pinned};
 use ostinato_record::Event;
 
 /// GitHub's closing keywords, which would close the issue on merge.
@@ -608,8 +608,8 @@ pub enum TokenError {
     NoToken(String),
 }
 
-/// gh as the agent for the draft and the checks read, run from `workdir`
-/// (never a session's worktree): the token from the project's Keychain
+/// The pinned `gh` as the agent for the draft and the checks read, run
+/// from `workdir` (never a session's worktree): the token from the project's Keychain
 /// item, read with `security` (normally `/usr/bin/security`) as the guard
 /// reads it, waiting at most `wait`.
 ///
@@ -620,14 +620,14 @@ pub fn agent_gh(
     security: &Path,
     (service, account): (&str, &str),
     wait: Duration,
-    workdir: &Path,
+    (gh, workdir): (&Pinned, &Path),
 ) -> Result<AgentGh, TokenError> {
     let item = format!("service {service}, account {account}");
     let output = run_security(security, service, account, wait)
         .map_err(|err| TokenError::Run(item.clone(), err))?
         .ok_or_else(|| TokenError::NoAnswer(item.clone()))?;
     let token = token_from(output, &item)?;
-    AgentGh::new(token, workdir).map_err(|_| TokenError::NoToken(item))
+    AgentGh::new(token, gh, workdir).map_err(|_| TokenError::NoToken(item))
 }
 
 /// The token from security's answer, refusing a failure, an empty answer,
@@ -1296,6 +1296,10 @@ mod tests {
         }
     }
 
+    fn env_gh() -> Pinned {
+        Pinned::find("env", Some(std::ffi::OsStr::new("/usr/bin"))).unwrap()
+    }
+
     fn workdir() -> std::path::PathBuf {
         std::env::temp_dir()
     }
@@ -1332,7 +1336,7 @@ mod tests {
             Path::new("/bin/echo"),
             ("svc", "acct"),
             Duration::from_secs(5),
-            &workdir(),
+            (&env_gh(), &workdir()),
         )
         .unwrap_err();
         assert!(matches!(gh, TokenError::NoToken(_)), "{gh}");
@@ -1350,7 +1354,7 @@ mod tests {
             Path::new("/usr/bin/false"),
             ("svc", "acct"),
             Duration::from_secs(5),
-            &workdir(),
+            (&env_gh(), &workdir()),
         )
         .unwrap_err();
         assert!(
@@ -1362,7 +1366,7 @@ mod tests {
             Path::new("/no/such/security"),
             ("svc", "acct"),
             Duration::from_secs(5),
-            &workdir(),
+            (&env_gh(), &workdir()),
         );
         assert!(matches!(missing, Err(TokenError::Run(..))));
     }
@@ -1398,7 +1402,12 @@ mod tests {
 
     #[test]
     fn a_read_token_makes_the_agents_gh_without_printing_it() {
-        let gh = AgentGh::new(token_from(answer(0, TOKEN, ""), "i").unwrap(), workdir()).unwrap();
+        let gh = AgentGh::new(
+            token_from(answer(0, TOKEN, ""), "i").unwrap(),
+            &env_gh(),
+            workdir(),
+        )
+        .unwrap();
         assert!(!format!("{gh:?}").contains(TOKEN));
     }
 }

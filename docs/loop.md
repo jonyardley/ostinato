@@ -63,7 +63,9 @@ One build at a time. For each issue:
    install` with the agent's identity, and starts the builder's session
    in it with the builder's brief. No session handles two issues.
 6. **Build.** The builder writes a test for each "Done looks like" line,
-   then the code, and runs the project's checks command.
+   then the code, and runs the project's checks command. It commits on
+   its branch and does not push: osti pushes once it has checked the
+   commits (step 10).
 7. **Review, then QA.** The reviewer, then QA, one after the other on the
    same commit, each a fresh session osti starts. Neither starts before the
    builder's hand-over note exists.
@@ -75,7 +77,13 @@ One build at a time. For each issue:
 9. **Retro.** Its own fresh session, after the reviewer and QA and before
    the draft, sorts the lessons by kind, in the same pull request or their
    own.
-10. **Draft.** osti opens a draft pull request as the agent, with the
+10. **Draft.** osti checks the builder's branch past main: no commits, or
+    a commit whose message would close an issue, parks it with `no_draft`
+    and pushes nothing. Then osti pushes the branch's head itself, as the
+    agent (see Identity and the sandbox), unless GitHub already holds the
+    branch at that commit; a branch GitHub holds at another commit parks
+    it with `no_draft` and is never overwritten. osti opens a draft pull
+    request as the agent, with the
     builder's hand-over note, and osti, never a session, waits for CI to be
     green on its last commit. osti reads the draft's checks every 60
     seconds for up to 60 minutes. Past that limit, or when osti cannot
@@ -362,7 +370,30 @@ example).
 
 Sessions act on GitHub as the agent account, `ostinato-agent`, which can
 push branches, open draft pull requests and comment, but cannot merge: the
-project's ruleset on main refuses it. Each session runs under Claude Code's
+project's ruleset on main refuses it. Sessions still hold the agent's
+token for now; the second part of #101 takes it away.
+
+osti does its own GitHub work as the agent: the branch push, the draft,
+the checks read, the park comments and labels. It reads the agent's token
+from the Keychain item in `[agent_token]` each time. Its gh is the first
+`gh` on `PATH` when `osti loop` starts, held by its real path for the
+whole run and refused when the file starts with `#!`, so a script or
+shell shim in front of gh (a mise or asdf shim, for example) stops the
+run before anything starts; put the real program first on `PATH`. git is pinned
+the same way. Each gh call runs, with only the variables it needs, in a
+new folder osti makes in the system's temporary folder, which only osti
+can enter and which it removes after. The push runs git in another such
+folder, from a new bare repository that borrows the main checkout's
+objects and reads none of its config, nor any global or system git
+config: https only, no proxy, no tags or submodules, no hooks, git's SSH
+off and every credential helper cleared but that gh's. The agent's token
+sits in a file in that folder, and only that helper reads it. It pushes the exact commit osti checked to
+`https://github.com/OWNER/REPO.git`, never to `origin`, whose address may
+be an SSH one that signs in with the owner's key, and never forces. osti
+then reads the branch from origin again and goes on only when it is at
+that commit.
+
+Each session runs under Claude Code's
 sandbox, which `osti guard install` writes, with the guard hook on every
 command. docs/guards.md has both, and what they do not cover.
 
