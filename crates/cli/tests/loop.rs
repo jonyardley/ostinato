@@ -276,8 +276,9 @@ impl Drop for World {
 /// environment.
 fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
     let d = dir.display();
+    std::fs::copy(claude_shim()?, dir.join("bin/gh"))?;
     script(
-        &dir.join("bin/gh"),
+        &dir.join("bin/gh.sh"),
         &format!(
             "D='{d}'\necho \"gh $*\" >> '{d}/calls'\ncase \"$1 $2\" in\n\
              'api users/ostinato-agent') env > '{d}/gh-env'; {};;\n\
@@ -361,9 +362,14 @@ fn agents(dir: &Path, names: &[&str]) -> TestResult {
 
 const SHIM: &str = r#"use std::os::unix::process::CommandExt;
 fn main() {
-    let Some(script) = std::env::var_os("OSTINATO_TEST_CLAUDE_SCRIPT") else {
+    let Some(me) = std::env::args_os().next() else {
         std::process::exit(9)
     };
+    let script = std::env::var_os("OSTINATO_TEST_CLAUDE_SCRIPT").unwrap_or_else(|| {
+        let mut beside = me.clone();
+        beside.push(".sh");
+        beside
+    });
     let err = std::process::Command::new("/bin/sh")
         .arg(script)
         .args(std::env::args_os().skip(1))
@@ -373,7 +379,9 @@ fn main() {
 }
 "#;
 
-// osti refuses a script as claude, so a compiled program runs the world's script.
+// osti refuses a script as claude or gh, so a compiled program runs the world's script:
+// claude's from the variable, gh's from beside it, since osti runs the agent's gh with no
+// variables of the owner's.
 fn claude_shim() -> Result<PathBuf, Box<dyn Error>> {
     static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     BUILT
@@ -509,7 +517,7 @@ fn loop_command(
     command
         .args(["loop", "--issue", "7"])
         .current_dir(cwd)
-        .env("OSTINATO_LOOP_GH", dir.join("bin/gh"))
+        .env("OSTINATO_LOOP_GH", dir.join("bin/gh.sh"))
         .env("OSTINATO_LOOP_OSTI", dir.join("bin/osti"))
         .env("OSTINATO_LOOP_CLAUDE", claude_shim()?)
         .env("OSTINATO_TEST_CLAUDE_SCRIPT", dir.join("bin/claude.sh"))
@@ -794,6 +802,18 @@ fn loop_issue_refuses_a_repository_variable_in_its_environment() -> TestResult {
         refused(&run, &format!("{name} is set"), "gh");
         assert!(run.calls.is_empty(), "{name}: {}", run.calls);
     }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_a_script_as_the_agents_gh() -> TestResult {
+    let world = world("gh-script", &Fakes::default(), TOML)?;
+    let gh = world.dir.join("bin/gh");
+    std::fs::remove_file(&gh)?;
+    script(&gh, "exit 0")?;
+    let run = run_in(&world, &[])?;
+    refused(&run, "is a script, not the gh program", "gh");
+    assert!(run.calls.is_empty(), "{}", run.calls);
     Ok(())
 }
 
@@ -2086,29 +2106,75 @@ fn bare_origin(name: &str, fakes: &Fakes) -> Result<World, Box<dyn Error>> {
     Ok(world)
 }
 
-const NOT_PUSHED: &str = "did not push its last commit to `loop/7` on GitHub";
-
-#[test]
-fn loop_issue_parks_before_the_draft_when_the_branch_is_not_pushed() -> TestResult {
-    let world = bare_origin("unpushed", &Fakes::default())?;
-    let run = run_in(&world, &[])?;
-    no_draft(&world, &run, NOT_PUSHED)
+/// Where `world`'s bare origin holds `loop/7`, if it does.
+fn origin_head(world: &World) -> Result<Option<String>, Box<dyn Error>> {
+    let mut command = Command::new("git");
+    command
+        .args(["rev-parse", "--verify", "--quiet", "refs/heads/loop/7"])
+        .current_dir(world.dir.join("origin.git"))
+        .stdin(Stdio::null());
+    clear_git_vars(&mut command);
+    let out = command.output()?;
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()))
 }
 
 #[test]
-fn loop_issue_parks_as_not_pushed_when_the_branch_is_ahead_of_origin() -> TestResult {
+fn loop_issue_pushes_the_builders_commit_itself_and_opens_the_draft() -> TestResult {
+    let world = bare_origin("osti-pushes", &Fakes::default())?;
+    let run = run_in(&world, &[])?;
+    drafted(&world, &run)?;
+    assert_eq!(origin_head(&world)?, Some(branch_head(&world)?));
+    Ok(())
+}
+
+#[test]
+fn loop_issue_pushes_nothing_when_github_holds_the_branch_at_another_commit() -> TestResult {
     let fakes = Fakes {
         start: format!(
             "{NOTE}\n{COMMIT} -m 'Add it'\ngit push --quiet origin HEAD:refs/heads/loop/7\n\
-             {COMMIT} -m 'Add more' -m 'Fixes #7'\n{STARTED}"
+             {COMMIT} -m 'Add more'\n{STARTED}"
         ),
         ..Fakes::default()
     };
     let world = bare_origin("ahead", &fakes)?;
     let run = run_in(&world, &[])?;
-    no_draft(&world, &run, NOT_PUSHED)?;
-    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
-    assert!(!comment.contains("closing keyword"), "{comment}");
+    no_draft(&world, &run, "`loop/7` on GitHub is at another commit")?;
+    let first = commit_of(&world, "refs/heads/loop/7~1")?;
+    assert_eq!(origin_head(&world)?, Some(first));
+    Ok(())
+}
+
+#[test]
+fn loop_issue_pushes_nothing_that_would_close_an_issue() -> TestResult {
+    let fakes = Fakes {
+        start: format!("{NOTE}\n{COMMIT} -m 'Add it' -m 'Fixes #7'\n{STARTED}"),
+        ..Fakes::default()
+    };
+    let world = bare_origin("closing-unpushed", &fakes)?;
+    let run = run_in(&world, &[])?;
+    no_draft(&world, &run, "hold a closing keyword")?;
+    assert_eq!(origin_head(&world)?, None);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_before_the_draft_when_its_push_fails() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let world = bare_origin("push-fails", &Fakes::default())?;
+    let objects = world.dir.join("origin.git/objects");
+    std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o555))?;
+    let run = run_in(&world, &[]);
+    std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o755))?;
+    let run = run?;
+    no_draft(
+        &world,
+        &run,
+        "osti could not push the builder's last commit to `loop/7` on GitHub",
+    )?;
+    assert_eq!(origin_head(&world)?, None);
     Ok(())
 }
 
@@ -2362,7 +2428,9 @@ fn loop_issue_reads_only_the_branch_itself_from_origin() -> TestResult {
     };
     let world = bare_origin("decoy", &fakes)?;
     let run = run_in(&world, &[])?;
-    no_draft(&world, &run, NOT_PUSHED)
+    drafted(&world, &run)?;
+    assert_eq!(origin_head(&world)?, Some(branch_head(&world)?));
+    Ok(())
 }
 
 /// A session that goes idle with no state Claude Code names, after `start`,

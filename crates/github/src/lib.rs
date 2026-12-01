@@ -7,9 +7,9 @@
 //! [`AgentGh`], gh acting as the agent. Errors are returned, never panics.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::io::Write;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
@@ -249,7 +249,57 @@ const AGENT_VARIABLES: [&str; 16] = [
 pub struct AgentGh {
     token: String,
     workdir: PathBuf,
-    program: OsString,
+    program: PathBuf,
+}
+
+/// A program found once on `PATH` and held by its real absolute path, so
+/// a later change to `PATH` or a link cannot swap it, and checked to be a
+/// program rather than a script in front of one, as `osti loop` checks
+/// claude.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pinned(PathBuf);
+
+impl Pinned {
+    /// The first `name` in `path`'s absolute folders that is an executable
+    /// file, by its real path.
+    ///
+    /// # Errors
+    ///
+    /// [`GithubError::Invalid`] when none is found, or the one found cannot
+    /// be read or starts with `#!`.
+    pub fn find(name: &str, path: Option<&OsStr>) -> Result<Self, GithubError> {
+        use std::os::unix::fs::PermissionsExt;
+        let found = std::env::split_paths(path.unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|file| {
+                std::fs::metadata(file)
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+            .ok_or_else(|| GithubError::Invalid(format!("{name} was not found on PATH")))?;
+        let real = std::fs::canonicalize(&found).map_err(|err| {
+            GithubError::Invalid(format!("could not read {}: {err}", found.display()))
+        })?;
+        let mut first = Vec::with_capacity(2);
+        std::fs::File::open(&real)
+            .and_then(|file| file.take(2).read_to_end(&mut first))
+            .map_err(|err| {
+                GithubError::Invalid(format!("could not read {}: {err}", real.display()))
+            })?;
+        if first == b"#!" {
+            return Err(GithubError::Invalid(format!(
+                "{} is a script, not the {name} program",
+                real.display()
+            )));
+        }
+        Ok(Self(real))
+    }
+
+    /// The program's real absolute path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
 impl std::fmt::Debug for AgentGh {
@@ -272,7 +322,11 @@ impl AgentGh {
     /// [`GithubError::Invalid`] for an empty token, or one holding white
     /// space or a control character, or a working folder that is not an
     /// absolute path; the message never holds the token.
-    pub fn new(token: String, workdir: impl Into<PathBuf>) -> Result<Self, GithubError> {
+    pub fn new(
+        token: String,
+        gh: &Pinned,
+        workdir: impl Into<PathBuf>,
+    ) -> Result<Self, GithubError> {
         if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(GithubError::Invalid(
                 "the agent's token is empty or not one word".to_owned(),
@@ -288,21 +342,60 @@ impl AgentGh {
         Ok(Self {
             token,
             workdir,
-            program: OsString::from("gh"),
+            program: gh.path().to_path_buf(),
         })
     }
 
     fn command(&self) -> Command {
-        let mut gh = Command::new(&self.program);
-        gh.env_clear().current_dir(&self.workdir);
+        let mut gh = self.agent_env(&self.program);
+        gh.current_dir(&self.workdir);
+        gh
+    }
+
+    /// `program` from an empty environment with only [`AGENT_VARIABLES`],
+    /// the agent's token and gh's prompts off.
+    fn agent_env(&self, program: impl AsRef<OsStr>) -> Command {
+        let mut command = Command::new(program);
+        command.env_clear();
         for name in AGENT_VARIABLES {
             if let Some(value) = std::env::var_os(name) {
-                gh.env(name, value);
+                command.env(name, value);
             }
         }
-        gh.env("GH_TOKEN", &self.token)
+        command
+            .env("GH_TOKEN", &self.token)
             .env("GH_PROMPT_DISABLED", "1");
-        gh
+        command
+    }
+
+    /// Pushes the commit `sha` from the repository at `repo` to
+    /// `refs/heads/<branch>` at `url`, as the agent: git from the same
+    /// empty environment, with no global or system config, git's SSH off,
+    /// no hook, every credential helper cleared and then only the pinned
+    /// gh's, which answers with the agent's token. It never forces, so
+    /// GitHub refuses a push that would rewrite the branch.
+    ///
+    /// # Errors
+    ///
+    /// When git cannot be started or its output read. A push git refused
+    /// comes back as a [`Ran`] with its failure.
+    pub fn push(&self, repo: &Path, url: &str, sha: &str, branch: &str) -> std::io::Result<Ran> {
+        let helper = format!(
+            "credential.helper=!'{}' auth git-credential",
+            self.program.to_string_lossy().replace('\'', r"'\''")
+        );
+        let mut git = self.agent_env("git");
+        git.arg("-C")
+            .arg(repo)
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "credential.helper="])
+            .args(["-c", &helper])
+            .args(["push", "--no-verify", "--quiet", url])
+            .arg(format!("{sha}:refs/heads/{branch}"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_SSH_COMMAND", "false");
+        run_command(git, &[], "")
     }
 }
 
@@ -1866,14 +1959,129 @@ mod tests {
         std::env::temp_dir().canonicalize().unwrap()
     }
 
+    /// A pinned program that is not gh, for tests that never run it.
+    fn env_gh() -> Pinned {
+        Pinned::find("env", Some(OsStr::new("/usr/bin"))).unwrap()
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("osti-github-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn file(path: &Path, text: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_pinned_program_is_the_first_executable_by_its_real_path_and_never_a_script() {
+        let dir = scratch("pinned");
+        let (scripts, plain, links) = (dir.join("s"), dir.join("p"), dir.join("l"));
+        for folder in [&scripts, &plain, &links] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        file(&scripts.join("gh"), "#!/bin/sh\nexit 0\n", 0o755);
+        file(&plain.join("gh"), "\x7fELF", 0o644);
+        file(&plain.join("real-gh"), "\x7fELF", 0o755);
+        std::os::unix::fs::symlink(plain.join("real-gh"), links.join("gh")).unwrap();
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+
+        let found = Pinned::find("gh", Some(&path(&[Path::new("rel"), &plain, &links]))).unwrap();
+        assert_eq!(found.path(), plain.join("real-gh"));
+        let err = Pinned::find("gh", Some(&path(&[&scripts, &links]))).unwrap_err();
+        assert!(err.to_string().contains("is a script"), "{err}");
+        let err = Pinned::find("gh", Some(&path(&[&plain]))).unwrap_err();
+        assert!(err.to_string().contains("not found on PATH"), "{err}");
+        assert!(Pinned::find("gh", None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let mut command = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let out = command.arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn the_agents_push_sends_the_exact_commit_runs_no_hook_and_never_forces() {
+        let dir = scratch("push");
+        let (repo, bare) = (dir.join("repo"), dir.join("origin.git"));
+        git(
+            &dir,
+            &["init", "--quiet", "-b", "main", &repo.to_string_lossy()],
+        );
+        git(
+            &dir,
+            &["init", "--quiet", "--bare", &bare.to_string_lossy()],
+        );
+        let commit = |message: &str| {
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@x",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--quiet",
+                    "--allow-empty",
+                    "-m",
+                    message,
+                ],
+            );
+            git(&repo, &["rev-parse", "HEAD"])
+        };
+        let first = commit("one");
+        let second = commit("two");
+        let ran = dir.join("hook-ran");
+        file(
+            &repo.join(".git/hooks/pre-push"),
+            &format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
+            0o755,
+        );
+        let gh = AgentGh::new("agent-test-value".to_owned(), &env_gh(), workdir()).unwrap();
+        let url = bare.to_string_lossy().into_owned();
+
+        let pushed = gh.push(&repo, &url, &first, "loop/7").unwrap();
+        assert_eq!(pushed.failure, None, "{}", pushed.stderr);
+        assert_eq!(git(&bare, &["rev-parse", "refs/heads/loop/7"]), first);
+        assert!(!ran.exists(), "the pre-push hook ran");
+
+        let ahead = gh.push(&repo, &url, &second, "loop/8").unwrap();
+        assert_eq!(ahead.failure, None, "{}", ahead.stderr);
+        let refused = gh.push(&repo, &url, &first, "loop/8").unwrap();
+        assert!(
+            refused.failure.is_some(),
+            "a push that rewinds a branch went through"
+        );
+        assert_eq!(git(&bare, &["rev-parse", "refs/heads/loop/8"]), second);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn the_agents_gh_starts_from_an_empty_environment_in_its_own_folder() {
         assert!(
             std::env::var_os("CARGO_PKG_NAME").is_some(),
             "cargo sets this for tests, so it shows inherited variables are left behind"
         );
-        let mut gh = AgentGh::new("agent-test-value".to_owned(), workdir()).unwrap();
-        gh.program = OsString::from("/usr/bin/env");
+        let mut gh = AgentGh::new("agent-test-value".to_owned(), &env_gh(), workdir()).unwrap();
+        gh.program = PathBuf::from("/usr/bin/env");
         let printed = gh.run(&[], "").unwrap().stdout;
         let mut names: Vec<&str> = printed
             .lines()
@@ -1888,14 +2096,14 @@ mod tests {
         }
         assert!(printed.contains("GH_TOKEN=agent-test-value\n"));
         assert!(printed.contains("GH_PROMPT_DISABLED=1\n"));
-        gh.program = OsString::from("/bin/pwd");
+        gh.program = PathBuf::from("/bin/pwd");
         let printed = gh.run(&[], "").unwrap().stdout;
         assert_eq!(PathBuf::from(printed.trim()), workdir());
     }
 
     #[test]
     fn no_public_type_prints_the_token() {
-        let gh = AgentGh::new("agent-test-value".to_owned(), workdir()).unwrap();
+        let gh = AgentGh::new("agent-test-value".to_owned(), &env_gh(), workdir()).unwrap();
         for printed in [format!("{gh:?}"), format!("{gh:#?}")] {
             assert!(!printed.contains("agent-test-value"), "{printed}");
         }
@@ -1904,14 +2112,14 @@ mod tests {
     #[test]
     fn the_agents_gh_refuses_a_missing_token_without_echoing_it() {
         for token in ["", "two words", "line\n"] {
-            let err = AgentGh::new(token.to_owned(), workdir()).unwrap_err();
+            let err = AgentGh::new(token.to_owned(), &env_gh(), workdir()).unwrap_err();
             assert!(matches!(err, GithubError::Invalid(_)));
             if !token.is_empty() {
                 assert!(!err.to_string().contains(token.trim()));
                 assert!(!format!("{err:?}").contains(token.trim()));
             }
         }
-        let err = AgentGh::new("agent-test-value".to_owned(), "relative").unwrap_err();
+        let err = AgentGh::new("agent-test-value".to_owned(), &env_gh(), "relative").unwrap_err();
         assert!(matches!(err, GithubError::Invalid(_)));
         assert!(!err.to_string().contains("agent-test-value"));
     }

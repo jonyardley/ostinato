@@ -95,11 +95,12 @@ mod tests {
             "## Done looks like\n\n- The notes show.",
             "Run just setup first.",
             "```\njust pre-review\n```",
-            "`git push origin loop/12`",
+            "Commit your work on `loop/12`. Do not push it",
             HANDOVER_FILE,
         ] {
             assert!(brief.contains(part), "{part:?} missing from:\n{brief}");
         }
+        assert!(!brief.contains("git push"), "{brief}");
         assert!(!brief.contains("{{"), "a placeholder is left:\n{brief}");
     }
 
