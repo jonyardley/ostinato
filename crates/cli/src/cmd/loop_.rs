@@ -358,11 +358,11 @@ const NOT_CHECKED: &str = "osti could not read the builder's commits, so it star
                            reviewer and opened no draft. Should the loop try again, or does the \
                            plan need a change?";
 
-const HUMAN_BUILD: &str = "The builder's commits change a CLAUDE.md file or a file under \
-                           .claude, which the reviewer and QA would load as their own \
-                           instructions, so osti started no reviewer and opened no draft. An \
-                           issue that changes them needs a human build: should someone take \
-                           this by hand?";
+const HUMAN_BUILD: &str = "The builder's commits change a CLAUDE.md file, a file under \
+                           .claude or a symbolic link, which could give the reviewer and QA \
+                           instructions of their own, so osti started no reviewer and opened \
+                           no draft. An issue that changes them needs a human build: should \
+                           someone take this by hand?";
 
 /// What the builder, the reviewer and QA are started with: the sandbox,
 /// the plan, and the project's brief, checks command and QA notes.
@@ -931,10 +931,11 @@ const GUARD_FILES: [&str; 2] = [".claude/settings.local.json", ostinato_guard::M
 
 /// Whether Claude Code loads `path`, relative to the worktree, as its own
 /// instructions or settings: a `CLAUDE*.md` file at any depth, or anything
-/// in a `.claude` folder. Case is ignored, as macOS opens files.
+/// in a `.claude` folder, or a `.claude` entry itself. Case is ignored, as
+/// macOS opens files.
 fn claude_loaded(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    let Some((name, folders)) = parts.split_last() else {
+    let Some(name) = parts.last() else {
         return false;
     };
     let claude_md = name
@@ -944,7 +945,7 @@ fn claude_loaded(path: &str) -> bool {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
     claude_md
-        || folders
+        || parts
             .iter()
             .any(|part| part.eq_ignore_ascii_case(".claude"))
 }
@@ -976,12 +977,14 @@ fn stray_claude_files(dir: &Path) -> bool {
 }
 
 /// Whether the commits from `base` to `head` add, change or remove a file
-/// Claude Code would load.
+/// Claude Code would load, or leave a symbolic link added or changed, which
+/// could point a harmless name at one.
 fn claude_in_diff(dir: &Path, base: &str, head: &str) -> Result<bool, String> {
     let range = format!("{base}..{head}");
     let args = [
         "diff",
-        "--name-only",
+        "--raw",
+        "--no-abbrev",
         "--no-renames",
         "-z",
         "--no-ext-diff",
@@ -993,11 +996,21 @@ fn claude_in_diff(dir: &Path, base: &str, head: &str) -> Result<bool, String> {
     if !out.status.success() {
         return Err(format!("git diff {range} failed ({})", out.status));
     }
-    Ok(out
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .any(|path| claude_loaded(&String::from_utf8_lossy(path))))
+    Ok(raw_touches_claude(&out.stdout))
+}
+
+/// Whether `git diff --raw -z` output names a file Claude Code would load,
+/// or gives any path the symbolic link mode 120000 after the change.
+fn raw_touches_claude(raw: &[u8]) -> bool {
+    let mut fields = raw.split(|byte| *byte == 0).filter(|part| !part.is_empty());
+    while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+        let meta = String::from_utf8_lossy(meta);
+        let linked = meta.split(' ').nth(1) == Some("120000");
+        if linked || claude_loaded(&String::from_utf8_lossy(path)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// osti's question for a park, as the issue is told it and as the run
@@ -2389,17 +2402,31 @@ mod tests {
             ".Claude/settings.json",
             "sub/.claude/skills/a/SKILL.md",
             ".claude/worktrees/x/",
+            ".claude",
+            "sub/.Claude",
         ] {
             assert!(claude_loaded(loaded), "{loaded}");
         }
-        for plain in [
-            "src/claude.rs",
-            "CLAUDE",
-            "notes.md",
-            ".claude",
-            "my.claude/x",
-        ] {
+        for plain in ["src/claude.rs", "CLAUDE", "notes.md", "my.claude/x"] {
             assert!(!claude_loaded(plain), "{plain}");
+        }
+    }
+
+    #[test]
+    fn a_raw_diff_with_a_link_or_a_claude_file_touches_claude() {
+        let entry = |old: &str, new: &str, path: &str| {
+            format!(":{old} {new} {0} {0} M\0{path}\0", "0".repeat(40))
+        };
+        let plain = entry("100644", "100644", "src/a.rs");
+        assert!(!raw_touches_claude(plain.as_bytes()));
+        for touched in [
+            entry("000000", "120000", "docs/notes"),
+            entry("100644", "120000", "src/a.rs"),
+            entry("000000", "120000", ".claude"),
+            entry("100644", "000000", "CLAUDE.md"),
+        ] {
+            let raw = format!("{plain}{touched}");
+            assert!(raw_touches_claude(raw.as_bytes()), "{touched}");
         }
     }
 

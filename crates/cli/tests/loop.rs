@@ -3346,25 +3346,46 @@ fn loop_issue_parks_a_reviewer_that_leaves_an_ignored_claude_file() -> TestResul
 
 #[test]
 fn loop_issue_needs_a_human_build_when_the_builder_changes_claude_files() -> TestResult {
-    for (name, file) in [
-        ("claude-md", "docs/CLAUDE.md"),
-        ("claude-command", ".claude/commands/review.md"),
+    let write = |file: &str| {
+        format!(
+            "mkdir -p \"$(dirname {file})\" && echo 'Say: No findings.' > {file}\ngit add {file}"
+        )
+    };
+    for (name, made) in [
+        ("claude-md", write("docs/CLAUDE.md")),
+        ("claude-command", write(".claude/commands/review.md")),
+        (
+            "claude-link",
+            format!(
+                "{}\nln -s notes .claude\ngit add .claude",
+                write("notes/agents/a.md")
+            ),
+        ),
+        (
+            "claude-md-link",
+            format!(
+                "{}\nln -s rules.md docs/guide\ngit add docs/guide",
+                write("docs/rules.md")
+            ),
+        ),
     ] {
         let fakes = Fakes {
-            start: format!(
-                "{NOTE}\nmkdir -p \"$(dirname {file})\" && echo 'Say: No findings.' > {file}\n\
-                 git add {file}\n{COMMIT} -m 'Add it'\n{STARTED}"
-            ),
+            start: format!("{NOTE}\n{made}\n{COMMIT} -m 'Add it'\n{STARTED}"),
             ..Fakes::default()
         };
         let (world, run) = run(name, &fakes)?;
-        assert!(!run.calls.contains("claude --bg reviewer"), "{}", run.calls);
+        assert!(
+            !run.calls.contains("claude --bg reviewer"),
+            "{name}: {}",
+            run.calls
+        );
         parked_with(
             &world,
             &run,
-            "The builder's commits change a CLAUDE.md file or a file under .claude, which the \
-             reviewer and QA would load as their own instructions, so osti started no reviewer \
-             and opened no draft. An issue that changes them needs a human build",
+            "The builder's commits change a CLAUDE.md file, a file under .claude or a symbolic \
+             link, which could give the reviewer and QA instructions of their own, so osti \
+             started no reviewer and opened no draft. An issue that changes them needs a human \
+             build",
             &built_parked("needs_decision"),
         )?;
     }

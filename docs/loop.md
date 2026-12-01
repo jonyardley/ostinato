@@ -478,8 +478,8 @@ Starting a session, has both commands and this rule.
   ignored or not, parks with `no_draft`; only the guard's
   `.claude/settings.local.json` and `.claude/ostinato-session` are allowed.
   Commits that add, change or remove a `CLAUDE*.md` file or anything under
-  `.claude` park with `needs_decision`, so an issue that changes them needs
-  a human build. A builder that uses Claude Code's own worktrees under
+  `.claude`, or that add or change any symbolic link, park with
+  `needs_decision`, so an issue that changes them needs a human build. A builder that uses Claude Code's own worktrees under
   `.claude/worktrees` parks too. A file a tracked CLAUDE.md imports with
   `@` is not checked.
 - **The diff on Linux.** The brief goes to `claude` as one argument, and
