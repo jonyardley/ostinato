@@ -100,8 +100,7 @@ fn start(issue: u64) -> CmdResult {
     let osti = program(OSTI_VAR, || Ok(std::env::current_exe()?.into_os_string()))?;
     let security = PathBuf::from(program(SECURITY_VAR, || Ok("/usr/bin/security".into()))?);
     let claude = claude_program()?;
-    let agent_program = Pinned::find("gh", std::env::var_os("PATH").as_deref())
-        .map_err(|err| format!("gh, which osti runs as the agent: {err}"))?;
+    let (agent_program, agent_git) = agent_programs()?;
 
     let top = checked(
         git_in(Path::new("."), &["rev-parse", "--show-toplevel"]),
@@ -160,6 +159,7 @@ fn start(issue: u64) -> CmdResult {
         settings,
         security: &security,
         gh: &agent_program,
+        git: &agent_git,
         checkout: &checkout,
         worktree: &worktree,
     };
@@ -835,7 +835,8 @@ impl ParkIn<'_> {
             }
             None => {
                 let url = format!("https://github.com/{}.git", self.settings.project);
-                let failed = match agent.push(checkout, &url, &local, branch) {
+                let objects = objects_of(checkout).map_err(unreadable)?;
+                let failed = match agent.push(self.git, &objects, &url, (&local, branch)) {
                     Ok(ran) => ran
                         .failure
                         .map(|status| format!("git push failed ({status}): {}", ran.stderr.trim())),
@@ -1118,6 +1119,7 @@ struct ParkIn<'a> {
     settings: &'a ostinato_project::Settings,
     security: &'a Path,
     gh: &'a Pinned,
+    git: &'a Pinned,
     checkout: &'a Path,
     worktree: &'a Worktree,
 }
@@ -1221,8 +1223,8 @@ impl ParkIn<'_> {
         not_told(&untold, said)
     }
 
-    /// The pinned gh as the agent, run from the temporary folder, outside
-    /// every checkout.
+    /// The pinned gh as the agent, each call run from a new private folder
+    /// in the temporary folder, outside every checkout.
     fn agent(&self) -> Result<AgentGh, ostinato_loop::finish::TokenError> {
         let token = &self.settings.agent_token;
         agent_gh(
@@ -1775,6 +1777,23 @@ fn git_in(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
     command.arg("-C").arg(dir).args(args).stdin(Stdio::null());
     clear_git_vars(&mut command);
     command.output()
+}
+
+/// The objects folder of the repository `checkout` belongs to.
+fn objects_of(checkout: &Path) -> Result<PathBuf, String> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = checked(git_untrusted(checkout, &args), "git rev-parse")?;
+    Ok(Path::new(common.trim()).join("objects"))
+}
+
+/// The gh and git osti runs as the agent, pinned from `PATH`.
+fn agent_programs() -> Result<(Pinned, Pinned), String> {
+    let path = std::env::var_os("PATH");
+    let pin = |name: &str| {
+        Pinned::find(name, path.as_deref())
+            .map_err(|err| format!("{name}, which osti runs as the agent: {err}"))
+    };
+    Ok((pin("gh")?, pin("git")?))
 }
 
 // The GitHub commit list is the real gate; reading past local replace refs, grafts and commit graphs is extra protection.

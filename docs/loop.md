@@ -379,12 +379,15 @@ from the Keychain item in `[agent_token]` each time. Its gh is the first
 `gh` on `PATH` when `osti loop` starts, held by its real path for the
 whole run and refused when the file starts with `#!`, so a script or
 shell shim in front of gh (a mise or asdf shim, for example) stops the
-run before anything starts; put the real program first on `PATH`. That
-gh runs from the system's temporary folder, never a checkout, with only
-the variables it needs. The push runs git in the main checkout with no
-global or system git config, git's SSH off, no hooks, and every
-credential helper cleared but that gh's, which answers with the agent's
-token. It pushes the exact commit osti checked to
+run before anything starts; put the real program first on `PATH`. git is pinned
+the same way. Each gh call runs, with only the variables it needs, in a
+new folder osti makes in the system's temporary folder, which only osti
+can enter and which it removes after. The push runs git in another such
+folder, from a new bare repository that borrows the main checkout's
+objects and reads none of its config, nor any global or system git
+config: https only, no proxy, no tags or submodules, no hooks, git's SSH
+off and every credential helper cleared but that gh's. The agent's token
+sits in a file in that folder, and only that helper reads it. It pushes the exact commit osti checked to
 `https://github.com/OWNER/REPO.git`, never to `origin`, whose address may
 be an SSH one that signs in with the owner's key, and never forces. osti
 then reads the branch from origin again and goes on only when it is at

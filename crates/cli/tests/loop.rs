@@ -362,14 +362,15 @@ fn agents(dir: &Path, names: &[&str]) -> TestResult {
 
 const SHIM: &str = r#"use std::os::unix::process::CommandExt;
 fn main() {
-    let Some(me) = std::env::args_os().next() else {
+    let Ok(me) = std::env::current_exe() else {
         std::process::exit(9)
     };
-    let script = std::env::var_os("OSTINATO_TEST_CLAUDE_SCRIPT").unwrap_or_else(|| {
-        let mut beside = me.clone();
-        beside.push(".sh");
-        beside
-    });
+    let mut beside = me.into_os_string();
+    beside.push(".sh");
+    let script = match std::env::var_os("OSTINATO_TEST_CLAUDE_SCRIPT") {
+        Some(script) if !std::path::Path::new(&beside).exists() => script,
+        _ => beside,
+    };
     let err = std::process::Command::new("/bin/sh")
         .arg(script)
         .args(std::env::args_os().skip(1))
@@ -2102,6 +2103,22 @@ fn bare_origin(name: &str, fakes: &Fakes) -> Result<World, Box<dyn Error>> {
             &format!("url.{}.insteadOf", bare.display()),
             ORIGIN,
         ],
+    )?;
+    // osti pushes from a repository of its own that allows only https, so a git in
+    // front of the real one turns GitHub's address into the bare origin.
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("git"))
+        .find(|file| file.is_file())
+        .ok_or("no git on PATH")?;
+    std::fs::copy(claude_shim()?, world.dir.join("bin/git"))?;
+    script(
+        &world.dir.join("bin/git.sh"),
+        &format!(
+            "for a do shift; case \"$a\" in https://github.com/*) a='{}';; esac; \
+             set -- \"$@\" \"$a\"; done\nexec '{}' -c protocol.file.allow=always \"$@\"",
+            bare.display(),
+            real.display()
+        ),
     )?;
     Ok(world)
 }

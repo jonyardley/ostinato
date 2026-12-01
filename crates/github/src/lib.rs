@@ -243,7 +243,7 @@ const AGENT_VARIABLES: [&str; 16] = [
 
 /// gh acting as the agent: started from an empty environment with only
 /// [`AGENT_VARIABLES`] copied in, the agent's token as `GH_TOKEN`, and a
-/// fixed working folder outside any session's worktree. The token has no
+/// new private working folder for each call. The token has no
 /// `Debug` or `Display` of its own, and the command holding it is never
 /// handed out, so no message or log line can print it.
 pub struct AgentGh {
@@ -313,9 +313,9 @@ impl std::fmt::Debug for AgentGh {
 }
 
 impl AgentGh {
-    /// gh as the agent with `token`, run from `workdir`, such as the
-    /// owner's checkout root or the temporary folder, never a session's
-    /// worktree.
+    /// gh as the agent with `token`, each call run from its own new folder
+    /// under `workdir`, such as the temporary folder, that only osti can
+    /// enter and that is removed after.
     ///
     /// # Errors
     ///
@@ -346,15 +346,9 @@ impl AgentGh {
         })
     }
 
-    fn command(&self) -> Command {
-        let mut gh = self.agent_env(&self.program);
-        gh.current_dir(&self.workdir);
-        gh
-    }
-
-    /// `program` from an empty environment with only [`AGENT_VARIABLES`],
-    /// the agent's token and gh's prompts off.
-    fn agent_env(&self, program: impl AsRef<OsStr>) -> Command {
+    /// `program` from an empty environment with only [`AGENT_VARIABLES`]
+    /// and gh's prompts off.
+    fn agent_env(program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(program);
         command.env_clear();
         for name in AGENT_VARIABLES {
@@ -362,46 +356,127 @@ impl AgentGh {
                 command.env(name, value);
             }
         }
-        command
-            .env("GH_TOKEN", &self.token)
-            .env("GH_PROMPT_DISABLED", "1");
+        command.env("GH_PROMPT_DISABLED", "1");
         command
     }
 
-    /// Pushes the commit `sha` from the repository at `repo` to
-    /// `refs/heads/<branch>` at `url`, as the agent: git from the same
-    /// empty environment, with no global or system config, git's SSH off,
-    /// no hook, every credential helper cleared and then only the pinned
-    /// gh's, which answers with the agent's token. It never forces, so
-    /// GitHub refuses a push that would rewrite the branch.
-    ///
-    /// # Errors
-    ///
-    /// When git cannot be started or its output read. A push git refused
-    /// comes back as a [`Ran`] with its failure.
-    pub fn push(&self, repo: &Path, url: &str, sha: &str, branch: &str) -> std::io::Result<Ran> {
+    /// The pinned `git` in `dir`, reading no config but its own repository's
+    /// and these settings: no global or system file, https only, no proxy,
+    /// tags and submodules left alone, no hook, git's SSH off and every
+    /// credential helper cleared but the agent's gh, which alone reads the
+    /// token, from the file `token`.
+    fn git(&self, git: &Pinned, dir: &Path, token: &Path) -> Command {
+        let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"));
         let helper = format!(
-            "credential.helper=!'{}' auth git-credential",
-            self.program.to_string_lossy().replace('\'', r"'\''")
+            "credential.helper=!GH_TOKEN=\"$(/bin/cat {})\" {} auth git-credential",
+            quote(token),
+            quote(&self.program)
         );
-        let mut git = self.agent_env("git");
-        git.arg("-C")
-            .arg(repo)
-            .args(["-c", "core.hooksPath=/dev/null", "-c", "credential.helper="])
-            .args(["-c", &helper])
-            .args(["push", "--no-verify", "--quiet", url])
-            .arg(format!("{sha}:refs/heads/{branch}"))
+        let mut command = Self::agent_env(git.path());
+        command.current_dir(dir);
+        for setting in [
+            "protocol.allow=never",
+            "protocol.https.allow=always",
+            "http.proxy=",
+            "http.sslVerify=true",
+            "push.followTags=false",
+            "push.recurseSubmodules=no",
+            "core.hooksPath=/dev/null",
+            "core.askPass=",
+            "credential.helper=",
+            &helper,
+        ] {
+            command.args(["-c", setting]);
+        }
+        command
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_SSH_COMMAND", "false");
-        run_command(git, &[], "")
+        command
+    }
+
+    /// Pushes the commit `sha`, whose objects are in `objects`, to
+    /// `refs/heads/<branch>` at `url`, as the agent, through [`Self::git`]
+    /// from a new bare repository in a folder only osti can enter, which
+    /// borrows `objects` and none of the checkout's config. It never
+    /// forces, so GitHub refuses a push that would rewrite the branch.
+    ///
+    /// # Errors
+    ///
+    /// When the folder cannot be made or git cannot be started or its
+    /// output read. A push git refused comes back as a [`Ran`] with its
+    /// failure.
+    pub fn push(
+        &self,
+        git: &Pinned,
+        objects: &Path,
+        url: &str,
+        (sha, branch): (&str, &str),
+    ) -> std::io::Result<Ran> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let private = Private::new(&self.workdir)?;
+        let token = private.0.join("token");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&token)?
+            .write_all(self.token.as_bytes())?;
+        let bare = private.0.join("push.git");
+        let mut init = self.git(git, &private.0, &token);
+        init.args(["init", "--quiet", "--bare", "--template="])
+            .arg(&bare);
+        let made = run_command(init, &[], "")?;
+        if made.failure.is_some() {
+            return Ok(made);
+        }
+        let mut alternates = objects.as_os_str().as_encoded_bytes().to_vec();
+        alternates.push(b'\n');
+        std::fs::write(bare.join("objects/info/alternates"), alternates)?;
+        let mut push = self.git(git, &bare, &token);
+        push.args(["push", "--no-verify", "--quiet", url])
+            .arg(format!("{sha}:refs/heads/{branch}"));
+        run_command(push, &[], "")
+    }
+}
+
+/// A folder only osti can enter, made new under a parent and removed with
+/// all it holds when dropped. Making it fails rather than reuse a name
+/// someone else made first.
+struct Private(PathBuf);
+
+impl Private {
+    fn new(parent: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos());
+        let path = parent.join(format!(
+            "osti-agent-{}-{}-{nanos}",
+            std::process::id(),
+            MADE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Private {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
 impl Runner for AgentGh {
     fn run(&self, args: &[&str], stdin: &str) -> std::io::Result<Ran> {
-        run_command(self.command(), args, stdin)
+        let private = Private::new(&self.workdir)?;
+        let mut gh = Self::agent_env(&self.program);
+        gh.env("GH_TOKEN", &self.token).current_dir(&private.0);
+        run_command(gh, args, stdin)
     }
 }
 
@@ -1964,6 +2039,21 @@ mod tests {
         Pinned::find("env", Some(OsStr::new("/usr/bin"))).unwrap()
     }
 
+    // Records each call, then on the push shows git's config and asks for a credential with the
+    // options before `push`, and lets the real git push to a local path.
+    const FAKE_GIT: &str = r#"printf '%s\n' "$@" >> "$D/argv"
+env >> "$D/env"
+ls -ld "$PWD" >> "$D/modes"
+check() {
+  "$REAL" "$@" config --list > "$D/config"
+  printf 'protocol=https\nhost=github.com\n\n' | "$REAL" "$@" credential fill > "$D/credential"
+}
+prefix() { k=$1; shift; i=0; for a do shift; i=$((i+1)); [ $i -le $k ] && set -- "$@" "$a"; done; check "$@"; }
+n=0; for a do [ "$a" = push ] && break; n=$((n+1)); done
+[ $n -lt $# ] && prefix $n "$@"
+exec "$REAL" -c protocol.file.allow=always "$@"
+"#;
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("osti-github-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2055,23 +2145,128 @@ mod tests {
             &format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
             0o755,
         );
-        let gh = AgentGh::new("agent-test-value".to_owned(), &env_gh(), workdir()).unwrap();
-        let url = bare.to_string_lossy().into_owned();
+        plant(&dir, &repo, &bare);
+        let (fake_gh, fake_git) = push_stand_ins(&dir);
+        let work = dir.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let gh = AgentGh::new("agent-test-value".to_owned(), &fake_gh, &work).unwrap();
+        let (objects, url) = (repo.join(".git/objects"), bare.to_string_lossy());
+        let push =
+            |sha: &str, branch: &str| gh.push(&fake_git, &objects, &url, (sha, branch)).unwrap();
 
-        let pushed = gh.push(&repo, &url, &first, "loop/7").unwrap();
+        let pushed = push(&first, "loop/7");
         assert_eq!(pushed.failure, None, "{}", pushed.stderr);
         assert_eq!(git(&bare, &["rev-parse", "refs/heads/loop/7"]), first);
         assert!(!ran.exists(), "the pre-push hook ran");
+        assert_eq!(git(&bare, &["tag", "--list"]), "", "a tag was pushed");
+        assert_eq!(
+            std::fs::read_dir(&work).unwrap().count(),
+            0,
+            "a private folder was left"
+        );
+        read_nothing_planted(&dir);
 
-        let ahead = gh.push(&repo, &url, &second, "loop/8").unwrap();
+        let ahead = push(&second, "loop/8");
         assert_eq!(ahead.failure, None, "{}", ahead.stderr);
-        let refused = gh.push(&repo, &url, &first, "loop/8").unwrap();
+        let refused = push(&first, "loop/8");
         assert!(
             refused.failure.is_some(),
             "a push that rewinds a branch went through"
         );
         assert_eq!(git(&bare, &["rev-parse", "refs/heads/loop/8"]), second);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Plants config in `repo` that would send the push to a trap, through a
+    /// proxy, with its tags and to the owner's helper, and a tag to send.
+    fn plant(dir: &Path, repo: &Path, bare: &Path) {
+        let trap = dir.join("trap.git");
+        git(dir, &["init", "--quiet", "--bare", &trap.to_string_lossy()]);
+        for (key, value) in [
+            (
+                format!("url.{}.insteadOf", trap.display()),
+                bare.display().to_string(),
+            ),
+            ("http.proxy".to_owned(), "http://127.0.0.1:9".to_owned()),
+            ("push.followTags".to_owned(), "true".to_owned()),
+            (
+                "credential.helper".to_owned(),
+                "!echo owner-helper".to_owned(),
+            ),
+        ] {
+            git(repo, &["config", &key, &value]);
+        }
+        git(
+            repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@x",
+                "tag",
+                "-a",
+                "-m",
+                "t",
+                "v1",
+            ],
+        );
+    }
+
+    /// A gh that answers with the token it is given, and a git that records
+    /// itself in `dir` before running the real one, held as pinned without
+    /// the script check.
+    fn push_stand_ins(dir: &Path) -> (Pinned, Pinned) {
+        let found = Pinned::find("git", std::env::var_os("PATH").as_deref()).unwrap();
+        let (gh, git) = (dir.join("gh"), dir.join("git"));
+        file(
+            &git,
+            &format!(
+                "#!/bin/sh\nD='{}'\nREAL='{}'\n{FAKE_GIT}",
+                dir.display(),
+                found.path().display()
+            ),
+            0o755,
+        );
+        file(
+            &gh,
+            "#!/bin/sh\nprintf 'username=x\\npassword=%s\\n' \"$GH_TOKEN\"\n",
+            0o755,
+        );
+        (Pinned(gh), Pinned(git))
+    }
+
+    fn read_nothing_planted(dir: &Path) {
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert!(read("modes").starts_with("drwx------"), "{}", read("modes"));
+        let (argv, env, config) = (read("argv"), read("env"), read("config"));
+        for line in [
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_CONFIG_SYSTEM=/dev/null",
+            "GIT_CONFIG_NOSYSTEM=1",
+        ] {
+            assert!(env.lines().any(|l| l == line), "{line} missing: {env}");
+        }
+        assert!(!argv.contains("agent-test-value") && !env.contains("agent-test-value"));
+        assert!(!env.lines().any(|l| l.starts_with("GH_TOKEN=")));
+        for planted in [
+            "insteadof",
+            "127.0.0.1:9",
+            "followtags=true",
+            "owner-helper",
+        ] {
+            assert!(!config.contains(planted), "{planted} was read: {config}");
+        }
+        let helpers: Vec<&str> = config
+            .lines()
+            .filter(|l| l.starts_with("credential.helper="))
+            .collect();
+        assert_eq!(helpers.len(), 2, "{config}");
+        assert_eq!(helpers[0], "credential.helper=");
+        assert!(
+            helpers[1].starts_with("credential.helper=!GH_TOKEN="),
+            "{config}"
+        );
+        assert!(read("credential").contains("password=agent-test-value\n"));
     }
 
     #[test]
@@ -2097,8 +2292,9 @@ mod tests {
         assert!(printed.contains("GH_TOKEN=agent-test-value\n"));
         assert!(printed.contains("GH_PROMPT_DISABLED=1\n"));
         gh.program = PathBuf::from("/bin/pwd");
-        let printed = gh.run(&[], "").unwrap().stdout;
-        assert_eq!(PathBuf::from(printed.trim()), workdir());
+        let printed = PathBuf::from(gh.run(&[], "").unwrap().stdout.trim());
+        assert_eq!(printed.parent(), Some(workdir().as_path()));
+        assert!(!printed.exists(), "gh's folder was left behind");
     }
 
     #[test]
