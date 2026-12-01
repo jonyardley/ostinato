@@ -27,13 +27,14 @@ use ostinato_loop::lines::{
 };
 use ostinato_loop::park::{ParkCode, no_commit_question, no_commit_record};
 use ostinato_loop::price::price_sessions;
+use ostinato_loop::ready::{self, Rules, Tell};
 use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId};
 use ostinato_loop::spend::spend_gate;
 use ostinato_loop::start::{
     AgentEnv, BriefInput, HANDOVER_FILE, SandboxValue, SessionCommand, Worktree, WorktreeError,
     agent_env, builder_brief, builder_command, clear_handover, read_handover, sandbox_value,
 };
-use ostinato_loop::trust::{self, Act, IssueFacts, Labelled};
+use ostinato_loop::trust::{Act, IssueFacts, Labelled};
 use ostinato_loop::watch::{HandOver, SessionState, SessionTimes, Verdict, decide};
 use ostinato_project::CheckOptions;
 use ostinato_record::{
@@ -75,7 +76,7 @@ const REPO_VARS: [&str; 4] = [
 ];
 
 // One answer, so the text checked is the text briefed.
-const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } } } }";
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } blockedBy(first: 100) { totalCount nodes { number state repository { nameWithOwner } } } comments(last: 100) { nodes { author { login } body } } } } }";
 
 /// Runs `osti loop`.
 pub fn run(args: &LoopArgs) -> CmdResult {
@@ -143,7 +144,7 @@ fn start(issue: u64) -> CmdResult {
         )
         .into());
     }
-    let (plan, title) = trusted_plan(&gh, settings, issue)?;
+    let (plan, title) = trusted_plan(&gh, (&security, &agent_program), settings, issue)?;
     let limits = Limits::from_settings(&settings.limits)?;
     let dirs = ClaudeDirs::for_user()?;
 
@@ -1226,16 +1227,7 @@ impl ParkIn<'_> {
     /// The pinned gh as the agent, each call run from a new private folder
     /// in [`ostinato_guard::AGENT_WORKDIR`], which no session may read.
     fn agent(&self) -> Result<AgentGh, String> {
-        let token = &self.settings.agent_token;
-        let home = ostinato_guard::home_folder().ok_or("HOME is not set")?;
-        let workdir = ostinato_guard::agent_workdir(&home)?;
-        agent_gh(
-            self.security,
-            (&token.keychain_service, &token.keychain_account),
-            Duration::from_secs(30),
-            (self.gh, &workdir),
-        )
-        .map_err(|err| err.to_string())
+        agent_as(self.security, self.gh, self.settings)
     }
 
     /// Adds `label`, if any, and posts `comment` as the agent; says what failed.
@@ -1495,9 +1487,30 @@ fn claude_program() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// The issue's plan text and title, once its text is trusted.
+/// The pinned gh as the agent, each call run from a new private folder
+/// in [`ostinato_guard::AGENT_WORKDIR`], which no session may read.
+fn agent_as(
+    security: &Path,
+    gh: &Pinned,
+    settings: &ostinato_project::Settings,
+) -> Result<AgentGh, String> {
+    let token = &settings.agent_token;
+    let home = ostinato_guard::home_folder().ok_or("HOME is not set")?;
+    let workdir = ostinato_guard::agent_workdir(&home)?;
+    agent_gh(
+        security,
+        (&token.keychain_service, &token.keychain_account),
+        Duration::from_secs(30),
+        (gh, &workdir),
+    )
+    .map_err(|err| err.to_string())
+}
+
+/// The issue's plan text and title, once it is ready by every rule; a
+/// refusal is said once on the issue, as the agent.
 fn trusted_plan(
     gh: &OsStr,
+    (security, agent): (&Path, &Pinned),
     settings: &ostinato_project::Settings,
     issue: u64,
 ) -> Result<(String, String), String> {
@@ -1521,15 +1534,29 @@ fn trusted_plan(
     let json = answer(gh, &read, "the issue's plan text")?;
     let (plan, title, facts) =
         issue_facts(&json).map_err(|why| format!("could not read the issue's plan text: {why}"))?;
-    trust::check(
-        &facts,
-        &settings.owner,
-        &settings.agent,
-        &settings.labels.ready,
-    )
-    .map_err(|why| format!("#{issue} is not trusted to brief the builder: {why}"))?;
     if plan.is_empty() {
         return Err("GitHub gave nothing for the issue's plan text".into());
+    }
+    let extra = ready::extra(&json, &settings.project)
+        .map_err(|why| format!("could not read the issue's plan text: {why}"))?;
+    let rules = Rules::of(settings);
+    let failed = ready::check(&facts, &plan, &extra, &rules);
+    if !failed.is_empty() {
+        let said = ready::said(issue, &failed);
+        let told = match ready::tell(&facts, &failed, &extra, &rules) {
+            Tell::Silent => String::new(),
+            Tell::AlreadySaid => "; the issue already says so".to_owned(),
+            Tell::Post(text) => agent_as(security, agent, settings)
+                .and_then(|agent| {
+                    let at = IssueRef::new(&settings.project, issue);
+                    comment_with(&agent, &at, &text).map_err(|err| err.to_string())
+                })
+                .map_or_else(
+                    |err| format!("; could not say so on the issue: {err}"),
+                    |()| "; osti said so on the issue".to_owned(),
+                ),
+        };
+        return Err(format!("{said}{told}"));
     }
     Ok((plan, title))
 }
