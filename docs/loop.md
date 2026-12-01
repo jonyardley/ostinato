@@ -1,8 +1,9 @@
 # The loop
 
 How Ostinato's loop builds a project's ready issues unattended. This is the
-design; lanes 3a, 3b and 3c build it, in Rust (epic #61). Until they do,
-`osti loop` says it is not built yet.
+design; lanes 3a, 3b and 3c build it, in Rust (epic #61). `osti loop`
+takes each ready issue in turn, and `osti loop --issue N` builds that one
+issue; `osti loop stop` is not built yet.
 
 The behaviour comes from Intrada's crew loop, which left Intrada on 19 Nov
 2026 (jonyardley/intrada#2909). Its spec is `specs/crew-loop.md` in Intrada
@@ -56,8 +57,10 @@ One build at a time. For each issue:
 2. **Design.** An issue that changes a screen goes through the design step
    first (below).
 3. **Ready.** The owner adds the ready label (below).
-4. **Pick.** The loop picks the first qualifying issue from the ready
-   queue. Picking back up a worktree left by a stopped attempt is planned
+4. **Pick.** The loop lists the open issues carrying the ready label,
+   oldest first, once at the start of the run, and checks each against
+   the ready rules just before it would build it. One that fails gets the
+   not-ready comment and is skipped. Picking back up a worktree left by a stopped attempt is planned
    (#94); until then the owner adds the ready label again.
 5. **Worktree and guard.** The loop makes the worktree, runs `osti guard
    install` with the agent's identity, and starts the builder's session
@@ -94,7 +97,11 @@ One build at a time. For each issue:
     those figures; release builds ignore both.
 11. **Merge.** Today nothing merges: the owner merges every pull request
     until the risk check (#75) exists. See Risk.
-12. **Next.** The loop takes the next ready issue, inside the caps.
+12. **Next.** After a draft or a park the loop takes the next ready
+    issue, inside the caps. A park at a limit (`silence`, `time_cap`), a
+    `no_worktree` or `needs_decision` park, or a failure to set up a
+    session (the guard install, the claude program, the record) ends the
+    whole run instead, as does a signal.
 
 Each step posts its note on the issue through `osti write`.
 
@@ -352,12 +359,19 @@ What osti does at each limit today:
   clock or silence limit and parks the issue, with `time_cap` or
   `silence`, posting its question as any park does. That park writes
   `parked`, then `attempt_ended` with the outcome `capped` or `stalled`,
-  then `run_ended` with `stopped` set to the same code.
-- **Spend.** osti checks the spend limit before it starts any session. Past
-  it, osti writes `run_started` and then `run_ended` with
-  `stopped=spend_cap`, and starts nothing.
-- **Issues per run and the usage limit.** Not enforced yet: `osti loop
-  --issue N` builds one issue, and osti does not detect the usage limit.
+  then `run_ended` with `stopped` set to the same code, and the run ends.
+- **Spend.** osti checks the spend limit before each issue's session.
+  Past it, osti writes `run_ended` with `stopped=spend_cap`, after
+  `run_started` when no issue came before, and starts nothing more.
+- **Issues per run.** Before each issue osti counts the attempts the run
+  has made, parks included and skipped issues not. At the limit it writes
+  `run_ended` with `stopped=issues_cap`. `osti loop --issue N` makes one
+  attempt.
+- **The usage limit.** Not detected yet.
+
+One run writes one `run_started`, before its first attempt, and one
+`run_ended` holding how many attempts it made. A run that finds no ready
+issue writes neither.
 
 ### Park reason codes
 
@@ -448,6 +462,10 @@ Starting a session, has both commands and this rule.
   No session merges by hand. Lane 14 (#75) builds it once real pull
   requests exist.
 - **One build at a time.** No parallel issues.
+- **The ready list.** It is read once per run, at most 100 issues, from
+  GitHub's issue list filtered by the ready label's name, so a label whose
+  name holds a comma is read as several labels. An issue labelled ready
+  after the run starts waits for the next run.
 - **Git variables when reading `ostinato/`.** crates/project reads the
   folder from `refs/remotes/origin/main` unless asked for the working
   tree, and its git calls keep any `GIT_` variables set around osti. The
