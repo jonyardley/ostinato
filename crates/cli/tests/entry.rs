@@ -114,3 +114,17 @@ fn a_project_not_owner_slash_repo_is_refused_at_parse() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn write_help_names_the_events_that_post_a_note() -> TestResult {
+    for args in [&["--help"][..], &["write", "--help"][..]] {
+        let output = osti(args, "", &[])?;
+        let help = String::from_utf8(output.stdout)?;
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("picked, stage, draft, parked and attempt ended"),
+            "osti {args:?} does not name the events that post a note: {help}"
+        );
+    }
+    Ok(())
+}

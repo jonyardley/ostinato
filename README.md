@@ -273,6 +273,8 @@ A project supplies one folder, `ostinato/`, at its root.
 3. Give the loop the agent account, `ostinato-agent`, with its token in
    the Keychain under the service and account `project.toml` names. osti
    reads it outside every session; sessions get no token.
+   `osti guard probe --worktree PATH` confirms that a session there holds
+   no token and that the agent account can push.
 4. Create the labels: ready, needs-owner and in-flight, or the names in
    `[labels]`.
 5. Protect main with a ruleset that has no bypass, so the agent account
