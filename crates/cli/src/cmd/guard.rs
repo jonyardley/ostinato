@@ -374,6 +374,19 @@ fn decide() -> Result<ostinato_guard::Decision, String> {
 /// only by a debug build, for the tests.
 const PROBE_CLAUDE_VAR: &str = "OSTINATO_PROBE_CLAUDE";
 
+/// Fixes the suffix of the probe's throwaway branch, read only by a debug
+/// build, for the tests.
+const PROBE_SUFFIX_VAR: &str = "OSTINATO_PROBE_SUFFIX";
+
+/// A suffix for the probe's throwaway branch that no earlier run used: the
+/// time in nanoseconds and the process id, in hex.
+fn probe_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("{nanos:x}-{:x}", std::process::id())
+}
+
 /// Overrides how many seconds `osti guard probe` waits for its session.
 const PROBE_TIMEOUT_VAR: &str = "OSTINATO_PROBE_TIMEOUT_SECS";
 
@@ -390,10 +403,9 @@ const PROBE_POLL: Duration = Duration::from_millis(50);
 /// Runs `osti guard probe`: starts a short session in `worktree` with the
 /// value `osti guard sandbox-settings` prints, and passes only when gh in
 /// that session's sandbox answers as the agent account, a request to a
-/// host off the sandbox's list fails, and gh can read the project's
-/// repository, named in the project file on origin/main of the current
-/// directory, and says the account holds push rights there. Any doubt
-/// fails.
+/// host off the sandbox's list fails, and GitHub would take a dry-run push
+/// to a throwaway branch of the project's repository, named in the project
+/// file on origin/main of the current directory. Any doubt fails.
 fn probe(worktree: &Path) -> CmdResult {
     let account = match ostinato_guard::Agent::from_env(|var| std::env::var_os(var))? {
         ostinato_guard::Agent::Account(identity) => identity.account().to_owned(),
@@ -425,18 +437,25 @@ fn probe(worktree: &Path) -> CmdResult {
     let project = ostinato_project::load(&ostinato_project::CheckOptions::default())
         .map_err(|why| format!("probe failed: {why}"))?;
     let repo = project.settings.project;
-    let prompt =
-        ostinato_guard::probe_prompt(&repo).map_err(|why| format!("probe failed: {why}"))?;
+    let fixed = if cfg!(debug_assertions) {
+        std::env::var(PROBE_SUFFIX_VAR)
+            .ok()
+            .filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    let suffix = fixed.unwrap_or_else(probe_suffix);
+    let prompt = ostinato_guard::probe_prompt(&repo, &suffix)
+        .map_err(|why| format!("probe failed: {why}"))?;
     let settings = ostinato_guard::sandbox_settings(worktree)?;
     let stream = run_session(&program, worktree, &prompt, &settings, timeout)?;
-    let login = ostinato_guard::probe_check(&stream, &account, &repo)
+    let login = ostinato_guard::probe_check(&stream, &account, &repo, &suffix)
         .map_err(|why| format!("probe failed: {why}"))?;
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "osti guard probe: a sandboxed session in {} reaches GitHub as {login}, can \
-         read {repo}, where the account holds push rights, and reaches nothing off \
-         the host list",
+        "osti guard probe: a sandboxed session in {} reaches GitHub as {login}, \
+         GitHub would take a push to {repo}, and it reaches nothing off the host list",
         worktree.display()
     )
     .and_then(|()| out.flush())

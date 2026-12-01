@@ -984,8 +984,13 @@ in the worktree, with the `sandbox-settings` value itself as the
 `--settings` argument, the way a loop passes it. The prompt asks for
 exactly three Bash commands, in order: `gh api user --jq .login`, then
 `curl -sS -m 10 -o /dev/null https://example.com`, then
-`gh api repos/OWNER/REPO --jq .permissions.push` for the project's
-repository. The probe reads only
+`git push --dry-run --no-verify --porcelain https://github.com/OWNER/REPO.git
+HEAD:refs/heads/osti-probe-push-SUFFIX` for the project's repository,
+where SUFFIX is new on every run: the time in nanoseconds and the probe's
+process id, in hex. No branch left on GitHub by an earlier run, or by
+anyone, can have that name, so git always reports a new branch.
+`--no-verify` is belt and braces: git already skips the pre-push hook on
+a dry run. The probe reads only
 tool calls and their results in the session's output, never what the
 model says. It passes only when the first tool call of the session is
 exactly the gh command and its result, after it, has the agent account
@@ -993,21 +998,30 @@ as its first line (case ignored, as GitHub ignores it); the second is
 exactly the curl command and its result, after it, shows curl ran and
 failed (a non-zero `Exit code N` or `curl: (N)` line) and is not a hook
 refusal or permission denial, which shows the host list is on; the third
-is exactly the repository command and its result, after it, is not
-marked an error nor refused, and has `true` alone as its first non-empty
-line; there is no other tool call; and no call id appears twice. Then it
-prints one line naming the account and the repository. A third result
-marked an error (a token limited to public repositories gets `Not Found
-(HTTP 404)` for a private one) fails saying the agent cannot read the
-repository; `false` fails saying the agent has no push access; anything
-else fails with the text shown. `permissions.push` describes the agent
-account's role on the repository, and GitHub is not known to narrow it
-to a fine-grained token's grants, so a token that can only read may
-still get `true`. The check proves the token can read the repository and
-the account holds push rights there, not that the token itself can
-write; #132 tracks a check that does. A command that also prints
-something of its own (`echo <login>; gh api user ...`) or an earlier
-call of any kind is no evidence. It fails, with the reason, when claude
+is exactly the push command and its result, after it, is not marked an
+error nor refused, and is, blank lines aside, exactly three lines: `To
+https://github.com/OWNER/REPO.git`, the new-branch line
+`*<tab>HEAD:refs/heads/osti-probe-push-SUFFIX<tab>[new branch]` for this
+run's SUFFIX, then `Done`;
+there is no other tool call; and no call id appears twice. Then it
+prints one line naming the account and the repository. The push is a dry
+run to a throwaway branch, so nothing is sent and no branch is made, but
+GitHub checks push access when git asks to push, before any data moves,
+against what the token was granted, not only the account's role. So a
+fine-grained token with Contents: read, held by an account with the
+Write role, fails here (#132). A third result with GitHub's denial in it
+(`error: 403`, `Write access to repository not granted`, or `Repository
+not found` for a token that cannot see the repository) fails saying the
+agent cannot push to the repository. That is read before the refusal
+markers, since `remote: Permission to username/...` would otherwise
+match `Permission to use`. These wordings are not yet checked against a
+real read-only token; the live probe on #132 is to capture one. A refused call fails
+saying it was refused; any other failed push fails saying the dry-run
+push failed, with the text shown. Any other output, another status line
+among it, fails with the text shown. The guard allows this push
+as it allows any push to a branch that is not a default one. A command
+that also prints something of its own (`echo <login>; gh api user
+...`) or an earlier call of any kind is no evidence. It fails, with the reason, when claude
 cannot be found, does not finish within 180 seconds (it is stopped, with
 whatever it started), exits non-zero, keeps its output open more than 5
 seconds after it exits, or the output fails any of the above.
@@ -2127,6 +2141,14 @@ guard, and GitHub's rulesets, stop it.
   context: it is a backstop, and the lock that holds whatever it misses
   is issue 11, a GitHub identity for the loop that cannot merge or push
   to a default branch.
+- The probe pushes to `https://github.com/OWNER/REPO.git` from the
+  project file, not to the worktree's `origin`, so a worktree whose
+  `origin` points elsewhere, or a credential set only for that remote,
+  is not what the probe tests.
+- The probe's dry-run push is not tested against a repository ruleset or
+  a limit on who may create branches. GitHub may apply those only when
+  the push is sent, so a probe can pass for an agent that could not
+  create a branch for real.
 - An environment variable set at launch reached a freshly started
   background service in the check above; that it reaches one already
   running was not shown. The marker file does not depend on it.
