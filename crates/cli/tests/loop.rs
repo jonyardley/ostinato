@@ -2947,11 +2947,15 @@ fn merged_pr(number: u64, head: &str, by: &str) -> serde_json::Value {
     })
 }
 
-/// Reopen events at each of `at`, oldest first.
+/// Reopen events at each of `at`, oldest first, by the owner unless an
+/// entry reads `login@time`.
 fn reopens(at: &[&str]) -> serde_json::Value {
     let nodes: Vec<serde_json::Value> = at
         .iter()
-        .map(|at| serde_json::json!({ "createdAt": at }))
+        .map(|at| {
+            let (by, at) = at.split_once('@').unwrap_or(("jonyardley", at));
+            serde_json::json!({ "createdAt": at, "actor": { "login": by } })
+        })
         .collect();
     serde_json::json!({ "nodes": nodes })
 }
@@ -3210,5 +3214,22 @@ fn loop_refuses_a_loop_pull_request_from_a_bot_named_as_the_agent() -> TestResul
         },
     )?;
     assert!(!run.calls.contains("issue close"), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_closes_an_issue_reopened_after_the_merge_by_someone_but_the_owner() -> TestResult {
+    let (_world, run) = run(
+        "reap-reopened-by-other",
+        &Fakes {
+            reap: merged_open(
+                18,
+                &["someone@2026-11-29T12:00:00Z"],
+                &[(20, "loop/18", "ostinato-agent")],
+            ),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(run.calls.contains(CLOSE_18), "{}", run.calls);
     Ok(())
 }

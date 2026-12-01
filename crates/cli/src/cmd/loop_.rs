@@ -78,7 +78,7 @@ const REPO_VARS: [&str; 4] = [
 ];
 
 // One answer, so the text checked is the text briefed.
-const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $head: String!, $base: String!) { repository(owner: $owner, name: $name) { merged: pullRequests(headRefName: $head, states: MERGED, baseRefName: $base, first: 100) { nodes { number url headRefName isCrossRepository mergedAt author { __typename login } } } issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { totalCount nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } changes: timelineItems(itemTypes: [UNLABELED_EVENT, BLOCKED_BY_REMOVED_EVENT], last: 100) { totalCount nodes { __typename ... on UnlabeledEvent { createdAt actor { login } label { name } } ... on BlockedByRemovedEvent { createdAt actor { login } blockingIssue { number repository { nameWithOwner } } } } } blockedBy(first: 100) { totalCount nodes { number state repository { nameWithOwner } } } comments(last: 100) { nodes { author { login } body } } reopened: timelineItems(itemTypes: [REOPENED_EVENT], last: 1) { nodes { ... on ReopenedEvent { createdAt } } } } } }";
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $head: String!, $base: String!) { repository(owner: $owner, name: $name) { merged: pullRequests(headRefName: $head, states: MERGED, baseRefName: $base, first: 100) { nodes { number url headRefName isCrossRepository mergedAt author { __typename login } } } issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { totalCount nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } changes: timelineItems(itemTypes: [UNLABELED_EVENT, BLOCKED_BY_REMOVED_EVENT], last: 100) { totalCount nodes { __typename ... on UnlabeledEvent { createdAt actor { login } label { name } } ... on BlockedByRemovedEvent { createdAt actor { login } blockingIssue { number repository { nameWithOwner } } } } } blockedBy(first: 100) { totalCount nodes { number state repository { nameWithOwner } } } comments(last: 100) { nodes { author { login } body } } reopened: timelineItems(itemTypes: [REOPENED_EVENT], last: 100) { nodes { ... on ReopenedEvent { createdAt actor { login } } } } } } }";
 
 /// Runs `osti loop`.
 pub fn run(args: &LoopArgs) -> CmdResult {
@@ -1589,7 +1589,7 @@ fn reap_merged(
     ];
     let read: Vec<&str> = read.iter().map(String::as_str).collect();
     let found = answer(gh, &read, "the merged loop pull requests")
-        .and_then(|json| reap::merged(&json, &settings.agent));
+        .and_then(|json| reap::merged(&json, &settings.agent, &settings.owner));
     let found = match found {
         Ok(found) if found.is_empty() => return closed,
         Ok(found) => found,
@@ -1675,7 +1675,7 @@ fn trusted_plan(
     }
     let mut extra = ready::extra(&json, &settings.project)
         .map_err(|why| format!("could not read the issue's plan text: {why}"))?;
-    extra.merged = reap::merged_for(&json, &settings.agent, issue)
+    extra.merged = reap::merged_for(&json, &settings.agent, &settings.owner, issue)
         .map_err(|why| format!("could not read the issue's plan text: {why}"))?;
     let rules = Rules::of(settings);
     let failed = ready::check(&facts, &plan, &extra, &rules);

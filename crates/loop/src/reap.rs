@@ -1,12 +1,12 @@
 //! The issues whose loop pull request merged: docs/loop.md, "Ready". A
 //! loop pull request is one from `loop/N` in the same repository into
 //! main, opened by the agent. One counts only if it merged after the
-//! issue was last reopened, so the owner can reopen an issue for more work.
+//! owner last reopened the issue, so the owner can reopen it for more work.
 
 use serde_json::Value;
 
 /// One read for the merged loop pull requests and the open issues.
-pub const REAP_QUERY: &str = "query($owner: String!, $name: String!, $base: String!) { repository(owner: $owner, name: $name) { mergedLoop: pullRequests(states: MERGED, baseRefName: $base, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number url headRefName isCrossRepository mergedAt author { __typename login } } } openIssues: issues(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number labels(first: 100) { nodes { name } } reopened: timelineItems(itemTypes: [REOPENED_EVENT], last: 1) { nodes { ... on ReopenedEvent { createdAt } } } } } } }";
+pub const REAP_QUERY: &str = "query($owner: String!, $name: String!, $base: String!) { repository(owner: $owner, name: $name) { mergedLoop: pullRequests(states: MERGED, baseRefName: $base, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number url headRefName isCrossRepository mergedAt author { __typename login } } } openIssues: issues(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number labels(first: 100) { nodes { name } } reopened: timelineItems(itemTypes: [REOPENED_EVENT], last: 100) { nodes { ... on ReopenedEvent { createdAt actor { login } } } } } } } }";
 
 /// An open issue whose loop pull request merged, with its labels.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +44,7 @@ impl Merged {
 /// # Errors
 ///
 /// Text saying what GitHub's answer lacks.
-pub fn merged(json: &str, agent: &str) -> Result<Vec<Merged>, String> {
+pub fn merged(json: &str, agent: &str, owner: &str) -> Result<Vec<Merged>, String> {
     let all: Value = serde_json::from_str(json).map_err(|err| err.to_string())?;
     let mut open = Vec::new();
     for node in nodes(&all, "/data/repository/openIssues/nodes")? {
@@ -56,7 +56,7 @@ pub fn merged(json: &str, agent: &str) -> Result<Vec<Merged>, String> {
             .iter()
             .map(|label| text(label, "/name"))
             .collect::<Result<Vec<_>, _>>()?;
-        open.push((issue, labels, reopened(node)?));
+        open.push((issue, labels, reopened(node, owner)?));
     }
     let mut found: Vec<Merged> = Vec::new();
     for node in nodes(&all, "/data/repository/mergedLoop/nodes")? {
@@ -79,17 +79,17 @@ pub fn merged(json: &str, agent: &str) -> Result<Vec<Merged>, String> {
 }
 
 /// The merged loop pull requests by `agent` in the issue query's `merged`
-/// answer that merged after the issue was last reopened, as `#N`.
+/// answer that merged after the owner last reopened the issue, as `#N`.
 ///
 /// # Errors
 ///
 /// Text saying what GitHub's answer lacks.
-pub fn merged_for(json: &str, agent: &str, issue: u64) -> Result<Vec<String>, String> {
+pub fn merged_for(json: &str, agent: &str, owner: &str, issue: u64) -> Result<Vec<String>, String> {
     let all: Value = serde_json::from_str(json).map_err(|err| err.to_string())?;
     let issue_node = all
         .pointer("/data/repository/issue")
         .ok_or("GitHub's answer has no issue")?;
-    let reopened = reopened(issue_node)?;
+    let reopened = reopened(issue_node, owner)?;
     let mut prs = Vec::new();
     for node in nodes(&all, "/data/repository/merged/nodes")? {
         if let Some(pr) = loop_pr(node, agent)?
@@ -140,10 +140,18 @@ fn loop_pr(node: &Value, agent: &str) -> Result<Option<LoopPr>, String> {
     }
 }
 
-/// When the issue `node` was last reopened, if ever.
-fn reopened(node: &Value) -> Result<Option<String>, String> {
+/// When `owner` last reopened the issue `node`, if ever. A reopen by
+/// anyone else leaves a merged loop pull request counting.
+fn reopened(node: &Value, owner: &str) -> Result<Option<String>, String> {
     nodes(node, "/reopened/nodes")?
-        .last()
+        .iter()
+        .rev()
+        .find(|event| {
+            event
+                .pointer("/actor/login")
+                .and_then(Value::as_str)
+                .is_some_and(|by| by.eq_ignore_ascii_case(owner))
+        })
         .map(|event| stamp(event, "/createdAt"))
         .transpose()
 }
@@ -201,7 +209,10 @@ mod tests {
     fn reopens(at: &[&str]) -> String {
         let nodes: Vec<String> = at
             .iter()
-            .map(|at| format!(r#"{{"createdAt":"{at}"}}"#))
+            .map(|at| {
+                let (by, at) = at.split_once('@').unwrap_or(("Owner", at));
+                format!(r#"{{"createdAt":"{at}","actor":{{"login":"{by}"}}}}"#)
+            })
             .collect();
         format!(r#"{{"nodes":[{}]}}"#, nodes.join(","))
     }
@@ -236,7 +247,7 @@ mod tests {
         let json = format!(
             r#"{{"data":{{"repository":{{"mergedLoop":{{"nodes":[{prs}]}},"openIssues":{{"nodes":[{issues}]}}}}}}}}"#
         );
-        let found = merged(&json, "agent").unwrap();
+        let found = merged(&json, "agent", "owner").unwrap();
         assert_eq!(
             found,
             [Merged {
@@ -247,7 +258,7 @@ mod tests {
             }]
         );
         assert_eq!(found[0].carried(&["ready", "in-flight"]), ["Ready"]);
-        assert!(merged(r#"{"data":{"repository":{}}}"#, "agent").is_err());
+        assert!(merged(r#"{"data":{"repository":{}}}"#, "agent", "owner").is_err());
     }
 
     #[test]
@@ -265,14 +276,14 @@ mod tests {
         let json = format!(
             r#"{{"data":{{"repository":{{"mergedLoop":{{"nodes":[{prs}]}},"openIssues":{{"nodes":[{issues}]}}}}}}}}"#
         );
-        let found: Vec<u64> = merged(&json, "agent")
+        let found: Vec<u64> = merged(&json, "agent", "owner")
             .unwrap()
             .iter()
             .map(|m| m.issue)
             .collect();
         assert_eq!(found, [19]);
         let bad = json.replace("2026-11-27T10:00:00Z", "yesterday");
-        assert!(merged(&bad, "agent").is_err());
+        assert!(merged(&bad, "agent", "owner").is_err());
     }
 
     #[test]
@@ -286,17 +297,41 @@ mod tests {
                 reopens(reopened)
             )
         };
-        assert_eq!(merged_for(&answer(&[]), "agent", 7).unwrap(), ["#12"]);
         assert_eq!(
-            merged_for(&answer(&[]), "agent", 8).unwrap(),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            merged_for(&answer(&["2026-11-27T10:00:00Z"]), "agent", 7).unwrap(),
+            merged_for(&answer(&[]), "agent", "owner", 7).unwrap(),
             ["#12"]
         );
         assert_eq!(
-            merged_for(&answer(&["2026-11-29T10:00:00Z"]), "agent", 7).unwrap(),
+            merged_for(&answer(&[]), "agent", "owner", 8).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            merged_for(&answer(&["2026-11-27T10:00:00Z"]), "agent", "owner", 7).unwrap(),
+            ["#12"]
+        );
+        assert_eq!(
+            merged_for(&answer(&["2026-11-29T10:00:00Z"]), "agent", "owner", 7).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn only_the_owner_reopening_lifts_the_merged_rule() {
+        let answer = |reopened: &[&str]| {
+            format!(
+                r#"{{"data":{{"repository":{{"merged":{{"nodes":[{}]}},"issue":{{"reopened":{}}}}}}}}}"#,
+                pr(12, "loop/7", "agent", false),
+                reopens(reopened)
+            )
+        };
+        let late = ["agent@2026-11-29T10:00:00Z", "someone@2026-11-30T10:00:00Z"];
+        assert_eq!(
+            merged_for(&answer(&late), "agent", "owner", 7).unwrap(),
+            ["#12"]
+        );
+        let owner_then_other = ["2026-11-29T10:00:00Z", "someone@2026-11-30T10:00:00Z"];
+        assert_eq!(
+            merged_for(&answer(&owner_then_other), "agent", "owner", 7).unwrap(),
             Vec::<String>::new()
         );
     }
