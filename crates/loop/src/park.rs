@@ -190,7 +190,7 @@ fn no_commit_situation(branch: &str, uncommitted: bool) -> String {
 
 const DETAIL_CAP: usize = 4_000;
 
-fn quoted(text: &str) -> Option<String> {
+pub(crate) fn quoted(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
         return None;

@@ -31,7 +31,8 @@ use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId}
 use ostinato_loop::spend::spend_gate;
 use ostinato_loop::start::{
     AgentEnv, BriefInput, HANDOVER_FILE, SandboxValue, SessionCommand, Worktree, WorktreeError,
-    agent_env, builder_brief, builder_command, clear_handover, read_handover, sandbox_value,
+    agent_env, builder_brief, builder_command, clear_handover, missing_lines, read_handover,
+    sandbox_value, unfinished_question,
 };
 use ostinato_loop::trust::{self, Act, IssueFacts, Labelled};
 use ostinato_loop::watch::{HandOver, SessionState, SessionTimes, Verdict, decide};
@@ -309,7 +310,7 @@ fn builder(
                     sessions: &sessions,
                     priced: &priced,
                 };
-                return park_in.draft(&built, watch.interrupt);
+                return hand_over(park_in, &built, watch.interrupt);
             }
             Ok(_) => log.ended(
                 Outcome::Failed,
@@ -345,6 +346,43 @@ fn builder(
         ),
     };
     Err(said.into())
+}
+
+/// Opens the draft from a finished builder's note, unless the run was
+/// stopped or the note is unfinished.
+fn hand_over(park_in: &ParkIn<'_>, built: &Built<'_>, interrupt: &Interrupt) -> CmdResult {
+    if interrupt.raised() {
+        let why = "stopped before osti read the hand-over note";
+        let parked = (ParkCode::NoDraft, NOT_OPENED, why);
+        return park_in.stop_or_park(built, interrupt, Opened::Not, parked);
+    }
+    if let Some(said) = unfinished(park_in, built.note, built.sessions, built.priced) {
+        return Err(said.into());
+    }
+    park_in.draft(built, interrupt)
+}
+
+/// Parks with `no_draft` when the hand-over note lacks a line the builder's
+/// brief asks for, saying what it parked with.
+fn unfinished(
+    park_in: &ParkIn<'_>,
+    note: &str,
+    sessions: &[String],
+    priced: &BTreeMap<String, f64>,
+) -> Option<String> {
+    let missing = missing_lines(note);
+    if missing.is_empty() {
+        return None;
+    }
+    let asked = unfinished_question(&missing, note);
+    Some(park_in.park(
+        ParkCode::NoDraft,
+        Opened::Not,
+        Some((&asked, &asked)),
+        Some("the hand-over note is unfinished"),
+        sessions,
+        priced,
+    ))
 }
 
 fn stop_and_price(

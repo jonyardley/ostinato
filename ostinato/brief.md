@@ -4,7 +4,7 @@ Ostinato is a small Rust kit, the `osti` command, that records and runs unattend
 
 ## Checks
 
-Run `just pre-review` before you finish, and fix everything it finds. It runs formatting, clippy with warnings denied, the tests, the lint escape check, cargo deny, the secret scan, the `.jsonl` check and `osti project check --working-tree`. Run it again until it passes.
+Run `just pre-review` before you finish, and fix everything it finds. It runs formatting, clippy with warnings denied, the tests, the lint escape check, cargo deny, the secret scan, the `.jsonl` check and `osti project check --working-tree`. Run it again until it passes. The hand-over note's "Checks:" line gives the last lines it printed.
 
 ## Order of work
 
@@ -35,7 +35,7 @@ Edit only the files your plan's "Files" section names. If any of them belong to 
 
 ## Lessons
 
-Put what the next session should know on the hand-over note's "Lessons:" line. There is no lessons file; do not create one.
+Lessons go in one place only: the hand-over note's last line, starting "Lessons:". There is no lessons file; do not create one or write lessons anywhere else.
 
 ## Sensitive surfaces
 
