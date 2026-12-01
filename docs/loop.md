@@ -273,7 +273,9 @@ run by hand.
 
 `osti guard probe` does not read `OSTINATO_CLAUDE`. It runs `claude` from
 `PATH`, by hand and in the probe `osti loop` runs, so `claude` must be on
-the `PATH` of whoever runs osti.
+the `PATH` of whoever runs osti. Like `osti loop`, it acts as the agent
+with the first `gh` and `git` on `PATH`, which must be the programs
+themselves, not shims.
 
 Before `osti project check`, run `git fetch` in the project's main
 checkout. The check reads the local copy of origin/main and does not
@@ -368,10 +370,12 @@ example).
 
 ## Identity and the sandbox
 
-Sessions act on GitHub as the agent account, `ostinato-agent`, which can
-push branches, open draft pull requests and comment, but cannot merge: the
-project's ruleset on main refuses it. Sessions still hold the agent's
-token for now; the second part of #101 takes it away.
+The loop acts on GitHub as the agent account, `ostinato-agent`, which
+can push branches, open draft pull requests and comment, but cannot
+merge: the project's ruleset on main refuses it. Sessions hold no GitHub
+token at all (#101): they commit as the agent, and cannot reach GitHub's
+API, since its host is off the sandbox's list and WebFetch and WebSearch
+are denied.
 
 osti does its own GitHub work as the agent: the branch push, the draft,
 the checks read, the park comments and labels. It reads the agent's token
@@ -381,8 +385,9 @@ whole run and refused when the file starts with `#!`, so a script or
 shell shim in front of gh (a mise or asdf shim, for example) stops the
 run before anything starts; put the real program first on `PATH`. git is pinned
 the same way. Each gh call runs, with only the variables it needs, in a
-new folder osti makes in the system's temporary folder, which only osti
-can enter and which it removes after. The push runs git in another such
+new folder osti makes in `~/.local/state/ostinato-agent`, which only osti
+can enter, which every session's sandbox and file tools are denied
+reading, and which osti removes after. The push runs git in another such
 folder, from a new bare repository that borrows the main checkout's
 objects and reads none of its config, nor any global or system git
 config: https only, no proxy, no tags or submodules, no hooks, git's SSH
@@ -405,7 +410,8 @@ marker written at install, as docs/project-file.md, Read from main, says.
 Lane 1 (#60) made sandboxed sessions reach GitHub again on Claude Code
 2.1.328: `osti guard sandbox-settings` prints the `--settings` value the
 loop will start each session with, and `osti guard probe` checks that a
-session started with that value answers to the agent. The loop will run
+session started with that value holds no GitHub token and cannot reach
+GitHub's API, and that osti, as the agent, could push to the project. The loop will run
 the probe at the start of each run and stop if it fails. Before each
 session it will run `osti guard sandbox-settings`, and will not start the
 session on a non-zero exit, on empty output, or on output that is not one

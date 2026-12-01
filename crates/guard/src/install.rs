@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use crate::identity::{Agent, HOOK_TAIL, HOOK_TIMEOUT_SECS, shell_quote};
 use crate::json::{Json, entry};
-use crate::sandbox::{Checkout, add_sandbox, checkout, file_tool_deny_rules, git_edit_rules};
+use crate::sandbox::{
+    Checkout, WEB_TOOLS, add_sandbox, checkout, file_tool_deny_rules, git_edit_rules,
+};
 use crate::{GuardError, MARKER};
 
 /// What every guard hook command ends with, so a reinstall can find the
@@ -170,13 +172,17 @@ pub const PROTECTED: [&str; 3] = [LOCAL_SETTINGS, MARKER, PROJECT_SETTINGS];
 /// The deny rules the install writes: one `Edit` rule per [`PROTECTED`]
 /// file, so a session's own file tools cannot change them, then the
 /// sandbox's `Read` rules, so the file tools, which run outside the
-/// sandbox, cannot read the owner's credentials either. Claude Code checks
+/// sandbox, cannot read the owner's credentials either; then one for each
+/// of [`WEB_TOOLS`], which reach any host whatever the sandbox's host
+/// list says. Claude Code checks
 /// every built-in tool that edits a file, the Write tool included, against
 /// `Edit` rules; a `Write(path)` rule is accepted but never matches. A
 /// leading `/` anchors a rule in the local settings at the session's
 /// working folder, the worktree.
 pub fn deny_rules() -> impl Iterator<Item = String> {
-    edit_deny_rules().chain(file_tool_deny_rules())
+    edit_deny_rules()
+        .chain(file_tool_deny_rules())
+        .chain(WEB_TOOLS.iter().map(|tool| (*tool).to_owned()))
 }
 
 /// The `Edit` rules of [`deny_rules`], one per [`PROTECTED`] file.
@@ -410,6 +416,7 @@ mod tests {
             "Edit(/.claude/settings.json)".to_owned(),
         ];
         want.extend(file_tool_deny_rules());
+        want.extend(["WebFetch".to_owned(), "WebSearch".to_owned()]);
         want.extend(PLAIN_GIT_RULES.map(str::to_owned));
         assert_eq!(
             serde_json::to_value(&settings).unwrap(),
@@ -445,6 +452,7 @@ mod tests {
             deny_rules().collect::<Vec<_>>(),
             edit_deny_rules()
                 .chain(file_tool_deny_rules())
+                .chain(["WebFetch".to_owned(), "WebSearch".to_owned()])
                 .collect::<Vec<_>>()
         );
         assert_eq!(MARKER, ".claude/ostinato-session");
@@ -668,7 +676,6 @@ mod tests {
                 { "matcher": "resume", "hooks": [] }
             ] } })
         );
-        const { assert!(HOOK_TIMEOUT_SECS > crate::identity::CHECK_WAIT.as_secs()) };
         // With no agent account, a file with no SessionStart gains none.
         let mut bare = j(json!({ "hooks": {} }));
         set_identity_hook(&mut bare, None).unwrap();

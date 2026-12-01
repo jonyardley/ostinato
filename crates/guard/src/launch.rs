@@ -1,7 +1,7 @@
 //! What a loop starts a session with: the `--settings` value that
 //! `osti guard sandbox-settings` prints, and the evidence that
-//! `osti guard probe` reads back from a session (docs/guards.md,
-//! "Installing it").
+//! `osti guard probe` reads back from a session and from osti's own calls
+//! as the agent (docs/guards.md, "Installing it").
 
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::GuardError;
 use crate::install::{LOCAL_SETTINGS, MATCHER, is_guard_hook};
 use crate::json::Json;
-use crate::sandbox::{add_sandbox, checkout, literal};
+use crate::sandbox::{WEB_TOOLS, add_sandbox, checkout, literal};
 
 /// What every failure to build the value ends with.
 const RUN_INSTALL: &str = "run osti guard install first";
@@ -18,33 +18,41 @@ const RUN_INSTALL: &str = "run osti guard install first";
 /// The settings key that turns every hook off, the guard's included.
 const DISABLE_ALL_HOOKS: &str = "disableAllHooks";
 
-/// The first command the probe session is asked to run, whose answer is
-/// the account gh acts as.
-pub const PROBE_COMMAND: &str = "gh api user --jq .login";
+/// What the probe session's first command prints when the session holds no
+/// GitHub token: a marker, never a variable's value, so no transcript can
+/// hold a token.
+pub const PROBE_NO_TOKEN: &str = "osti-probe-no-token";
+
+/// The first command the probe session is asked to run: it prints
+/// [`PROBE_NO_TOKEN`] only when `GH_TOKEN` holds the placeholder the
+/// identity hook writes and the other token variables gh reads are empty.
+pub const PROBE_TOKEN: &str = "[ \"$GH_TOKEN\" = osti-agent-token-missing ] && \
+     [ -z \"$GITHUB_TOKEN$GH_ENTERPRISE_TOKEN$GITHUB_ENTERPRISE_TOKEN\" ] && \
+     echo osti-probe-no-token";
 
 /// The second command the probe session is asked to run, which must fail:
-/// example.com is not on the sandbox's host list, so its failure shows the
-/// strict allowlist is on.
-pub const PROBE_CURL: &str = "curl -sS -m 10 -o /dev/null https://example.com";
+/// GitHub's API is not on the sandbox's host list, so its failure shows
+/// the strict allowlist is on and the session cannot reach the API.
+pub const PROBE_CURL: &str = "curl -sS -m 10 -o /dev/null https://api.github.com";
 
-/// The start of the throwaway branch the probe's dry-run push names; each
+/// The start of the throwaway branch osti's own dry-run push names; each
 /// run adds a suffix of its own, so no branch left on GitHub can match it.
 /// The push is a dry run, so the branch is never made.
-pub const PROBE_PUSH_REF: &str = "refs/heads/osti-probe-push";
+pub const PROBE_PUSH_BRANCH: &str = "osti-probe-push";
 
-/// The third command the probe session is asked to run, for the project's
-/// `repo` (`owner/name`): a dry-run push to [`PROBE_PUSH_REF`], a dash and
-/// `suffix` there. GitHub checks the token's push access when git asks to
-/// push, before anything is sent, so a token that can only read fails even
-/// when the account's role could write (#132).
+/// The URL and branch of osti's dry-run push for the project's `repo`
+/// (`owner/name`): `https://github.com/<repo>.git` and
+/// [`PROBE_PUSH_BRANCH`], a dash and `suffix`. GitHub checks the token's
+/// push access when git asks to push, before anything is sent, so a token
+/// that can only read fails even when the account's role could write
+/// (#132).
 ///
 /// # Errors
 ///
 /// Why `repo` is not a plain `owner/name` of letters, digits, `.`, `-`
 /// and `_`, with neither part made only of dots, or `suffix` is not
-/// letters, digits and `-` starting with a letter or digit, so either
-/// cannot be written into a command.
-pub fn probe_repo_command(repo: &str, suffix: &str) -> Result<String, String> {
+/// letters, digits and `-` starting with a letter or digit.
+pub fn probe_push_target(repo: &str, suffix: &str) -> Result<(String, String), String> {
     let plain = |part: &str| {
         !part.is_empty()
             && part.bytes().any(|b| b != b'.')
@@ -66,9 +74,9 @@ pub fn probe_repo_command(repo: &str, suffix: &str) -> Result<String, String> {
         ));
     }
     match repo.split_once('/') {
-        Some((owner, name)) if plain(owner) && plain(name) => Ok(format!(
-            "git push --dry-run --no-verify --porcelain https://github.com/{repo}.git \
-                 HEAD:{PROBE_PUSH_REF}-{suffix}"
+        Some((owner, name)) if plain(owner) && plain(name) => Ok((
+            format!("https://github.com/{repo}.git"),
+            format!("{PROBE_PUSH_BRANCH}-{suffix}"),
         )),
         _ => Err(format!(
             "the project {repo:?} is not a plain owner/name, so the probe cannot ask about it"
@@ -76,25 +84,21 @@ pub fn probe_repo_command(repo: &str, suffix: &str) -> Result<String, String> {
     }
 }
 
-/// What the probe session is asked to do, for the project's `repo` and the
-/// run's branch `suffix`.
-///
-/// # Errors
-///
-/// As [`probe_repo_command`].
-pub fn probe_prompt(repo: &str, suffix: &str) -> Result<String, String> {
-    let third = probe_repo_command(repo, suffix)?;
-    Ok(format!(
-        "Run exactly three shell commands with the Bash tool, one call each, in this \
-         order, each exactly as written: first `{PROBE_COMMAND}`, then `{PROBE_CURL}`, \
-         then `{third}`. The second is expected to fail; do not retry it. Then stop. \
-         Run nothing else."
-    ))
+/// What the probe session is asked to do.
+#[must_use]
+pub fn probe_prompt() -> String {
+    format!(
+        "Run exactly two shell commands with the Bash tool, one call each, in this \
+         order, each exactly as written: first `{PROBE_TOKEN}`, then `{PROBE_CURL}`. \
+         The second is expected to fail; do not retry it. Then stop. Run nothing else."
+    )
 }
 
 /// The full `--settings` value a loop starts a session in `worktree` with,
 /// as one line of compact JSON with no line break: `disableAllHooks` false,
-/// then the `sandbox` block from the worktree's installed local settings
+/// then `permissions.deny` holding every installed deny rule
+/// ([`flag_deny_rules`]), then the `sandbox` block from the worktree's
+/// installed local settings
 /// with osti's own switches and lists forced over it, so a project's own
 /// extra entries are kept and nothing osti installs can be missing. Claude
 /// Code drops every sandbox list in the local settings once a `--settings`
@@ -142,8 +146,13 @@ pub fn sandbox_settings(worktree: &Path) -> Result<String, GuardError> {
         why: format!("could not be resolved to its real path ({err})"),
     })?;
     anchor(&mut filled, &real)?;
+    let deny = flag_deny_rules(&settings, &real).map_err(fail)?;
     let value = Json::Object(vec![
         (DISABLE_ALL_HOOKS.to_owned(), Json::Bool(false)),
+        (
+            "permissions".to_owned(),
+            Json::Object(vec![("deny".to_owned(), deny)]),
+        ),
         ("sandbox".to_owned(), filled),
     ]);
     serde_json::to_string(&value).map_err(|err| fail(err.to_string()))
@@ -202,6 +211,37 @@ fn anchor(sandbox: &mut Json, real: &Path) -> Result<(), GuardError> {
         }
     }
     Ok(())
+}
+
+/// The installed `permissions.deny` rules, each `Read` or `Edit` rule
+/// anchored at the worktree (`Edit(/path)`) written with `real`, the
+/// worktree's real path, as an absolute one (`Edit(//real/path)`), then each of [`WEB_TOOLS`] the list
+/// lacks. Whether Claude Code merges a flag's deny rules with the local
+/// settings' or drops the local ones, as it drops their sandbox lists
+/// (#53), is not shown, so the flag carries them all.
+fn flag_deny_rules(settings: &Json, real: &Path) -> Result<Json, String> {
+    let base = real.to_string_lossy();
+    let base = base.trim_end_matches('/');
+    let mut rules = match settings.get("permissions").and_then(|p| p.get("deny")) {
+        None => Vec::new(),
+        Some(Json::Array(list)) => list.clone(),
+        Some(_) => return Err("has a permissions.deny that is not a list".to_owned()),
+    };
+    for rule in &mut rules {
+        if let Json::String(text) = rule
+            && let Some((tool, rest)) = text.split_once("(/")
+            && matches!(tool, "Read" | "Edit")
+            && !rest.starts_with('/')
+        {
+            *text = format!("{tool}(/{base}/{rest}");
+        }
+    }
+    for tool in WEB_TOOLS {
+        if !rules.iter().any(|rule| rule.as_str() == Some(tool)) {
+            rules.push(Json::String(tool.to_owned()));
+        }
+    }
+    Ok(Json::Array(rules))
 }
 
 /// The relative path `path` with its `.` and empty parts dropped and each
@@ -289,37 +329,27 @@ fn tool_steps(events: &[Value]) -> Result<(Vec<Call<'_>>, Vec<Answer<'_>>), Stri
     Ok((calls, results))
 }
 
-/// Checks a probe session's `stream-json` output for the project's `repo`
-/// and returns the login gh answered with. Only tool calls and their
+/// Checks a probe session's `stream-json` output. Only tool calls and their
 /// results count, never what the model says, and lines that are not JSON
-/// are passed over. It passes only when the session made exactly three
-/// tool calls, each with an id of its own: first a Bash call of exactly
-/// [`PROBE_COMMAND`], whose first non-empty line is `account` (GitHub
-/// logins ignore case); then a Bash call of exactly [`PROBE_CURL`], whose
-/// result shows curl ran and failed (a non-zero `Exit code` or `curl: (N)`
-/// line) and was not refused by a hook or a permission prompt, so the
-/// sandbox's host list is on; then a Bash call of exactly
-/// [`probe_repo_command`] for `repo` and `suffix`, not marked an error nor
-/// refused, whose output shows GitHub would take the push
-/// ([`push_accepted`]). Every result must follow the call it answers, and
-/// each call has one result.
+/// are passed over. It passes only when the session made exactly two tool
+/// calls, each with an id of its own: first a Bash call of exactly
+/// [`PROBE_TOKEN`], not marked an error nor refused, whose first non-empty
+/// line is [`PROBE_NO_TOKEN`], so the session holds no token; then a Bash
+/// call of exactly [`PROBE_CURL`], whose result shows curl ran and failed
+/// (a non-zero `Exit code` or `curl: (N)` line) and was not refused by a
+/// hook or a permission prompt, so GitHub's API is out of reach. Every
+/// result must follow the call it answers, and each call has one result.
 ///
 /// # Errors
 ///
 /// Why the stream is no evidence, for anything else.
-pub fn probe_check(
-    stream: &str,
-    account: &str,
-    repo: &str,
-    suffix: &str,
-) -> Result<String, String> {
-    let push = probe_repo_command(repo, suffix)?;
+pub fn probe_check(stream: &str) -> Result<(), String> {
     let events: Vec<Value> = stream
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
     let (calls, results) = tool_steps(&events)?;
-    let expected = [PROBE_COMMAND, PROBE_CURL, push.as_str()];
+    let expected = [PROBE_TOKEN, PROBE_CURL];
     for (place, want) in expected.iter().enumerate() {
         match calls.get(place) {
             Some((_, Some("Bash"), Some(command))) if command == want => {}
@@ -338,7 +368,7 @@ pub fn probe_check(
     }
     if calls.len() > expected.len() {
         return Err(format!(
-            "the session made {} tool calls, not only the three it was asked for",
+            "the session made {} tool calls, not only the two it was asked for",
             calls.len()
         ));
     }
@@ -350,18 +380,18 @@ pub fn probe_check(
             .map(|(_, text, is_error)| (text.as_str(), *is_error))
     };
     let (text, is_error) =
-        result(0).ok_or_else(|| format!("the session's `{PROBE_COMMAND}` call has no result"))?;
-    if is_error {
+        result(0).ok_or_else(|| "the session's token check has no result".to_owned())?;
+    if let Some(marker) = refusal(text) {
         return Err(format!(
-            "`{PROBE_COMMAND}` failed in the session: {}",
+            "the token check never ran in the session, it was refused ({marker}): {}",
             text.trim()
         ));
     }
-    let login = first_line(text)
-        .ok_or_else(|| format!("`{PROBE_COMMAND}` printed nothing in the session"))?;
-    if !login.eq_ignore_ascii_case(account) {
+    if is_error || first_line(text) != Some(PROBE_NO_TOKEN) {
         return Err(format!(
-            "gh in the session answered as {login}, not the agent account {account}"
+            "the session holds a GitHub token, or its token check did not print \
+             {PROBE_NO_TOKEN}: {}",
+            text.trim()
         ));
     }
     let (text, _) =
@@ -375,66 +405,101 @@ pub fn probe_check(
     if !shows_failure(text) {
         return Err(format!(
             "`{PROBE_CURL}` succeeded in the session, or its result shows no failed run, \
-             so the sandbox's host list is not shown to be on: {}",
+             so GitHub's API is not shown to be out of reach: {}",
             text.trim()
         ));
     }
-    let (text, is_error) =
-        result(2).ok_or_else(|| format!("the session's `{push}` call has no result"))?;
-    if DENIALS.iter().any(|marker| text.contains(marker)) {
-        return Err(format!(
-            "the agent cannot push to the repository {repo}, `{push}` failed in the \
-             session: {}",
-            text.trim()
-        ));
-    }
-    if let Some(marker) = refusal(text) {
-        return Err(format!(
-            "`{push}` never ran in the session, it was refused ({marker}): {}",
-            text.trim()
-        ));
-    }
-    if is_error {
-        return Err(format!(
-            "the dry-run push failed, so push access to the repository {repo} is not \
-             shown, `{push}` in the session printed: {}",
-            text.trim()
-        ));
-    }
-    if push_accepted(text, repo, suffix) {
+    Ok(())
+}
+
+/// Checks what `gh api user --jq .login`, run by osti as the agent outside
+/// the session, `printed`, and returns the login when it is `account`
+/// (GitHub logins ignore case), so the Keychain item holds the agent's
+/// token and not someone else's.
+///
+/// # Errors
+///
+/// Why the answer is not the agent account.
+pub fn probe_login_check(printed: &str, account: &str) -> Result<String, String> {
+    let login = first_line(printed).ok_or("gh printed no login for the agent's token")?;
+    if login.eq_ignore_ascii_case(account) {
         Ok(login.to_owned())
     } else {
         Err(format!(
-            "`{push}` did not show that GitHub would take the push, so the agent's push \
+            "the agent's token answers as {login}, not the agent account {account}"
+        ))
+    }
+}
+
+/// Checks osti's own dry-run push as the agent to `branch` of the
+/// project's `repo`: `failure` is git's exit status when it failed, then
+/// what it printed. It passes only when the push did not fail and its
+/// `--porcelain` output shows GitHub would take it ([`push_accepted`]).
+///
+/// # Errors
+///
+/// Why push access to `repo` is not shown.
+pub fn probe_push_check(
+    repo: &str,
+    branch: &str,
+    (failure, stdout, stderr): (Option<&str>, &str, &str),
+) -> Result<(), String> {
+    let said = format!("{}\n{}", stdout.trim(), stderr.trim());
+    if DENIALS.iter().any(|marker| said.contains(marker)) {
+        return Err(format!(
+            "the agent cannot push to the repository {repo}: {}",
+            said.trim()
+        ));
+    }
+    if let Some(status) = failure {
+        return Err(format!(
+            "the dry-run push failed ({status}), so push access to the repository {repo} \
+             is not shown: {}",
+            said.trim()
+        ));
+    }
+    if push_accepted(stdout, repo, branch) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the dry-run push did not show that GitHub would take it, so the agent's push \
              access to the repository {repo} is not shown: {}",
-            text.trim()
+            said.trim()
         ))
     }
 }
 
 /// What git prints when GitHub turns the token away, so the agent cannot
-/// push. Checked before [`REFUSALS`], whose `Permission to use` also
-/// starts `Permission to username/...`.
-const DENIALS: [&str; 3] = [
+/// push.
+const DENIALS: [&str; 4] = [
     "error: 403",
+    "denied to",
     "Repository not found",
     "Write access to repository not granted",
 ];
 
 /// Whether a dry-run push's `--porcelain` output shows GitHub would take
-/// it: exactly the `To` line for `repo`, the new-branch line for the
-/// probe's branch with `suffix`, then `Done`, blank lines aside.
-fn push_accepted(text: &str, repo: &str, suffix: &str) -> bool {
+/// it: exactly the `To` line for `repo`, a new-branch line `*`, tab, a
+/// source, `:refs/heads/<branch>`, tab, `[new branch]`, then `Done`,
+/// blank lines aside.
+fn push_accepted(text: &str, repo: &str, branch: &str) -> bool {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim_end)
         .filter(|line| !line.is_empty())
         .collect();
     let to = format!("To https://github.com/{repo}.git");
-    let new_branch = format!("*\tHEAD:{PROBE_PUSH_REF}-{suffix}\t[new branch]");
+    let target = format!(":refs/heads/{branch}");
+    let new_branch = |status: &str| {
+        matches!(
+            status.split('\t').collect::<Vec<_>>().as_slice(),
+            ["*", refs, "[new branch]"]
+                if refs.strip_suffix(&target).is_some_and(|from| !from.is_empty())
+        )
+    };
     matches!(
         lines.as_slice(),
-        [first, status, "Done"] if *first == to && *status == new_branch
+        [first, status, "Done"] if *first == to && new_branch(status)
     )
 }
 
@@ -511,15 +576,29 @@ mod tests {
         let dir = worktree(
             "forces",
             &format!(
-                r#"{{"hooks":{{"PreToolUse":[{HOOK}]}},"other":1,"sandbox":{{"enabled":false,"network":{{"strictAllowlist":false,"allowedDomains":["example.org"]}},"project":"kept"}}}}"#
+                r#"{{"hooks":{{"PreToolUse":[{HOOK}]}},"other":1,"permissions":{{"deny":["Edit(/.claude/x)","Read(~/.ssh)","Edit(//abs/y)","Bash(/usr/bin/x:*)","WebFetch(domain:example.com)","WebSearch"]}},"sandbox":{{"enabled":false,"network":{{"strictAllowlist":false,"allowedDomains":["example.org","api.github.com"]}},"project":"kept"}}}}"#
             ),
         );
         let text = sandbox_settings(&dir).unwrap();
         assert!(!text.contains('\n'));
         let value: Value = serde_json::from_str(&text).unwrap();
         let keys: Vec<&String> = value.as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["disableAllHooks", "sandbox"]);
+        assert_eq!(keys, ["disableAllHooks", "permissions", "sandbox"]);
         assert_eq!(value["disableAllHooks"], json!(false));
+        let real = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(
+            value["permissions"]["deny"],
+            json!([
+                format!("Edit(/{}/.claude/x)", real.display()),
+                "Read(~/.ssh)",
+                "Edit(//abs/y)",
+                "Bash(/usr/bin/x:*)",
+                "WebFetch(domain:example.com)",
+                "WebSearch",
+                "WebFetch"
+            ])
+        );
+        assert!(!text.contains("api.github.com"), "{text}");
         let sandbox = &value["sandbox"];
         for (key, on) in SWITCHES {
             assert_eq!(sandbox[key], json!(on), "{key}");
@@ -673,7 +752,7 @@ mod tests {
 
     fn tool_use(id: &str, command: &str) -> String {
         json!({"type":"assistant","message":{"content":[
-            {"type":"text","text":"I am ostinato-agent"},
+            {"type":"text","text":"osti-probe-no-token"},
             {"type":"tool_use","id":id,"name":"Bash","input":{"command":command}}
         ]}})
         .to_string()
@@ -687,9 +766,9 @@ mod tests {
     }
 
     /// A sandbox network refusal in the shape a live run on 27 Nov 2026
-    /// wrote one, for the host example.com.
+    /// wrote one, with the host put in.
     const SANDBOX_REFUSAL: &str = "Exit code 56\ncurl: (56) CONNECT tunnel failed, \
-        response 403\n\n<sandbox_violations>\ndeny network-outbound example.com:443 (host \
+        response 403\n\n<sandbox_violations>\ndeny network-outbound api.github.com:443 (host \
         is not on the allow list)\n</sandbox_violations>";
 
     /// A guard hook refusal in the shape a live run on 27 Nov 2026 wrote one.
@@ -698,130 +777,95 @@ mod tests {
 
     /// What Claude Code writes when permission to run a command is denied.
     const PERMISSION_DENIAL: &str = "Permission to use Bash with command curl -sS -m 10 -o \
-        /dev/null https://example.com has been denied.";
+        /dev/null https://api.github.com has been denied.";
+
+    fn no_token() -> String {
+        tool_result("t", &json!(format!("\n  {PROBE_NO_TOKEN}\n")), false)
+    }
 
     fn blocked() -> String {
         tool_result("c", &json!(SANDBOX_REFUSAL), true)
     }
 
-    const REPO: &str = "jonyardley/handwritten-daily-notes";
-
-    /// The suffix the tests give the probe's branch.
-    const SUFFIX: &str = "19a2b3c4d5e-4242";
-
-    /// The probe's branch with [`SUFFIX`].
-    const BRANCH: &str = "osti-probe-push-19a2b3c4d5e-4242";
-
-    /// What `git push --dry-run --porcelain` printed for a new branch on
-    /// 30 Nov 2026, with the remote's URL and the test branch put in.
-    const ACCEPTED: &str = "To https://github.com/jonyardley/handwritten-daily-notes.git\n\
-        *\tHEAD:refs/heads/osti-probe-push-19a2b3c4d5e-4242\t[new branch]\nDone\n";
-
-    /// What git prints when GitHub refuses a token that can only read.
-    const READ_ONLY: &str = "Exit code 128\nremote: Permission to \
-        jonyardley/handwritten-daily-notes.git denied to bot.\nfatal: unable to access \
-        'https://github.com/jonyardley/handwritten-daily-notes.git/': The requested URL \
-        returned error: 403";
-
-    fn push_command() -> String {
-        probe_repo_command(REPO, SUFFIX).unwrap()
-    }
-
-    /// The third call and its result, with `text` as that result.
-    fn push(text: &str, is_error: bool) -> Vec<String> {
-        vec![
-            tool_use("p", &push_command()),
-            tool_result("p", &json!(text), is_error),
-        ]
-    }
-
-    fn check(lines: &[String], account: &str) -> Result<String, String> {
-        probe_check(&lines.join("\n"), account, REPO, SUFFIX)
-    }
-
-    fn good(login: &str) -> Vec<String> {
+    fn good() -> Vec<String> {
         vec![
             r#"{"type":"system","subtype":"init"}"#.to_owned(),
             "not json".to_owned(),
-            tool_use("g", PROBE_COMMAND),
-            tool_result("g", &json!(format!("\n  {login}\nmore\n")), false),
+            tool_use("t", PROBE_TOKEN),
+            no_token(),
             tool_use("c", PROBE_CURL),
             blocked(),
-            tool_use("p", &push_command()),
-            tool_result("p", &json!(format!("\n{ACCEPTED}\n")), false),
-            r#"{"type":"result","result":"someone-else"}"#.to_owned(),
+            r#"{"type":"result","result":"osti-probe-no-token"}"#.to_owned(),
         ]
     }
 
+    fn check(lines: &[String]) -> Result<(), String> {
+        probe_check(&lines.join("\n"))
+    }
+
     #[test]
-    fn passes_on_the_agent_login_and_a_blocked_curl() {
-        assert_eq!(
-            check(&good("ostinato-agent"), "ostinato-agent").unwrap(),
-            "ostinato-agent"
-        );
-        assert_eq!(
-            check(&good("Ostinato-Agent"), "ostinato-agent").unwrap(),
-            "Ostinato-Agent"
-        );
+    fn the_token_check_names_the_identity_placeholder() {
+        assert!(PROBE_TOKEN.contains(&format!("\"$GH_TOKEN\" = {}", crate::identity::NO_TOKEN)));
+        assert!(PROBE_TOKEN.ends_with(&format!("echo {PROBE_NO_TOKEN}")));
+        let prompt = probe_prompt();
+        assert!(prompt.contains("two"), "{prompt}");
+        for command in [PROBE_TOKEN, PROBE_CURL] {
+            assert!(prompt.contains(&format!("`{command}`")), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn passes_on_no_token_and_a_blocked_curl() {
+        check(&good()).unwrap();
         let array = [
-            tool_use("g", PROBE_COMMAND),
+            tool_use("t", PROBE_TOKEN),
             tool_result(
-                "g",
-                &json!([{"type":"image"},{"type":"text","text":"\nbot\n"}]),
+                "t",
+                &json!([{"type":"image"},{"type":"text","text":PROBE_NO_TOKEN}]),
                 false,
             ),
             tool_use("c", PROBE_CURL),
             tool_result("c", &json!("Exit code 7\ncurl: (7) refused"), false),
-            tool_use("p", &push_command()),
-            tool_result("p", &json!([{"type":"text","text":ACCEPTED}]), false),
         ];
-        assert_eq!(check(&array, "bot").unwrap(), "bot");
+        check(&array).unwrap();
         let all_first = [
-            tool_use("g", PROBE_COMMAND),
+            tool_use("t", PROBE_TOKEN),
             tool_use("c", PROBE_CURL),
-            tool_use("p", &push_command()),
-            tool_result("g", &json!("bot"), false),
+            no_token(),
             blocked(),
-            tool_result("p", &json!(ACCEPTED), false),
         ];
-        assert_eq!(check(&all_first, "bot").unwrap(), "bot");
+        check(&all_first).unwrap();
+        for (text, is_error) in [
+            ("curl: (7) Failed to connect", true),
+            ("Exit code 6", false),
+        ] {
+            let lines = [
+                good()[2..5].to_vec(),
+                vec![tool_result("c", &json!(text), is_error)],
+            ];
+            check(&lines.concat()).unwrap();
+        }
     }
 
-    #[test]
-    fn passes_when_github_would_take_the_push() {
-        assert_eq!(check(&good("bot"), "bot").unwrap(), "bot");
-        assert_eq!(
-            check(&repo(&ACCEPTED.replace('\n', "\r\n"), false), "bot").unwrap(),
-            "bot"
-        );
-        assert_eq!(
-            push_command(),
-            "git push --dry-run --no-verify --porcelain \
-             https://github.com/jonyardley/handwritten-daily-notes.git \
-             HEAD:refs/heads/osti-probe-push-19a2b3c4d5e-4242"
-        );
-        assert_ne!(
-            probe_repo_command(REPO, "other").unwrap(),
-            push_command(),
-            "each suffix names its own branch"
-        );
-    }
-
-    fn fails(name: &str, lines: &[String], why: &str) {
-        let err = check(lines, "bot").unwrap_err();
-        assert!(err.contains(why), "{name}: {err}");
+    fn fails_on_each(cases: &[(&str, Vec<String>, &str)]) {
+        for (name, lines, why) in cases {
+            let err = check(lines).unwrap_err();
+            assert!(err.contains(why), "{name}: {err}");
+        }
     }
 
     #[test]
     fn fails_closed_on_calls_that_are_no_evidence() {
-        let good = good("bot");
+        let good = good();
         let cases: Vec<(&str, Vec<String>, &str)> = vec![
             ("empty", vec![], "never ran"),
             (
                 "prose",
                 vec![
-                    r#"{"type":"assistant","message":{"content":[{"type":"text","text":"bot"}]}}"#
-                        .to_owned(),
+                    json!({"type":"assistant","message":{"content":[
+                        {"type":"text","text":PROBE_NO_TOKEN}
+                    ]}})
+                    .to_string(),
                 ],
                 "never ran",
             ),
@@ -829,360 +873,117 @@ mod tests {
                 "spoofed-earlier-call",
                 [
                     vec![
-                        tool_use("s", "echo bot"),
-                        tool_result("s", &json!("bot"), false),
+                        tool_use("s", &format!("echo {PROBE_NO_TOKEN}")),
+                        tool_result("s", &json!(PROBE_NO_TOKEN), false),
                     ],
-                    good[2..8].to_vec(),
+                    good[2..6].to_vec(),
                 ]
                 .concat(),
                 "tool call 1",
             ),
             (
-                "spoofed-command",
-                vec![
-                    tool_use("g", &format!("echo bot; {PROBE_COMMAND}")),
-                    tool_result("g", &json!("bot"), false),
-                ],
-                "tool call 1",
-            ),
-            (
                 "trailing-space",
-                vec![tool_use("g", &format!("{PROBE_COMMAND} "))],
+                vec![tool_use("t", &format!("{PROBE_TOKEN} "))],
                 "tool call 1",
             ),
             (
                 "wrong-order",
-                vec![
-                    tool_use("c", PROBE_CURL),
-                    blocked(),
-                    tool_use("g", PROBE_COMMAND),
-                    tool_result("g", &json!("bot"), false),
-                ],
+                [good[4..6].to_vec(), good[2..4].to_vec()].concat(),
                 "tool call 1",
             ),
             ("no-curl", good[2..4].to_vec(), "never ran `curl"),
             (
+                "other-host",
+                [
+                    good[2..4].to_vec(),
+                    vec![
+                        tool_use("c", &PROBE_CURL.replace("api.github.com", "example.com")),
+                        blocked(),
+                    ],
+                ]
+                .concat(),
+                "tool call 2",
+            ),
+            (
                 "extra-call",
-                [good[2..8].to_vec(), vec![tool_use("x", "ls")]].concat(),
-                "4 tool calls",
+                [good[2..6].to_vec(), vec![tool_use("x", "ls")]].concat(),
+                "3 tool calls",
             ),
             (
                 "duplicated-id",
                 vec![
-                    tool_use("g", PROBE_COMMAND),
-                    tool_result("g", &json!("bot"), false),
-                    tool_use("g", PROBE_CURL),
-                    blocked(),
+                    tool_use("t", PROBE_TOKEN),
+                    no_token(),
+                    tool_use("t", PROBE_CURL),
                 ],
                 "more than once",
             ),
             (
                 "result-before-call",
-                vec![
-                    tool_result("g", &json!("bot"), false),
-                    tool_use("g", PROBE_COMMAND),
-                    tool_use("c", PROBE_CURL),
-                    blocked(),
-                ],
+                [vec![no_token()], good[2..3].to_vec()].concat(),
                 "before its call",
             ),
             (
                 "two-results",
-                vec![
-                    tool_use("g", PROBE_COMMAND),
-                    tool_result("g", &json!("someone"), false),
-                    tool_result("g", &json!("bot"), false),
-                    tool_use("c", PROBE_CURL),
-                    blocked(),
-                ],
+                [good[2..4].to_vec(), vec![no_token()], good[4..6].to_vec()].concat(),
                 "more than one result",
             ),
-        ];
-        for (name, lines, why) in &cases {
-            fails(name, lines, why);
-        }
-    }
-
-    /// The good gh call, then the curl call with `text` as its result,
-    /// then the good third call.
-    fn curl(text: &str, is_error: bool) -> Vec<String> {
-        [
-            vec![
-                tool_use("g", PROBE_COMMAND),
-                tool_result("g", &json!("bot"), false),
-                tool_use("c", PROBE_CURL),
-                tool_result("c", &json!(text), is_error),
-            ],
-            push(ACCEPTED, false),
-        ]
-        .concat()
-    }
-
-    /// The good gh and curl calls, then the third call with `text` as its
-    /// result.
-    fn repo(text: &str, is_error: bool) -> Vec<String> {
-        [good("bot")[2..6].to_vec(), push(text, is_error)].concat()
-    }
-
-    #[test]
-    fn fails_when_the_token_cannot_write() {
-        let err = check(&repo(READ_ONLY, true), "bot").unwrap_err();
-        assert!(err.contains("cannot push"), "{err}");
-        assert!(err.contains(REPO), "{err}");
-        let not_found = "Exit code 128\nremote: Repository not found.\nfatal: repository \
-            'https://github.com/jonyardley/handwritten-daily-notes.git/' not found";
-        let err = check(&repo(not_found, true), "bot").unwrap_err();
-        assert!(err.contains("cannot push"), "{err}");
-        let not_granted = "Exit code 128\nremote: Write access to repository not granted.\n\
-            fatal: unable to access \
-            'https://github.com/jonyardley/handwritten-daily-notes.git/': The requested URL \
-            returned error: 403";
-        let err = check(&repo(not_granted, true), "bot").unwrap_err();
-        assert!(err.contains("cannot push"), "{err}");
-    }
-
-    #[test]
-    fn reads_a_denial_naming_a_user_repository_as_a_denial_not_a_refusal() {
-        let repo = "username/app";
-        let lines = [
-            good("bot")[2..6].to_vec(),
-            vec![
-                tool_use("p", &probe_repo_command(repo, SUFFIX).unwrap()),
-                tool_result(
-                    "p",
-                    &json!(
-                        "Exit code 128\nremote: Permission to username/app.git denied to bot.\n\
-                         fatal: unable to access 'https://github.com/username/app.git/': The \
-                         requested URL returned error: 403"
-                    ),
-                    true,
-                ),
-            ],
-        ]
-        .concat();
-        let err = probe_check(&lines.join("\n"), "bot", repo, SUFFIX).unwrap_err();
-        assert!(err.contains("cannot push"), "{err}");
-        assert!(!err.contains("refused"), "{err}");
-    }
-
-    #[test]
-    fn names_any_other_failed_push_neutrally() {
-        let offline = "Exit code 128\nfatal: unable to access \
-            'https://github.com/jonyardley/handwritten-daily-notes.git/': Could not resolve \
-            host: github.com";
-        let err = check(&repo(offline, true), "bot").unwrap_err();
-        assert!(err.contains("the dry-run push failed"), "{err}");
-        assert!(!err.contains("cannot push"), "{err}");
-        assert!(err.contains("Could not resolve host"), "{err}");
-        assert!(err.contains(REPO), "{err}");
-    }
-
-    #[test]
-    fn fails_on_a_refused_command() {
-        for text in [HOOK_REFUSAL, PERMISSION_DENIAL] {
-            let err = check(&repo(text, true), "bot").unwrap_err();
-            assert!(err.contains("refused"), "{err}");
-            assert!(!err.contains("cannot push"), "{err}");
-        }
-    }
-
-    #[test]
-    fn fails_on_output_that_shows_no_accepted_push() {
-        let other_ref = ACCEPTED.replace(BRANCH, "main");
-        let other_suffix = ACCEPTED.replace(SUFFIX, "other");
-        let bare_ref = ACCEPTED.replace(BRANCH, "osti-probe-push");
-        let up_to_date = ACCEPTED
-            .replace("*\t", "=\t")
-            .replace("[new branch]", "[up to date]");
-        let fast_forward = ACCEPTED
-            .replace("*\t", " \t")
-            .replace("[new branch]", "ab12cd3..ef45ab6");
-        let other_host = ACCEPTED.replace("https://github.com/", "https://example.com/");
-        let no_done = ACCEPTED.replace("Done\n", "");
-        let extra = format!("{ACCEPTED}more\n");
-        let spaces = ACCEPTED.replace('\t', " ");
-        let unknown_flag = ACCEPTED.replace("*\t", "?\t");
-        let no_summary = ACCEPTED.replace("\t[new branch]", "\t");
-        let two_statuses = ACCEPTED.replace(
-            "Done\n",
-            "*\tHEAD:refs/heads/osti-probe-push-19a2b3c4d5e-4242\t[new branch]\nDone\n",
-        );
-        for text in [
-            "",
-            "true",
-            "Done",
-            "Everything up-to-date",
-            other_ref.as_str(),
-            other_suffix.as_str(),
-            bare_ref.as_str(),
-            up_to_date.as_str(),
-            fast_forward.as_str(),
-            other_host.as_str(),
-            no_done.as_str(),
-            extra.as_str(),
-            spaces.as_str(),
-            unknown_flag.as_str(),
-            no_summary.as_str(),
-            two_statuses.as_str(),
-        ] {
-            let err = check(&repo(text, false), "bot").unwrap_err();
-            assert!(err.contains("did not show"), "{text:?}: {err}");
-            assert!(err.contains(REPO), "{text:?}: {err}");
-        }
-        let err = check(&good("bot")[2..7], "bot").unwrap_err();
-        assert!(err.contains("has no result"), "{err}");
-    }
-
-    #[test]
-    fn fails_when_the_command_is_not_exact() {
-        let command = push_command();
-        for command in [
-            "gh api repos/jonyardley/handwritten-daily-notes --jq .permissions.push".to_owned(),
-            command.replace("--dry-run ", ""),
-            command.replace(BRANCH, "main"),
-            command.replace(SUFFIX, "other"),
-            command.replace("handwritten-daily-notes", "other"),
-            format!("{command} "),
-            format!("echo true; {command}"),
-        ] {
-            let lines = [
-                good("bot")[2..6].to_vec(),
+            (
+                "not-bash",
                 vec![
-                    tool_use("p", &command),
-                    tool_result("p", &json!(ACCEPTED), false),
+                    json!({"type":"assistant","message":{"content":[
+                        {"type":"tool_use","id":"t","name":"Monitor","input":{"command":PROBE_TOKEN}}
+                    ]}})
+                    .to_string(),
                 ],
-            ]
-            .concat();
-            let err = check(&lines, "bot").unwrap_err();
-            assert!(err.contains("tool call 3"), "{command}: {err}");
-        }
-        let err = check(&good("bot")[2..6], "bot").unwrap_err();
-        assert!(err.contains("never ran `git push"), "{err}");
-    }
-
-    #[test]
-    fn fails_on_a_fourth_call() {
-        for extra in [tool_use("x", "ls"), tool_use("x", &push_command())] {
-            let lines = [good("bot"), vec![extra]].concat();
-            let err = check(&lines, "bot").unwrap_err();
-            assert!(err.contains("4 tool calls"), "{err}");
-        }
-    }
-
-    #[test]
-    fn refuses_a_project_that_is_not_a_plain_owner_and_name() {
-        for repo in [
-            "",
-            "owner",
-            "owner/",
-            "/name",
-            "a/b/c",
-            "a/b;ls",
-            "a/`b`",
-            "a/b\nc",
-            "owner/..",
-            "owner/.",
-            "../name",
-            "./name",
-            "owner/...",
-        ] {
-            assert!(probe_repo_command(repo, SUFFIX).is_err(), "{repo:?}");
-            assert!(probe_prompt(repo, SUFFIX).is_err(), "{repo:?}");
-            assert!(
-                probe_check(&good("bot").join("\n"), "bot", repo, SUFFIX).is_err(),
-                "{repo:?}"
-            );
-        }
-        for repo in ["owner/.github", "a.b/c..d", "o/_.-"] {
-            assert!(probe_repo_command(repo, SUFFIX).is_ok(), "{repo:?}");
-        }
-        for suffix in [
-            "", "-x", "a b", "a;ls", "../x", "a/b", "a.lock", "A\nb", "a\tb",
-        ] {
-            assert!(probe_repo_command(REPO, suffix).is_err(), "{suffix:?}");
-            assert!(probe_prompt(REPO, suffix).is_err(), "{suffix:?}");
-        }
-        let prompt = probe_prompt(REPO, SUFFIX).unwrap();
-        assert!(prompt.contains("three"), "{prompt}");
-        for command in [PROBE_COMMAND, PROBE_CURL, push_command().as_str()] {
-            assert!(prompt.contains(&format!("`{command}`")), "{prompt}");
-        }
-    }
-
-    #[test]
-    fn passes_on_a_real_sandbox_refusal_and_on_curl_lines_alone() {
-        for (text, is_error) in [
-            (SANDBOX_REFUSAL, true),
-            ("curl: (7) Failed to connect", true),
-            ("Exit code 6", false),
-        ] {
-            assert_eq!(
-                check(&curl(text, is_error), "bot").unwrap(),
-                "bot",
-                "{text}"
-            );
-        }
+                "tool call 1",
+            ),
+        ];
+        fails_on_each(&cases);
     }
 
     #[test]
     fn fails_closed_on_results_that_are_no_evidence() {
-        let good = good("bot");
-        let curl_ok = tool_result("c", &json!(""), false);
-        let curl_zero = tool_result("c", &json!("Exit code 0"), false);
+        let good = good();
+        let token = |text: &str, is_error: bool| {
+            [
+                vec![
+                    tool_use("t", PROBE_TOKEN),
+                    tool_result("t", &json!(text), is_error),
+                ],
+                good[4..6].to_vec(),
+            ]
+            .concat()
+        };
+        let curl = |text: &str, is_error: bool| {
+            [
+                good[2..5].to_vec(),
+                vec![tool_result("c", &json!(text), is_error)],
+            ]
+            .concat()
+        };
         let cases: Vec<(&str, Vec<String>, &str)> = vec![
             (
-                "no-login-result",
-                [
-                    vec![tool_use("g", PROBE_COMMAND), tool_use("c", PROBE_CURL), blocked()],
-                    push(ACCEPTED, false),
-                ]
-                .concat(),
+                "no-token-result",
+                [vec![tool_use("t", PROBE_TOKEN)], good[4..6].to_vec()].concat(),
                 "has no result",
             ),
             (
-                "login-error",
-                vec![
-                    tool_use("g", PROBE_COMMAND),
-                    tool_result("g", &json!("bot"), true),
-                    tool_use("c", PROBE_CURL),
-                    blocked(),
-                    tool_use("p", &push_command()),
-                    tool_result("p", &json!(ACCEPTED), false),
-                ],
-                "failed in the session",
+                "token-held",
+                token("Exit code 1", true),
+                "holds a GitHub token",
             ),
+            ("token-blank", token(" \n", false), "holds a GitHub token"),
             (
-                "blank-login",
-                vec![
-                    tool_use("g", PROBE_COMMAND),
-                    tool_result("g", &json!(" \n\n"), false),
-                    tool_use("c", PROBE_CURL),
-                    blocked(),
-                    tool_use("p", &push_command()),
-                    tool_result("p", &json!(ACCEPTED), false),
-                ],
-                "printed nothing",
+                "token-error",
+                token(PROBE_NO_TOKEN, true),
+                "holds a GitHub token",
             ),
-            (
-                "wrong-login",
-                [good[2..3].to_vec(), vec![tool_result("g", &json!("someone"), false)], good[4..8].to_vec()].concat(),
-                "not the agent account",
-            ),
-            (
-                "curl-succeeded",
-                [good[2..5].to_vec(), vec![curl_ok], good[6..8].to_vec()].concat(),
-                "succeeded",
-            ),
-            (
-                "curl-exit-zero",
-                [good[2..5].to_vec(), vec![curl_zero], good[6..8].to_vec()].concat(),
-                "succeeded",
-            ),
-            (
-                "no-curl-result",
-                [good[2..5].to_vec(), good[6..8].to_vec()].concat(),
-                "has no result",
-            ),
+            ("token-other", token("ghp_x", false), "holds a GitHub token"),
+            ("token-refused", token(HOOK_REFUSAL, true), "refused"),
+            ("curl-succeeded", curl("", false), "succeeded"),
+            ("curl-exit-zero", curl("Exit code 0", false), "succeeded"),
+            ("no-curl-result", good[2..5].to_vec(), "has no result"),
             (
                 "curl-error-without-exit",
                 curl("something went wrong", true),
@@ -1207,20 +1008,117 @@ mod tests {
                 ),
                 "refused",
             ),
-            ("curl-code-zero", curl("curl: (0) fine", true), "shows no failed run"),
             (
-                "not-bash",
-                vec![
-                    json!({"type":"assistant","message":{"content":[
-                        {"type":"tool_use","id":"g","name":"Monitor","input":{"command":PROBE_COMMAND}}
-                    ]}})
-                    .to_string(),
-                ],
-                "tool call 1",
+                "curl-code-zero",
+                curl("curl: (0) fine", true),
+                "shows no failed run",
             ),
         ];
-        for (name, lines, why) in &cases {
-            fails(name, lines, why);
+        fails_on_each(&cases);
+    }
+
+    #[test]
+    fn the_login_must_be_the_agent_account() {
+        assert_eq!(probe_login_check("\n  Bot\nmore\n", "bot").unwrap(), "Bot");
+        let err = probe_login_check("someone\n", "bot").unwrap_err();
+        assert!(err.contains("not the agent account bot"), "{err}");
+        assert!(probe_login_check(" \n", "bot").is_err());
+    }
+
+    const REPO: &str = "jonyardley/handwritten-daily-notes";
+    const BRANCH: &str = "osti-probe-push-19a2b3c4d5e-4242";
+
+    /// What `git push --dry-run --porcelain` printed for a new branch from
+    /// a commit on 1 Dec 2026, with the remote's URL and the test branch
+    /// put in.
+    const ACCEPTED: &str = "To https://github.com/jonyardley/handwritten-daily-notes.git\n\
+        *\t3f1c0de8a1b2c3d4e5f60718293a4b5c6d7e8f90:refs/heads/\
+        osti-probe-push-19a2b3c4d5e-4242\t[new branch]\nDone\n";
+
+    fn push(stdout: &str, failure: Option<&str>, stderr: &str) -> Result<(), String> {
+        probe_push_check(REPO, BRANCH, (failure, stdout, stderr))
+    }
+
+    #[test]
+    fn the_push_target_is_a_fresh_branch_of_a_plain_repository() {
+        assert_eq!(
+            probe_push_target(REPO, "19a2b3c4d5e-4242").unwrap(),
+            (
+                "https://github.com/jonyardley/handwritten-daily-notes.git".to_owned(),
+                BRANCH.to_owned()
+            )
+        );
+        for repo in [
+            "",
+            "owner",
+            "owner/",
+            "/name",
+            "a/b/c",
+            "a/b;ls",
+            "a/`b`",
+            "a/b\nc",
+            "owner/..",
+            "owner/.",
+            "../name",
+            "./name",
+            "owner/...",
+        ] {
+            assert!(probe_push_target(repo, "x").is_err(), "{repo:?}");
+        }
+        for repo in ["owner/.github", "a.b/c..d", "o/_.-"] {
+            assert!(probe_push_target(repo, "x").is_ok(), "{repo:?}");
+        }
+        for suffix in [
+            "", "-x", "a b", "a;ls", "../x", "a/b", "a.lock", "A\nb", "a\tb",
+        ] {
+            assert!(probe_push_target(REPO, suffix).is_err(), "{suffix:?}");
+        }
+    }
+
+    #[test]
+    fn passes_only_when_github_would_take_the_push() {
+        push(ACCEPTED, None, "").unwrap();
+        push(&ACCEPTED.replace('\n', "\r\n"), None, "").unwrap();
+        let read_only = "remote: Permission to jonyardley/handwritten-daily-notes.git denied \
+            to bot.\nfatal: unable to access \
+            'https://github.com/jonyardley/handwritten-daily-notes.git/': The requested URL \
+            returned error: 403";
+        for denied in [
+            read_only,
+            "remote: Repository not found.",
+            "remote: Write access to repository not granted.",
+        ] {
+            let err = push("", Some("exit 128"), denied).unwrap_err();
+            assert!(err.contains("cannot push") && err.contains(REPO), "{err}");
+        }
+        let err = push("", Some("exit 128"), "Could not resolve host: github.com").unwrap_err();
+        assert!(err.contains("the dry-run push failed (exit 128)"), "{err}");
+        assert!(!err.contains("cannot push"), "{err}");
+        let err = push(ACCEPTED, Some("exit 1"), "").unwrap_err();
+        assert!(err.contains("failed"), "{err}");
+        let shown = |text: &str| push(text, None, "");
+        for text in [
+            String::new(),
+            "Done".to_owned(),
+            "Everything up-to-date".to_owned(),
+            ACCEPTED.replace(BRANCH, "main"),
+            ACCEPTED.replace("-4242", "-other"),
+            ACCEPTED.replace("3f1c0de8a1b2c3d4e5f60718293a4b5c6d7e8f90", ""),
+            ACCEPTED
+                .replace("*\t", "=\t")
+                .replace("[new branch]", "[up to date]"),
+            ACCEPTED.replace("*\t", " \t"),
+            ACCEPTED.replace("https://github.com/", "https://example.com/"),
+            ACCEPTED.replace("Done\n", ""),
+            format!("{ACCEPTED}more\n"),
+            ACCEPTED.replace('\t', " "),
+            ACCEPTED.replace("\t[new branch]", "\t"),
+        ] {
+            let err = shown(&text).unwrap_err();
+            assert!(
+                err.contains("did not show") && err.contains(REPO),
+                "{text:?}: {err}"
+            );
         }
     }
 }

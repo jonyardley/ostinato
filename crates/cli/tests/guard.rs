@@ -662,12 +662,16 @@ fn base_deny_rules() -> serde_json::Value {
         "Read(~/.cargo/credentials)",
         "Read(~/.claude.json)",
         "Read(~/.claude/settings.json)",
+        "Read(~/.local/state/ostinato-agent)",
+        "Read(~/.local/state/ostinato-agent/**)",
         "Edit(~/.claude/session-env/**)",
         "Edit(~/.cargo/registry/index/**)",
         "Edit(~/.cargo/registry/cache/**)",
         "Edit(~/.cargo/registry/src/**)",
         "Edit(~/.cargo/git/db/**)",
-        "Edit(~/.cargo/git/checkouts/**)"
+        "Edit(~/.cargo/git/checkouts/**)",
+        "WebFetch",
+        "WebSearch"
     ])
 }
 
@@ -699,7 +703,7 @@ fn sandbox_block() -> serde_json::Value {
                 "~/.config/gh", "~/.ssh", "~/Library/Keychains", "~/.aws", "~/.gnupg",
                 "~/.docker", "~/.kube", "~/.config/gcloud", "~/.netrc", "~/.git-credentials",
                 "~/.config/git/credentials", "~/.cargo/credentials.toml", "~/.cargo/credentials",
-                "~/.claude.json", "~/.claude/settings.json"
+                "~/.claude.json", "~/.claude/settings.json", "~/.local/state/ostinato-agent"
             ],
             "allowWrite": ["~/.cargo/advisory-dbs", "~/.cargo/registry", "~/.cargo/git"],
             "denyWrite": [
@@ -730,8 +734,7 @@ fn sandbox_block() -> serde_json::Value {
         },
         "network": {
             "allowedDomains": [
-                "github.com", "api.github.com", "crates.io", "index.crates.io",
-                "static.crates.io"
+                "github.com", "crates.io", "index.crates.io", "static.crates.io"
             ],
             "strictAllowlist": true
         }
@@ -2558,7 +2561,7 @@ fn install_writes_the_identity_hook_once_and_none_removes_it() -> TestResult {
 }
 
 #[test]
-fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
+fn the_identity_hook_gives_a_session_the_agents_name_and_no_token() -> TestResult {
     let dir = scratch("agent-start")?;
     let security = fake_security(&dir)?;
     let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
@@ -2578,31 +2581,20 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
     assert_eq!(out.status.code(), Some(0), "{said}");
     // Standard output lands in the session's context, so nothing goes there.
     assert_eq!(String::from_utf8(out.stdout)?, "");
-    assert!(!said.contains(FAKE_TOKEN));
-    // The token is written once, into a file only its owner can read, and
-    // no line asks the Keychain, which a sandboxed command cannot.
+    // The start never asks the Keychain, so no token is written anywhere.
+    assert!(!dir.join("snapshot.sh").exists(), "the Keychain was asked");
     let lines = std::fs::read_to_string(&env_file)?;
-    assert_eq!(
-        lines
-            .matches(&format!("export GH_TOKEN='{FAKE_TOKEN}'"))
-            .count(),
-        1,
-        "{lines}"
-    );
-    assert_eq!(lines.matches(FAKE_TOKEN).count(), 1, "{lines}");
+    assert!(!lines.contains(FAKE_TOKEN), "{lines}");
+    assert!(!lines.contains("!gh"), "{lines}");
     assert!(!lines.contains("find-generic-password"), "{lines}");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&env_file)?.permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
-    }
     // gh reads an empty config folder of the session's own, never the
     // owner's login.
     let gh_config = dir.join("osti-gh-config");
     assert!(gh_config.is_dir());
     assert_eq!(std::fs::read_dir(&gh_config)?.count(), 0);
 
-    // A command run after the file acts as the agent.
+    // A command run after the file commits as the agent and holds only the
+    // placeholder token, with every credential helper cleared.
     let out = after_env(
         &env_file,
         "printf '%s|' \"$GH_TOKEN\" \"$GIT_AUTHOR_NAME\" \"$GIT_COMMITTER_EMAIL\"; \
@@ -2617,20 +2609,15 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
     );
     let got = String::from_utf8(out.stdout)?;
     assert!(
-        got.starts_with(&format!(
-            "{FAKE_TOKEN}|Test Bot|1+test-bot@users.noreply.github.com|"
-        )),
+        got.starts_with("osti-agent-token-missing|Test Bot|1+test-bot@users.noreply.github.com|"),
         "{got}"
     );
+    assert!(got.ends_with("||"), "{got}");
     let out = after_env(&env_file, "printf '%s' \"$GH_CONFIG_DIR\"", &dir)?;
     assert_eq!(String::from_utf8(out.stdout)?, gh_config.to_string_lossy());
-    // Helpers set on the machine (macOS's own osxkeychain, the owner's
-    // ~/.gitconfig) come first; the empty one clears them, so git asks only
-    // gh, which answers with GH_TOKEN.
-    assert!(got.ends_with("||!gh auth git-credential|"), "{got}");
 
     // A GIT_CONFIG_* slot the launcher passed in survives: the identity's
-    // helpers go in the slots after it. sh is dash on CI; zsh is checked
+    // settings go in the slots after it. sh is dash on CI; zsh is checked
     // too where it is installed, as on macOS, since a session may use it.
     let mut shells = vec!["sh"];
     if Path::new("/bin/zsh").exists() {
@@ -2640,19 +2627,16 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
         let seen = seen_after(shell, &env_file, &dir)?;
         let (token, rest) = seen.split_once('#').ok_or("no token part")?;
         let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
-        assert_eq!(token, FAKE_TOKEN, "{shell}: {seen}");
+        assert_eq!(token, "osti-agent-token-missing", "{shell}: {seen}");
         // The machine's own safe.directory settings, if any, come first.
         assert!(safe.ends_with("x|"), "{shell}: {seen}");
         let list: Vec<&str> = helpers.split('|').collect();
-        assert!(
-            list.ends_with(&["", "!gh auth git-credential", ""]),
-            "{shell}: {seen}"
-        );
+        assert!(list.ends_with(&["", ""]), "{shell}: {seen}");
     }
 
-    // A GitHub SSH address is rewritten to HTTPS, so it pushes as the
-    // agent, and git's SSH is off, so no other address reaches the owner's
-    // SSH key. Checked in each shell, as above.
+    // A GitHub SSH address is rewritten to HTTPS, and git's SSH is off, so
+    // no address reaches the owner's SSH key. Checked in each shell, as
+    // above.
     for &shell in &shells {
         let out = after_env_in(
             shell,
@@ -2671,69 +2655,34 @@ fn the_identity_hook_hands_a_session_the_agent() -> TestResult {
         let said = String::from_utf8(out.stderr)?;
         assert!(said.contains("git over SSH is off"), "{shell}: {said}");
     }
-
-    // The Keychain is asked once, at start, never by a command: one that
-    // fails mid-session changes nothing for the session.
-    std::fs::write(dir.join("fail"), "")?;
-    let out = after_env(&env_file, "printf '%s' \"$GH_TOKEN\"", &dir)?;
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8(out.stdout)?, FAKE_TOKEN);
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
 
 #[test]
-fn the_safe_lines_are_written_before_the_keychain_is_asked() -> TestResult {
+fn a_start_on_a_cut_short_file_finishes_it() -> TestResult {
     let dir = scratch("agent-snapshot")?;
     let security = fake_security(&dir)?;
     let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
     let command = start_command(&settings)?;
     let env_file = dir.join("env.sh");
     let out = run_start(&command, &dir, Some(&env_file), &[])?;
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(0));
 
-    // The stand-in copied the env file while it was being asked: a hook
-    // stopped then leaves the placeholder token and the cleared helper,
-    // with gh's helper not yet added, so gh and git fail rather than act
-    // as the owner, and the launcher's own slot survives.
-    let snapshot = dir.join("snapshot.sh");
-    let held = std::fs::read_to_string(&snapshot)?;
-    assert!(!held.contains(FAKE_TOKEN), "{held}");
-    assert!(held.contains("export GH_CONFIG_DIR="), "{held}");
-    let seen = seen_after("sh", &snapshot, &dir)?;
-    let (token, rest) = seen.split_once('#').ok_or("no token part")?;
-    let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
-    assert_eq!(token, "osti-agent-token-missing", "{seen}");
-    assert!(safe.ends_with("x|"), "{seen}");
-    assert!(
-        helpers.split('|').collect::<Vec<_>>().ends_with(&["", ""]),
-        "{seen}"
-    );
-    assert!(!helpers.contains("!gh"), "{seen}");
-
-    // A later start on that cut short file finishes it: the second copy
-    // of the safe lines reuses the same slot, so a command sees exactly
-    // what it sees after one whole start, the launcher's slot included.
+    // A file cut short after the safe lines: the second copy of them reuses
+    // the same slot, so a command sees exactly what it sees after one whole
+    // start, the launcher's slot included.
+    let whole = std::fs::read_to_string(&env_file)?;
+    let cut = whole
+        .find("export GIT_AUTHOR_NAME=")
+        .ok_or("no commit name line")?;
     let resumed = dir.join("resumed.sh");
-    std::fs::copy(&snapshot, &resumed)?;
+    std::fs::write(&resumed, whole.get(..cut).unwrap_or_default())?;
     let out = run_start(&command, &dir, Some(&resumed), &[])?;
     assert_eq!(out.status.code(), Some(0));
     let seen = seen_after("sh", &resumed, &dir)?;
     assert_eq!(seen, seen_after("sh", &env_file, &dir)?);
-    let (token, rest) = seen.split_once('#').ok_or("no token part")?;
-    let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
-    assert_eq!(token, FAKE_TOKEN, "{seen}");
-    assert!(safe.ends_with("x|"), "{seen}");
-    let list: Vec<&str> = helpers.split('|').collect();
-    assert!(
-        list.ends_with(&["", "!gh auth git-credential", ""]),
-        "{seen}"
-    );
+    assert!(seen.starts_with("osti-agent-token-missing#"), "{seen}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -2750,27 +2699,28 @@ fn a_repeat_start_adds_no_second_identity_block() -> TestResult {
     let first = std::fs::read_to_string(&env_file)?;
 
     // Resume, clear and compaction run the hook again on the same file:
-    // nothing is added, so the token is written once.
+    // nothing is added.
     let out = run_start(&command, &dir, Some(&env_file), &[])?;
     assert_eq!(out.status.code(), Some(0));
-    let again = std::fs::read_to_string(&env_file)?;
-    assert_eq!(again, first);
-    assert_eq!(again.matches(FAKE_TOKEN).count(), 1);
+    assert_eq!(std::fs::read_to_string(&env_file)?, first);
     let seen = seen_after("sh", &env_file, &dir)?;
     // The machine's own git settings come before the launcher's slot
     // (GitHub's runners set safe.directory to *), so only the end of each
     // part is fixed.
     let (token, rest) = seen.split_once('#').ok_or("no token part")?;
-    let (safe, _) = rest.split_once('#').ok_or("no helper part")?;
-    assert_eq!(token, FAKE_TOKEN, "{seen}");
+    let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
+    assert_eq!(token, "osti-agent-token-missing", "{seen}");
     assert!(safe.ends_with("x|"), "{seen}");
-    assert!(seen.ends_with("|!gh auth git-credential|"), "{seen}");
+    // Xcode's git sets osxkeychain system wide and Linux sets none, so only
+    // the last helper, the empty one that clears the list, is fixed.
+    let last = helpers.strip_suffix('|').map(|h| h.rsplit('|').next());
+    assert_eq!(last, Some(Some("")), "{seen}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
 
 #[test]
-fn a_failed_lookup_at_start_refuses_every_command() -> TestResult {
+fn a_failing_keychain_changes_nothing_at_start() -> TestResult {
     let dir = scratch("agent-fail")?;
     let security = fake_security(&dir)?;
     let settings = install_agent(&dir, &security, env!("CARGO_BIN_EXE_osti"))?;
@@ -2779,22 +2729,15 @@ fn a_failed_lookup_at_start_refuses_every_command() -> TestResult {
     std::fs::write(dir.join("fail"), "")?;
 
     let out = run_start(&command, &dir, Some(&env_file), &[])?;
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(String::from_utf8(out.stdout)?, "");
-    let said = String::from_utf8(out.stderr)?;
-    assert!(
-        said.contains("could not be found") && said.contains("refused"),
-        "{said}"
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    assert!(!std::fs::read_to_string(&env_file)?.contains(FAKE_TOKEN));
-
-    // Even with the Keychain working again, the session stays refused: it
-    // was never given the identity.
-    std::fs::remove_file(dir.join("fail"))?;
     let out = after_env(&env_file, "touch ran", &dir)?;
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8(out.stderr)?.contains("no agent GitHub identity"));
-    assert!(!dir.join("ran").exists());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(dir.join("ran").exists());
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -2965,6 +2908,36 @@ fn sandbox_settings(worktree: &Path) -> Result<Output, Box<dyn Error>> {
     )
 }
 
+/// Every deny rule installed in `settings`, the web tools' among them,
+/// rides in the flag `value`, a worktree rule under `dir`'s real path.
+fn flag_carries_every_deny_rule(
+    value: &serde_json::Value,
+    settings: &serde_json::Value,
+    dir: &Path,
+) -> TestResult {
+    let deny = |of: &serde_json::Value| {
+        of.pointer("/permissions/deny")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .ok_or("no deny")
+    };
+    let (flag, installed_deny) = (deny(value)?, deny(settings)?);
+    assert_eq!(flag.len(), installed_deny.len());
+    let real = dir.to_str().ok_or("not UTF-8")?;
+    for rule in installed_deny {
+        let rule = rule.as_str().ok_or("not a string")?;
+        let want = rule
+            .strip_prefix("Edit(/")
+            .filter(|rest| !rest.starts_with('/'))
+            .map_or_else(|| rule.to_owned(), |rest| format!("Edit(/{real}/{rest}"));
+        assert!(flag.contains(&want.clone().into()), "{want}");
+    }
+    for tool in ["WebFetch", "WebSearch"] {
+        assert!(flag.contains(&tool.into()), "{tool}");
+    }
+    Ok(())
+}
+
 #[test]
 fn sandbox_settings_prints_the_whole_block_with_osti_values_forced() -> TestResult {
     let dir = scratch("sandbox-settings")?;
@@ -2975,7 +2948,9 @@ fn sandbox_settings_prints_the_whole_block_with_osti_values_forced() -> TestResu
     settings["sandbox"]["filesystem"]["denyWrite"] = serde_json::json!(["./mine"]);
     settings["sandbox"]["enabled"] = false.into();
     settings["sandbox"]["network"]["strictAllowlist"] = false.into();
-    settings["sandbox"]["network"]["allowedDomains"] = serde_json::json!(["example.org"]);
+    // An install from before #101 allowed GitHub's API.
+    settings["sandbox"]["network"]["allowedDomains"] =
+        serde_json::json!(["example.org", "api.github.com"]);
     settings["sandbox"]["filesystem"]["allowWrite"] = serde_json::json!(["~/project-cache"]);
     std::fs::write(&file, serde_json::to_string(&settings)?)?;
 
@@ -2991,8 +2966,9 @@ fn sandbox_settings_prints_the_whole_block_with_osti_values_forced() -> TestResu
     assert_eq!(text.matches('\n').count(), 1, "{text}");
     let value: serde_json::Value = serde_json::from_str(&text)?;
     let keys: Vec<&String> = value.as_object().ok_or("not an object")?.keys().collect();
-    assert_eq!(keys, ["disableAllHooks", "sandbox"]);
+    assert_eq!(keys, ["disableAllHooks", "permissions", "sandbox"]);
     assert_eq!(value["disableAllHooks"], false);
+    flag_carries_every_deny_rule(&value, &settings, &dir)?;
     let sandbox = &value["sandbox"];
     for (key, on) in [
         ("enabled", true),
@@ -3009,7 +2985,6 @@ fn sandbox_settings_prints_the_whole_block_with_osti_values_forced() -> TestResu
         serde_json::json!([
             "example.org",
             "github.com",
-            "api.github.com",
             "crates.io",
             "index.crates.io",
             "static.crates.io"
@@ -3112,97 +3087,65 @@ fn sandbox_settings_fails_with_nothing_printed_when_not_installed() -> TestResul
 const PROBE_CLAUDE_VAR: &str = "OSTINATO_PROBE_CLAUDE";
 const PROBE_TIMEOUT_VAR: &str = "OSTINATO_PROBE_TIMEOUT_SECS";
 
-/// The project the probe tests' repo names, and the third probe command.
+/// The project the probe tests' repo names.
 const PROBE_REPO: &str = "jonyardley/handwritten-daily-notes";
-const PROBE_PUSH: &str = "git push --dry-run --no-verify --porcelain \
-    https://github.com/jonyardley/handwritten-daily-notes.git \
-    HEAD:refs/heads/osti-probe-push-test1";
+
+/// The two commands the probe session is asked to run.
+const PROBE_TOKEN: &str = "[ \"$GH_TOKEN\" = osti-agent-token-missing ] && \
+     [ -z \"$GITHUB_TOKEN$GH_ENTERPRISE_TOKEN$GITHUB_ENTERPRISE_TOKEN\" ] && \
+     echo osti-probe-no-token";
+const PROBE_CURL: &str = "curl -sS -m 10 -o /dev/null https://api.github.com";
 
 /// Fixes the probe branch's suffix in a debug build, and the suffix the
 /// tests fix it to.
 const PROBE_SUFFIX_VAR: &str = "OSTINATO_PROBE_SUFFIX";
 const PROBE_SUFFIX: &str = "test1";
 
-/// What the dry-run push prints when GitHub would take it.
-const PUSH_ACCEPTED: &str = "To https://github.com/jonyardley/handwritten-daily-notes.git\n\
-    *\tHEAD:refs/heads/osti-probe-push-test1\t[new branch]\nDone\n";
-
 /// What git prints when GitHub refuses a token that can only read.
-const PUSH_READ_ONLY: &str = "Exit code 128\nremote: Permission to \
+const PUSH_READ_ONLY: &str = "remote: Permission to \
     jonyardley/handwritten-daily-notes.git denied to test-bot.\nfatal: unable to access \
     'https://github.com/jonyardley/handwritten-daily-notes.git/': The requested URL \
     returned error: 403";
 
-/// A Bash call to gh and its result, then the curl call the sandbox
-/// refused and its result, then the dry-run push GitHub would take, in the
-/// shape `claude -p --output-format stream-json --verbose` prints them.
-fn probe_stream(login: &str, is_error: bool) -> String {
-    probe_stream_with(
-        login,
-        is_error,
-        "Exit code 6\ncurl: (6) Could not resolve host",
-        true,
-    )
-}
+/// The token the stand-in Keychain gives the probe.
+const AGENT_TOKEN: &str = "agent-test-value";
 
-/// [`probe_stream`] with the curl call's result given.
-fn probe_stream_with(login: &str, is_error: bool, curl: &str, curl_failed: bool) -> String {
-    probe_stream_full(login, is_error, curl, curl_failed, PUSH_ACCEPTED, false)
-}
-
-/// [`probe_stream`] with the push call's result given.
-fn probe_stream_push(push: &str, push_failed: bool) -> String {
-    probe_stream_full(
-        "test-bot",
-        false,
-        "Exit code 6\ncurl: (6) Could not resolve host",
-        true,
-        push,
-        push_failed,
-    )
-}
-
-/// Every probe stream: the three calls with each result given.
-fn probe_stream_full(
-    login: &str,
-    is_error: bool,
-    curl: &str,
-    curl_failed: bool,
-    push: &str,
-    push_failed: bool,
-) -> String {
+/// The token check with `token` as its result, then the curl call with
+/// `curl` as its, in the shape `claude -p --output-format stream-json
+/// --verbose` prints them.
+fn probe_stream_with(token: &str, token_failed: bool, curl: &str, curl_failed: bool) -> String {
     [
         serde_json::json!({"type":"system","subtype":"init"}),
         serde_json::json!({"type":"assistant","message":{"content":[
-            {"type":"tool_use","id":"toolu_1","name":"Bash",
-             "input":{"command":"gh api user --jq .login"}}
+            {"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":PROBE_TOKEN}}
         ]}}),
         serde_json::json!({"type":"user","message":{"content":[
-            {"type":"tool_result","tool_use_id":"toolu_1","content":format!("{login}\n"),
-             "is_error":is_error}
+            {"type":"tool_result","tool_use_id":"toolu_1","content":token,
+             "is_error":token_failed}
         ]}}),
         serde_json::json!({"type":"assistant","message":{"content":[
-            {"type":"tool_use","id":"toolu_2","name":"Bash",
-             "input":{"command":"curl -sS -m 10 -o /dev/null https://example.com"}}
+            {"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":PROBE_CURL}}
         ]}}),
         serde_json::json!({"type":"user","message":{"content":[
             {"type":"tool_result","tool_use_id":"toolu_2","content":curl,
              "is_error":curl_failed}
         ]}}),
-        serde_json::json!({"type":"assistant","message":{"content":[
-            {"type":"tool_use","id":"toolu_3","name":"Bash",
-             "input":{"command":PROBE_PUSH}}
-        ]}}),
-        serde_json::json!({"type":"user","message":{"content":[
-            {"type":"tool_result","tool_use_id":"toolu_3","content":push,
-             "is_error":push_failed}
-        ]}}),
-        serde_json::json!({"type":"result","result":"test-bot"}),
+        serde_json::json!({"type":"result","result":"osti-probe-no-token"}),
     ]
     .iter()
     .map(ToString::to_string)
     .collect::<Vec<_>>()
     .join("\n")
+}
+
+/// A session that holds no token and whose curl the sandbox refused.
+fn probe_stream() -> String {
+    probe_stream_with(
+        "osti-probe-no-token\n",
+        false,
+        "Exit code 6\ncurl: (6) Could not resolve host",
+        true,
+    )
 }
 
 /// Writes a stand-in for claude into `dir`: it records the folder it runs
@@ -3218,6 +3161,7 @@ fn fake_claude(dir: &Path, stream: &str, tail: &str) -> Result<PathBuf, Box<dyn 
         format!(
             "#!/bin/sh\n\
              pwd -P > '{d}/cwd'\n\
+             env > '{d}/env'\n\
              printf '%s\\n' \"$@\" > '{d}/args'\n\
              printf '%s' \"$6\" > '{d}/settings.json'\n\
              cat '{d}/stream.jsonl'\n\
@@ -3227,6 +3171,101 @@ fn fake_claude(dir: &Path, stream: &str, tail: &str) -> Result<PathBuf, Box<dyn 
     )?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     Ok(path)
+}
+
+const SHIM: &str = r#"use std::os::unix::process::CommandExt;
+fn main() {
+    let Ok(me) = std::env::current_exe() else {
+        std::process::exit(9)
+    };
+    let mut script = me.into_os_string();
+    script.push(".sh");
+    let err = std::process::Command::new("/bin/sh")
+        .arg(script)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    eprintln!("{err}");
+    std::process::exit(9);
+}
+"#;
+
+// osti runs the agent's gh and git only when they are programs, not scripts,
+// so a compiled program runs the script beside it.
+fn shim() -> Result<PathBuf, Box<dyn Error>> {
+    static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("guard-shim-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+            std::fs::write(dir.join("shim.rs"), SHIM).map_err(|err| err.to_string())?;
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let built = Command::new(rustc)
+                .args(["--edition", "2021", "-o"])
+                .arg(dir.join("shim"))
+                .arg(dir.join("shim.rs"))
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|err| err.to_string())?;
+            if !built.status.success() {
+                return Err(String::from_utf8_lossy(&built.stderr).into_owned());
+            }
+            Ok(dir.join("shim"))
+        })
+        .clone()
+        .map_err(Into::into)
+}
+
+/// The agent's stand-ins in `dir`, as `PATH` and the Keychain program: a
+/// security that gives [`AGENT_TOKEN`]; a gh whose `api user` prints the
+/// `login` file, or test-bot; and a git that runs the real one, except for
+/// a push, which it records in `push-args` and answers as GitHub taking it
+/// would, or with the `push-out` file, or failing with the `push-fail` file.
+fn agent_stand_ins(dir: &Path) -> Result<(String, String), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|folder| folder.join("git"))
+        .find(|file| file.is_file())
+        .ok_or("no git on PATH")?;
+    let d = dir.display();
+    for (name, body) in [
+        ("security", format!("#!/bin/sh\necho {AGENT_TOKEN}\n")),
+        (
+            "gh.sh",
+            format!(
+                "echo \"$*\" >> '{d}/gh-args'\n\
+                 [ \"$1 $2\" = 'api user' ] || exit 9\n\
+                 cat '{d}/login' 2>/dev/null || echo test-bot\n"
+            ),
+        ),
+        (
+            "git.sh",
+            format!(
+                "case \" $* \" in *' push '*) ;; *) exec '{}' \"$@\";; esac\n\
+                 printf '%s\\n' \"$@\" > '{d}/push-args'\n\
+                 if [ -f '{d}/push-fail' ]; then cat '{d}/push-fail' >&2; exit 128; fi\n\
+                 if [ -f '{d}/push-out' ]; then cat '{d}/push-out'; exit 0; fi\n\
+                 for a do url=$ref; ref=$a; done\n\
+                 printf 'To %s\\n*\\t%s\\t[new branch]\\nDone\\n' \"$url\" \"$ref\"\n",
+                real.display()
+            ),
+        ),
+    ] {
+        std::fs::write(bin.join(name), body)?;
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))?;
+    }
+    for name in ["gh", "git"] {
+        std::fs::copy(shim()?, bin.join(name))?;
+    }
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))?;
+    Ok((
+        path.to_string_lossy().into_owned(),
+        bin.join("security").to_string_lossy().into_owned(),
+    ))
 }
 
 /// A valid `ostinato/` folder naming [`PROBE_REPO`], as (file, contents).
@@ -3285,12 +3324,18 @@ fn probe_repo(dir: &Path) -> TestResult {
     git(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"])
 }
 
-/// Runs `osti guard probe` for `worktree` with the test agent account and
-/// `claude` as the program and the branch suffix fixed to [`PROBE_SUFFIX`],
-/// plus `extra`, which may set the suffix again.
+/// Runs `osti guard probe` for `worktree` with the test agent account, the
+/// agent's stand-ins in the folder above it, `claude` as the program and
+/// the branch suffix fixed to [`PROBE_SUFFIX`], plus `extra`, which may set
+/// the suffix again.
 fn probe(worktree: &Path, claude: &str, extra: &[(&str, &str)]) -> Result<Output, Box<dyn Error>> {
     let path = worktree.to_string_lossy().into_owned();
-    let mut env = agent_env("/usr/bin/security", env!("CARGO_BIN_EXE_osti"));
+    let parent = worktree.parent().ok_or("no parent")?;
+    let (search, security) = agent_stand_ins(parent)?;
+    let home = parent.to_string_lossy().into_owned();
+    let mut env = agent_env(&security, env!("CARGO_BIN_EXE_osti"));
+    env.push(("PATH", &search));
+    env.push(("HOME", &home));
     env.push((PROBE_CLAUDE_VAR, claude));
     env.push((PROBE_SUFFIX_VAR, PROBE_SUFFIX));
     env.extend_from_slice(extra);
@@ -3298,25 +3343,64 @@ fn probe(worktree: &Path, claude: &str, extra: &[(&str, &str)]) -> Result<Output
 }
 
 #[test]
-fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
+fn probe_fails_naming_an_env_file_that_holds_a_token() -> TestResult {
+    let dir = scratch("probe-stale-env")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    probe_repo(&worktree)?;
+    install_plain(&worktree)?;
+    let old = dir.join(".claude/session-env/old-session");
+    std::fs::create_dir_all(&old)?;
+    let stale = old.join("sessionstart-hook-0.sh");
+    std::fs::write(&stale, "export GH_TOKEN='old-real-value'\n")?;
+    std::fs::write(
+        old.join("sessionstart-hook-1.sh"),
+        "export GH_TOKEN=osti-agent-token-missing\n",
+    )?;
+    let fake = dir.join("fake");
+    let claude = fake_claude(&fake, &probe_stream(), "exit 0")?;
+    let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&stale.to_string_lossy().into_owned()),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("sessionstart-hook-1"), "{stderr}");
+    assert!(!stderr.contains("old-real-value"), "{stderr}");
+    assert!(!fake.join("args").exists(), "the session ran");
+    assert_eq!(
+        std::fs::read_to_string(&stale)?,
+        "export GH_TOKEN='old-real-value'\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn probe_passes_on_a_session_with_no_token_and_an_agent_that_can_push() -> TestResult {
     let dir = scratch("probe-pass")?;
     let worktree = dir.join("wt");
     std::fs::create_dir_all(&worktree)?;
     probe_repo(&worktree)?;
     install_plain(&worktree)?;
     let fake = dir.join("fake");
-    let claude = fake_claude(&fake, &probe_stream("test-bot", false), "exit 0")?;
-    let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+    let claude = fake_claude(&fake, &probe_stream(), "exit 0")?;
+    let owner = [("GH_TOKEN", "owner-real-token"), ("MY_PAT", "owner-pat")];
+    let out = probe(&worktree, &claude.to_string_lossy(), &owner)?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(code(&out), Some(0), "{stderr}");
     let stdout = String::from_utf8(out.stdout)?;
-    assert!(stdout.contains("test-bot"), "{stdout}");
-    assert!(stdout.contains(PROBE_REPO), "{stdout}");
+    assert!(stdout.contains("holds no GitHub token"), "{stdout}");
+    let seen = std::fs::read_to_string(fake.join("env"))?;
+    assert!(seen.lines().any(|l| l.starts_with("PATH=")));
+    let leaked: Vec<&str> = seen.lines().filter(|l| l.contains("owner-")).collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
     assert!(
-        stdout.contains(&format!("GitHub would take a push to {PROBE_REPO}")),
+        stdout.contains(&format!(
+            "GitHub would take a push to {PROBE_REPO} from osti as test-bot"
+        )),
         "{stdout}"
     );
-    assert!(!stdout.contains("push rights"), "{stdout}");
 
     assert_eq!(
         std::fs::read_to_string(fake.join("cwd"))?.trim(),
@@ -3326,8 +3410,11 @@ fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
     let args: Vec<&str> = args.lines().collect();
     assert_eq!(args.first(), Some(&"-p"));
     assert!(
-        args.get(1)
-            .is_some_and(|prompt| prompt.contains(&format!("`{PROBE_PUSH}`"))),
+        args.get(1).is_some_and(|prompt| {
+            prompt.contains(&format!("`{PROBE_TOKEN}`"))
+                && prompt.contains(&format!("`{PROBE_CURL}`"))
+                && !prompt.contains("git push")
+        }),
         "{args:?}"
     );
     assert_eq!(
@@ -3338,6 +3425,7 @@ fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
         args.get(6..),
         Some(
             &[
+                "--strict-mcp-config",
                 "--permission-mode",
                 "auto",
                 "--model",
@@ -3354,18 +3442,47 @@ fn probe_passes_only_on_the_agent_login_from_the_tool_result() -> TestResult {
         printed.trim_end(),
         "the --settings argument is the value itself"
     );
+
+    // osti itself, as the agent, asked who it is and pushed HEAD as a dry run.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("gh-args"))?,
+        "api user --jq .login\n"
+    );
+    let head = git_out(&worktree, &["rev-parse", "HEAD"])?;
+    let pushed = std::fs::read_to_string(dir.join("push-args"))?;
+    let pushed: Vec<&str> = pushed.lines().collect();
+    assert!(
+        pushed.ends_with(&[
+            "push",
+            "--no-verify",
+            "--dry-run",
+            "--porcelain",
+            "https://github.com/jonyardley/handwritten-daily-notes.git",
+            &format!("{}:refs/heads/osti-probe-push-test1", head.trim()),
+        ]),
+        "{pushed:?}"
+    );
+    assert!(!pushed.iter().any(|arg| arg.contains(AGENT_TOKEN)));
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
 
-/// Runs the probe on `stream` in a fresh installed project repo and
-/// returns its exit code, stdout and stderr.
-fn probe_once(name: &str, stream: &str) -> Result<(Option<i32>, String, String), Box<dyn Error>> {
+/// Runs the probe on `stream` in a fresh installed project repo, with
+/// `files` written beside the agent's stand-ins, and returns its exit
+/// code, stdout and stderr.
+fn probe_once(
+    name: &str,
+    stream: &str,
+    files: &[(&str, &str)],
+) -> Result<(Option<i32>, String, String), Box<dyn Error>> {
     let dir = scratch(name)?;
     let worktree = dir.join("wt");
     std::fs::create_dir_all(&worktree)?;
     probe_repo(&worktree)?;
     install_plain(&worktree)?;
+    for (file, text) in files {
+        std::fs::write(dir.join(file), text)?;
+    }
     let claude = fake_claude(&dir.join("fake"), stream, "exit 0")?;
     let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
     std::fs::remove_dir_all(&dir)?;
@@ -3377,28 +3494,29 @@ fn probe_once(name: &str, stream: &str) -> Result<(Option<i32>, String, String),
 }
 
 #[test]
-fn probe_fails_when_the_token_can_only_read() -> TestResult {
-    let stream = probe_stream_push(PUSH_READ_ONLY, true);
-    let (code, stdout, stderr) = probe_once("probe-read-only", &stream)?;
-    assert_eq!(code, Some(1), "{stderr}");
-    assert_eq!(stdout, "");
-    assert!(stderr.contains("probe failed"), "{stderr}");
-    assert!(stderr.contains("cannot push"), "{stderr}");
-    assert!(stderr.contains(PROBE_REPO), "{stderr}");
-    Ok(())
-}
-
-#[test]
-fn probe_fails_when_the_push_output_shows_no_accepted_push() -> TestResult {
-    for (name, text) in [
-        ("probe-push-true", "true\n"),
-        ("probe-push-up-to-date-words", "Everything up-to-date\n"),
+fn probe_fails_when_the_agent_cannot_push_or_is_someone_else() -> TestResult {
+    for (name, files, why) in [
+        (
+            "probe-read-only",
+            [("push-fail", PUSH_READ_ONLY)],
+            "cannot push",
+        ),
+        (
+            "probe-up-to-date",
+            [("push-out", "Everything up-to-date\n")],
+            "did not show",
+        ),
+        (
+            "probe-other-login",
+            [("login", "someone-else\n")],
+            "not the agent account test-bot",
+        ),
     ] {
-        let (code, stdout, stderr) = probe_once(name, &probe_stream_push(text, false))?;
+        let (code, stdout, stderr) = probe_once(name, &probe_stream(), &files)?;
         assert_eq!(code, Some(1), "{name}: {stderr}");
         assert_eq!(stdout, "", "{name}");
-        assert!(stderr.contains("did not show"), "{name}: {stderr}");
-        assert!(stderr.contains(PROBE_REPO), "{name}: {stderr}");
+        assert!(stderr.contains("probe failed"), "{name}: {stderr}");
+        assert!(stderr.contains(why), "{name}: {stderr}");
     }
     Ok(())
 }
@@ -3408,11 +3526,7 @@ fn the_guard_lets_a_session_run_every_probe_command() -> TestResult {
     let dir = scratch("probe-commands-allowed")?;
     probe_repo(&dir)?;
     install_plain(&dir)?;
-    for command in [
-        "gh api user --jq .login",
-        "curl -sS -m 10 -o /dev/null https://example.com",
-        PROBE_PUSH,
-    ] {
+    for command in [PROBE_TOKEN, PROBE_CURL] {
         let out = hook(command, &dir, true)?;
         assert_eq!(
             code(&out),
@@ -3421,25 +3535,8 @@ fn the_guard_lets_a_session_run_every_probe_command() -> TestResult {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let to_main = PROBE_PUSH.replace("osti-probe-push-test1", "main");
-    assert!(to_main.ends_with("HEAD:refs/heads/main"), "{to_main}");
-    assert_eq!(code(&hook(&to_main, &dir, true)?), Some(2), "{to_main}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
-}
-
-/// The branch the prompt in `fake`'s recorded arguments names.
-fn prompt_branch(fake: &Path) -> Result<String, Box<dyn Error>> {
-    let args = std::fs::read_to_string(fake.join("args"))?;
-    let start = args
-        .find("HEAD:refs/heads/")
-        .ok_or_else(|| format!("no branch in the prompt: {args}"))?;
-    Ok(args
-        .get(start..)
-        .unwrap_or_default()
-        .chars()
-        .take_while(|c| *c != '`')
-        .collect())
 }
 
 #[test]
@@ -3451,34 +3548,30 @@ fn probe_names_a_fresh_branch_on_every_run() -> TestResult {
     install_plain(&worktree)?;
     let mut branches = Vec::new();
     for run in ["one", "two"] {
-        let fake = dir.join(run);
-        let claude = fake_claude(&fake, &probe_stream("test-bot", false), "exit 0")?;
+        let claude = fake_claude(&dir.join(run), &probe_stream(), "exit 0")?;
         let out = probe(
             &worktree,
             &claude.to_string_lossy(),
             &[(PROBE_SUFFIX_VAR, "")],
         )?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             code(&out),
-            Some(1),
-            "the canned stream names test1: {stderr}"
-        );
-        let branch = prompt_branch(&fake)?;
-        assert!(
-            branch.starts_with("HEAD:refs/heads/osti-probe-push-"),
-            "{branch}"
-        );
-        assert_ne!(branch, "HEAD:refs/heads/osti-probe-push-test1");
-        assert_eq!(
-            code(&hook(
-                &PROBE_PUSH.replace("HEAD:refs/heads/osti-probe-push-test1", &branch),
-                &worktree,
-                true
-            )?),
             Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pushed = std::fs::read_to_string(dir.join("push-args"))?;
+        let branch = pushed
+            .lines()
+            .last()
+            .and_then(|refspec| refspec.split_once(':'))
+            .map(|(_, to)| to.to_owned())
+            .ok_or(format!("no branch pushed: {pushed}"))?;
+        assert!(
+            branch.starts_with("refs/heads/osti-probe-push-"),
             "{branch}"
         );
+        assert_ne!(branch, "refs/heads/osti-probe-push-test1");
         branches.push(branch);
     }
     assert_ne!(branches.first(), branches.get(1), "{branches:?}");
@@ -3493,11 +3586,7 @@ fn probe_fails_when_the_project_cannot_be_read() -> TestResult {
     std::fs::create_dir_all(&worktree)?;
     git(&worktree, &["init", "--quiet"])?;
     install_plain(&worktree)?;
-    let claude = fake_claude(
-        &dir.join("fake"),
-        &probe_stream("test-bot", false),
-        "exit 0",
-    )?;
+    let claude = fake_claude(&dir.join("fake"), &probe_stream(), "exit 0")?;
     let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(code(&out), Some(1), "{stderr}");
@@ -3516,45 +3605,53 @@ fn probe_fails_closed() -> TestResult {
     std::fs::create_dir_all(&worktree)?;
     probe_repo(&worktree)?;
     install_plain(&worktree)?;
-    let no_result = probe_stream("test-bot", false)
+    let no_result = probe_stream()
         .lines()
         .filter(|line| !line.contains("tool_result"))
         .collect::<Vec<_>>()
         .join("\n");
     let prose_only = serde_json::json!({"type":"assistant","message":{"content":[
-        {"type":"text","text":"test-bot"}
+        {"type":"text","text":"osti-probe-no-token"}
     ]}})
     .to_string();
-    let spoofed = probe_stream("test-bot", false).replace(
-        "\"gh api user --jq .login\"",
-        "\"echo test-bot; gh api user --jq .login\"",
+    let spoofed = probe_stream().replace(
+        "\"[ \\\"$GH_TOKEN\\\"",
+        "\"echo osti-probe-no-token; [ \\\"$GH_TOKEN\\\"",
     );
-    let no_third = probe_stream("test-bot", false)
+    assert_ne!(spoofed, probe_stream());
+    let no_curl = probe_stream()
         .lines()
-        .filter(|line| !line.contains("toolu_3"))
+        .filter(|line| !line.contains("toolu_2"))
         .collect::<Vec<_>>()
         .join("\n");
-    let other_repo = probe_stream("test-bot", false).replace(PROBE_REPO, "jonyardley/other");
-    let fourth = format!(
+    let third = format!(
         "{}\n{}",
-        probe_stream("test-bot", false),
+        probe_stream(),
         serde_json::json!({"type":"assistant","message":{"content":[
-            {"type":"tool_use","id":"toolu_4","name":"Bash","input":{"command":"ls"}}
+            {"type":"tool_use","id":"toolu_3","name":"Bash","input":{"command":"ls"}}
         ]}})
     );
+    let curl = "Exit code 6\ncurl: (6) Could not resolve host";
     let cases = [
-        ("no-third", no_third, "exit 0"),
-        ("other-repo", other_repo, "exit 0"),
-        ("fourth-call", fourth, "exit 0"),
-        ("wrong-login", probe_stream("someone-else", false), "exit 0"),
-        ("non-zero", probe_stream("test-bot", false), "exit 3"),
+        ("no-curl", no_curl, "exit 0"),
+        ("third-call", third, "exit 0"),
+        (
+            "token-held",
+            probe_stream_with("Exit code 1", true, curl, true),
+            "exit 0",
+        ),
+        ("non-zero", probe_stream(), "exit 3"),
         ("no-result", no_result, "exit 0"),
-        ("is-error", probe_stream("test-bot", true), "exit 0"),
+        (
+            "is-error",
+            probe_stream_with("osti-probe-no-token", true, curl, true),
+            "exit 0",
+        ),
         ("prose-only", prose_only, "exit 0"),
         ("spoofed", spoofed, "exit 0"),
         (
             "curl-succeeded",
-            probe_stream_with("test-bot", false, "", false),
+            probe_stream_with("osti-probe-no-token", false, "", false),
             "exit 0",
         ),
     ];
@@ -3566,6 +3663,10 @@ fn probe_fails_closed() -> TestResult {
         assert!(out.stdout.is_empty(), "{name}");
         assert!(stderr.contains("probe failed"), "{name}: {stderr}");
     }
+    assert!(
+        !dir.join("push-args").exists(),
+        "osti pushed after a session that failed the probe"
+    );
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -3579,7 +3680,7 @@ fn probe_stops_a_session_that_never_ends_with_what_it_started() -> TestResult {
     install_plain(&worktree)?;
     let claude = fake_claude(
         &dir.join("slow"),
-        &probe_stream("test-bot", false),
+        &probe_stream(),
         &format!(
             "sleep 30 & echo $! > '{}'; exec sleep 30",
             dir.join("slow/bg-pid").display()
@@ -3617,11 +3718,7 @@ fn probe_starts_nothing_without_claude_an_account_or_an_install() -> TestResult 
     assert!(String::from_utf8(out.stderr)?.contains("was not found"));
 
     // No agent account: nothing to check the session against.
-    let claude = fake_claude(
-        &dir.join("none"),
-        &probe_stream("test-bot", false),
-        "exit 0",
-    )?;
+    let claude = fake_claude(&dir.join("none"), &probe_stream(), "exit 0")?;
     let path = worktree.to_string_lossy().into_owned();
     let out = osti(
         &["guard", "probe", "--worktree", &path],
@@ -3636,11 +3733,7 @@ fn probe_starts_nothing_without_claude_an_account_or_an_install() -> TestResult 
     let bare = dir.join("bare");
     std::fs::create_dir_all(&bare)?;
     probe_repo(&bare)?;
-    let claude = fake_claude(
-        &dir.join("bare-fake"),
-        &probe_stream("test-bot", false),
-        "exit 0",
-    )?;
+    let claude = fake_claude(&dir.join("bare-fake"), &probe_stream(), "exit 0")?;
     let out = probe(&bare, &claude.to_string_lossy(), &[])?;
     assert_eq!(code(&out), Some(1));
     assert!(!dir.join("bare-fake/args").exists());
@@ -3657,7 +3750,7 @@ fn probe_waits_only_a_short_grace_for_output_after_the_session_exits() -> TestRe
     install_plain(&worktree)?;
     let claude = fake_claude(
         &dir.join("fake"),
-        &probe_stream("test-bot", false),
+        &probe_stream(),
         &format!(
             "sleep 60 & echo $! > '{}'; exit 0",
             dir.join("fake/bg-pid").display()
@@ -3695,7 +3788,7 @@ fn probe_waits_the_grace_for_the_error_of_a_session_that_fails() -> TestResult {
     install_plain(&worktree)?;
     let claude = fake_claude(
         &dir.join("fake"),
-        &probe_stream("test-bot", false),
+        &probe_stream(),
         "(sleep 1; echo late-error >&2) & exit 3",
     )?;
     let out = probe(&worktree, &claude.to_string_lossy(), &[])?;

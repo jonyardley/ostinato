@@ -31,7 +31,7 @@ pub const STRICT_ALLOWLIST: &str = "strictAllowlist";
 /// each is a folder. Each also gets `Read` deny rules, since the built-in
 /// file tools run outside the sandbox. `~/.claude` as a whole cannot be
 /// denied: the session's env file lives under it.
-pub const CREDENTIALS: [(&str, bool); 15] = [
+pub const CREDENTIALS: [(&str, bool); 16] = [
     ("~/.config/gh", true),
     ("~/.ssh", true),
     ("~/Library/Keychains", true),
@@ -47,7 +47,35 @@ pub const CREDENTIALS: [(&str, bool); 15] = [
     ("~/.cargo/credentials", false),
     ("~/.claude.json", false),
     ("~/.claude/settings.json", false),
+    (AGENT_WORKDIR, true),
 ];
+
+/// The folder osti makes its private folders in while it acts as the
+/// agent outside every session. It is one of [`CREDENTIALS`], so the
+/// token osti hands git there while it pushes is out of every session's
+/// reach, a process a session left running included.
+pub const AGENT_WORKDIR: &str = "~/.local/state/ostinato-agent";
+
+/// [`AGENT_WORKDIR`] under `home`, made readable by its owner alone if it
+/// is not there, and checked to be a folder and not a link.
+///
+/// # Errors
+///
+/// Why the folder could not be made or is not a plain folder.
+pub fn agent_workdir(home: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let folder = home.join(AGENT_WORKDIR.trim_start_matches("~/"));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folder)
+        .map_err(|err| format!("could not make {}: {err}", folder.display()))?;
+    match std::fs::symlink_metadata(&folder) {
+        Ok(meta) if meta.is_dir() => Ok(folder),
+        Ok(_) => Err(format!("{} is a link or not a folder", folder.display())),
+        Err(err) => Err(format!("could not check {}: {err}", folder.display())),
+    }
+}
 
 /// Folders outside the worktree that `cargo deny` writes to as it fetches
 /// its advisories, and cargo's registry and git folders, out of which
@@ -75,22 +103,80 @@ pub const CARGO_LOCKED: [&str; 5] = [
     "~/.cargo/git/checkouts",
 ];
 
-/// The hosts a sandboxed command may reach: GitHub, for gh, git and the
-/// advisory database, and the crates hosts, for cargo. Not rustup's: a
-/// sandboxed command may not write `~/.rustup`, whose toolchains run
-/// outside the sandbox too, so the pinned toolchain is installed
-/// beforehand.
-pub const ALLOWED_DOMAINS: [&str; 5] = [
+/// The hosts a sandboxed command may reach: github.com, for `cargo deny`'s
+/// advisory database and git dependencies, which cargo clones from there,
+/// and the crates hosts, for cargo. Not GitHub's API ([`reaches_github_api`]):
+/// osti does everything a session once used gh for, as the agent (#101).
+/// Not rustup's: a sandboxed command may not write `~/.rustup`, whose
+/// toolchains run outside the sandbox too, so the pinned toolchain is
+/// installed beforehand.
+pub const ALLOWED_DOMAINS: [&str; 4] = [
     "github.com",
-    "api.github.com",
     "crates.io",
     "index.crates.io",
     "static.crates.io",
 ];
 
-/// The folder of every session's env file, which holds the agent's token
-/// and is run before each shell command, so the file tools may not change
-/// it (docs/guards.md, "Why the token is written down").
+/// Hosts that serve GitHub's API, with a name under each, against which
+/// [`reaches_github_api`] tests a host list entry.
+const GITHUB_API: [&str; 4] = [
+    "api.github.com",
+    "uploads.github.com",
+    "x.api.github.com",
+    "x.uploads.github.com",
+];
+
+/// Whether the host list entry `host` would let a sandboxed command reach
+/// GitHub's API: compared without case or trailing dots, with each `*`
+/// matching any run of characters, dots included. The install takes each
+/// such entry out of the host list, so an older install's entry, or a
+/// project's, does not carry into a session.
+#[must_use]
+pub fn reaches_github_api(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    GITHUB_API
+        .iter()
+        .any(|api| glob_matches(host.as_bytes(), api.as_bytes()))
+}
+
+/// Whether `pattern`, in which `*` matches any run of bytes, matches all
+/// of `text`.
+fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut back: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                back = Some((p, t));
+                p += 1;
+            }
+            Some(&b) if text.get(t) == Some(&b) => {
+                p += 1;
+                t += 1;
+            }
+            _ => match back {
+                Some((star, from)) => {
+                    p = star + 1;
+                    t = from + 1;
+                    back = Some((star, from + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern
+        .get(p..)
+        .is_some_and(|rest| rest.iter().all(|b| *b == b'*'))
+}
+
+/// The built-in tools that fetch from the web. They run outside the
+/// sandbox and ignore its host list, so each gets a deny rule
+/// (docs/guards.md, "What it does not block").
+pub const WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
+
+/// The folder of every session's env file, which is run before each shell
+/// command and keeps every GitHub token out of it, so the file tools may
+/// not change it (docs/guards.md, "The agent's identity").
 pub const SESSION_ENV: &str = "~/.claude/session-env";
 
 /// The files in a linked worktree's admin folder (`<common git
@@ -661,6 +747,11 @@ fn fill(settings: &mut Json, checkout: &Checkout) -> Result<(), String> {
     let network = object(sandbox, "network", "sandbox.network")?;
     let hosts = ALLOWED_DOMAINS.iter().map(|host| (*host).to_owned());
     add_all(network, "allowedDomains", "sandbox.network", hosts)?;
+    if let Some((_, Json::Array(list))) =
+        network.iter_mut().find(|(key, _)| key == "allowedDomains")
+    {
+        list.retain(|host| !host.as_str().is_some_and(reaches_github_api));
+    }
     if let Some(have) = entry(network, STRICT_ALLOWLIST, || Json::Bool(true)) {
         *have = Json::Bool(true);
     }
@@ -734,7 +825,8 @@ pub(crate) mod tests {
                         "~/.gnupg", "~/.docker", "~/.kube", "~/.config/gcloud",
                         "~/.netrc", "~/.git-credentials", "~/.config/git/credentials",
                         "~/.cargo/credentials.toml", "~/.cargo/credentials",
-                        "~/.claude.json", "~/.claude/settings.json"
+                        "~/.claude.json", "~/.claude/settings.json",
+                        "~/.local/state/ostinato-agent"
                     ],
                     "allowWrite": ["~/.cargo/advisory-dbs", "~/.cargo/registry", "~/.cargo/git"],
                     "denyWrite": [
@@ -769,8 +861,7 @@ pub(crate) mod tests {
                 },
                 "network": {
                     "allowedDomains": [
-                        "github.com", "api.github.com", "crates.io", "index.crates.io",
-                        "static.crates.io"
+                        "github.com", "crates.io", "index.crates.io", "static.crates.io"
                     ],
                     "strictAllowlist": true
                 }
@@ -809,7 +900,7 @@ pub(crate) mod tests {
                 "allowRead": ["."]
             },
             "network": {
-                "allowedDomains": ["dl.google.com", "github.com"],
+                "allowedDomains": ["dl.google.com", "github.com", "API.github.com", "*.github.com"],
                 "allowMachLookup": ["com.apple.CoreSimulator.CoreSimulatorService"]
             }
         } }));
@@ -1575,5 +1666,65 @@ pub(crate) mod tests {
         // serves toolchains would only invite a failing download.
         assert!(!ALLOWED_DOMAINS.contains(&"static.rust-lang.org"));
         assert!(!ALLOW_WRITE.iter().any(|path| path.contains("rustup")));
+    }
+
+    #[test]
+    fn every_entry_that_reaches_githubs_api_is_dropped() {
+        for host in [
+            "api.github.com",
+            "API.GitHub.com",
+            "api.github.com.",
+            "uploads.github.com",
+            "*",
+            "*.com",
+            "*.github.com",
+            "**.github.com",
+            "*github.com",
+            "*.api.github.com",
+            "*.COM.",
+        ] {
+            assert!(reaches_github_api(host), "{host}");
+        }
+        for host in [
+            "github.com",
+            "GitHub.com.",
+            "crates.io",
+            "*.crates.io",
+            "dl.google.com",
+        ] {
+            assert!(!reaches_github_api(host), "{host}");
+        }
+        let mut settings = j(json!({ "sandbox": { "network": {
+            "allowedDomains": ["*", "*.com", "**.github.com", "api.github.com.", "crates.io"]
+        } } }));
+        add_sandbox(&mut settings, &Checkout::NoRepository).unwrap();
+        let hosts = &sandbox_of(&settings)["network"]["allowedDomains"];
+        assert_eq!(
+            hosts,
+            &json!([
+                "crates.io",
+                "github.com",
+                "index.crates.io",
+                "static.crates.io"
+            ])
+        );
+    }
+
+    #[test]
+    fn the_agent_workdir_is_one_of_the_denied_folders() {
+        assert!(CREDENTIALS.contains(&(AGENT_WORKDIR, true)));
+        let home = scratch("agent-workdir");
+        let folder = agent_workdir(&home).unwrap();
+        assert_eq!(folder, home.join(".local/state/ostinato-agent"));
+        let mode = std::fs::metadata(&folder).unwrap().permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o700
+        );
+        assert_eq!(agent_workdir(&home).unwrap(), folder);
+        let linked = scratch("agent-workdir-link");
+        std::fs::create_dir_all(linked.join(".local/state")).unwrap();
+        std::os::unix::fs::symlink(&folder, linked.join(".local/state/ostinato-agent")).unwrap();
+        assert!(agent_workdir(&linked).is_err());
     }
 }
