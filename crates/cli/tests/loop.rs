@@ -73,7 +73,7 @@ keychain_account = "ostinato-agent"
 const RISK: &str = "# Risk policy\n\n## Waits for the owner\n\n- secrets\n\n## Large\n\n\
                     - over 400 lines\n\n## Unsure means wait\n\n- wait\n";
 
-const PLAN: &str = "PLAN-TEXT-NEVER-PRINTED";
+const PLAN: &str = "- PLAN-TEXT-NEVER-PRINTED";
 
 const ORIGIN: &str = "https://github.com/jonyardley/handwritten-daily-notes.git";
 
@@ -3094,10 +3094,33 @@ fn loop_issue_parks_the_reviewer_s_findings_before_qa() -> TestResult {
         &world,
         &run,
         "The reviewer found problems, and the loop has no fix round yet, so osti opened no \
-         draft. It said:\n\n```\nsrc/a.rs:3 drops the error\n```",
+         draft. The run record on the machine that ran it says what the reviewer said.",
         &reviewer_parked("failed_rounds", true),
     )?;
+    kept_out(&world, "src/a.rs:3 drops the error")?;
     assert_eq!(costed(&world)?, [SESSION, REVIEWER]);
+    Ok(())
+}
+
+/// Checks the checker's own words `said` are in the record's question,
+/// fenced, and not in the issue comment.
+fn kept_out(world: &World, said: &str) -> TestResult {
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(!comment.contains(said), "{comment}");
+    let record = std::fs::read_to_string(world.record())?;
+    let parked = record
+        .lines()
+        .find(|line| line.contains("\"parked\""))
+        .ok_or("no parked line")?;
+    let parked: serde_json::Value = serde_json::from_str(parked)?;
+    let question = parked
+        .get("question")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("no question")?;
+    assert!(
+        question.contains(&format!("It said:\n\n```\n{said}\n```")),
+        "{question}"
+    );
     Ok(())
 }
 
@@ -3109,8 +3132,12 @@ fn loop_issue_parks_a_qa_fail_line() -> TestResult {
         &world,
         &run,
         "QA failed a \"Done looks like\" line, and the loop has no fix round yet, so osti \
-         opened no draft. It said:\n\n```\nPass: the notes show.\nFail: the list does not sort.\n```",
+         opened no draft. The run record on the machine that ran it says what QA said.",
         &checked_park("failed_rounds"),
+    )?;
+    kept_out(
+        &world,
+        "Pass: the notes show.\nFail: the list does not sort.",
     )
 }
 
@@ -3121,8 +3148,45 @@ fn loop_issue_parks_a_verdict_it_cannot_read() -> TestResult {
     no_draft(
         &world,
         &run,
-        "QA ended with a message osti cannot read as a verdict, so osti opened no draft. It \
-         said:\n\n```\nAll good, I think.\n```",
+        "QA ended with a message osti cannot read as a verdict, so osti opened no draft.",
+    )?;
+    kept_out(&world, "All good, I think.")
+}
+
+#[test]
+fn loop_issue_parks_qa_that_passes_fewer_lines_than_the_plan_has() -> TestResult {
+    let fakes = Fakes {
+        plan: issue(
+            "- The notes show.\n- The list sorts.",
+            "jonyardley",
+            "10:00",
+            "jonyardley",
+        ),
+        ..Fakes::default()
+    };
+    let said = [(QA, "Pass: the notes show.")];
+    let (world, run) = checked_run("qa-short", &fakes, &said)?;
+    no_draft(
+        &world,
+        &run,
+        "QA wrote 1 \"Pass:\" lines where the plan has 2 \"Done looks like\" lines, so osti \
+         opened no draft.",
+    )
+}
+
+#[test]
+fn loop_issue_reads_the_verdict_from_the_last_entry_only() -> TestResult {
+    let world = world("qa-last-entry", &Fakes::default(), TOML)?;
+    transcript(&world)?;
+    let path = project_dir(&world).join(format!("{QA}.jsonl"));
+    let pass = std::fs::read_to_string(&path)?;
+    let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#;
+    std::fs::write(&path, format!("{pass}{tool}\n"))?;
+    let run = run_in(&world, &[])?;
+    no_draft(
+        &world,
+        &run,
+        "osti could not read the last message of QA, so it opened no draft.",
     )
 }
 

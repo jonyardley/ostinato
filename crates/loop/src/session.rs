@@ -468,18 +468,41 @@ pub fn latest_write(
 /// no assistant text in it.
 #[must_use]
 pub fn last_said(dirs: &ClaudeDirs, cwd: &Path, transcript_id: &str) -> Option<String> {
+    transcript_lines(dirs, cwd, transcript_id)?
+        .iter()
+        .rev()
+        .filter(|line| line.get("type").and_then(Value::as_str) == Some("assistant"))
+        .find_map(assistant_text)
+}
+
+/// The text of the transcript's very last assistant entry that is not a
+/// subagent's, for a verdict: `None` when that entry has no text, so an
+/// earlier message is never read as the session's last word.
+#[must_use]
+pub fn final_said(dirs: &ClaudeDirs, cwd: &Path, transcript_id: &str) -> Option<String> {
+    let lines = transcript_lines(dirs, cwd, transcript_id)?;
+    let last = lines.iter().rev().find(|line| {
+        line.get("type").and_then(Value::as_str) == Some("assistant")
+            && line.get("isSidechain").and_then(Value::as_bool) != Some(true)
+    })?;
+    assistant_text(last)
+}
+
+/// Each JSON line of session `transcript_id`'s transcript, run in `cwd`;
+/// `None` when there is no such file.
+fn transcript_lines(dirs: &ClaudeDirs, cwd: &Path, transcript_id: &str) -> Option<Vec<Value>> {
     let folder = project_folder(cwd).ok()?;
     let path = dirs
         .projects
         .join(folder)
         .join(format!("{transcript_id}.jsonl"));
     let bytes = fs::read(path).ok()?;
-    String::from_utf8_lossy(&bytes)
-        .lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|line| line.get("type").and_then(Value::as_str) == Some("assistant"))
-        .find_map(|line| assistant_text(&line))
+    Some(
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect(),
+    )
 }
 
 fn assistant_text(line: &Value) -> Option<String> {
@@ -1347,5 +1370,42 @@ mod tests {
         );
         fs::write(&path, bytes).unwrap();
         assert_eq!(said().as_deref(), Some("Still read."));
+    }
+
+    #[test]
+    fn a_verdict_is_read_from_the_very_last_main_assistant_entry_only() {
+        let root = scratch("final-said");
+        let dirs = ClaudeDirs {
+            projects: root.join("projects"),
+            temp: root.join("temp"),
+        };
+        let cwd = Path::new("/work/repo-7");
+        let project = dirs.projects.join("-work-repo-7");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join("s-1.jsonl");
+        let said = |lines: &[&str]| {
+            fs::write(&path, lines.join("\n")).unwrap();
+            final_said(&dirs, cwd, "s-1")
+        };
+        let text = |words: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{words}"}}]}}}}"#
+            )
+        };
+        let pass = text("Pass: it works.");
+        let tool =
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#;
+        let side = r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"No findings."}]}}"#;
+        let user = r#"{"type":"user","message":{"content":"ok"}}"#;
+        assert_eq!(said(&[&pass, user]).as_deref(), Some("Pass: it works."));
+        assert_eq!(said(&[&pass, side]).as_deref(), Some("Pass: it works."));
+        assert_eq!(said(&[&pass, tool]), None);
+        assert_eq!(said(&[&pass, &text("  ")]), None);
+        assert_eq!(said(&[side]), None);
+        fs::write(&path, [pass.as_str(), tool].join("\n")).unwrap();
+        assert_eq!(
+            last_said(&dirs, cwd, "s-1").as_deref(),
+            Some("Pass: it works.")
+        );
     }
 }

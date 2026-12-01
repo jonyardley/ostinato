@@ -43,17 +43,26 @@ impl Checker {
 /// What a checker's last message says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checked {
-    /// The reviewer said only "No findings.", or every line QA wrote passed.
+    /// The reviewer said only "No findings.", or QA wrote one "Pass:" line
+    /// for each "Done looks like" line and nothing else.
     Clean,
     /// The reviewer's findings, or QA's report with a "Fail:" line.
     Found(String),
+    /// QA passed every line it wrote, but wrote `passed` lines where the
+    /// plan has `done`.
+    Miscounted {
+        said: String,
+        passed: usize,
+        done: usize,
+    },
     /// A message osti cannot read as a verdict, or none at all.
     Unreadable(Option<String>),
 }
 
-/// Reads `checker`'s verdict from its last message `said`.
+/// Reads `checker`'s verdict from its last message `said`; `done` is how
+/// many "Done looks like" lines the plan has, one "Pass:" line each.
 #[must_use]
-pub fn read_verdict(checker: Checker, said: Option<&str>) -> Checked {
+pub fn read_verdict(checker: Checker, said: Option<&str>, done: usize) -> Checked {
     let Some(text) = said.map(str::trim).filter(|text| !text.is_empty()) else {
         return Checked::Unreadable(None);
     };
@@ -69,10 +78,16 @@ pub fn read_verdict(checker: Checker, said: Option<&str>) -> Checked {
                 .collect();
             if lines.iter().any(|line| line.starts_with("Fail:")) {
                 found()
-            } else if lines.iter().all(|line| line.starts_with("Pass:")) {
+            } else if !lines.iter().all(|line| line.starts_with("Pass:")) {
+                Checked::Unreadable(Some(text.to_owned()))
+            } else if lines.len() == done {
                 Checked::Clean
             } else {
-                Checked::Unreadable(Some(text.to_owned()))
+                Checked::Miscounted {
+                    said: text.to_owned(),
+                    passed: lines.len(),
+                    done,
+                }
             }
         }
     }
@@ -80,50 +95,84 @@ pub fn read_verdict(checker: Checker, said: Option<&str>) -> Checked {
 
 const ASK: &str = "Should the loop try again, or does the plan need a change?";
 
-/// The park code and question for a verdict that is not clean, with the
-/// checker's own words fenced; `None` when it is clean. Findings park
-/// with `failed_rounds` until the fix rounds (#71) exist.
+/// How osti parks a verdict that is not clean: the code, the question the
+/// issue is told in fixed words, and the question the run record keeps,
+/// which alone quotes the checker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerdictPark {
+    pub code: ParkCode,
+    pub told: String,
+    pub recorded: String,
+}
+
+/// How osti parks `checker`'s `verdict`; `None` when it is clean.
+/// Findings park with `failed_rounds` until the fix rounds (#71) exist.
 #[must_use]
-pub fn verdict_question(checker: Checker, verdict: &Checked) -> Option<(ParkCode, String)> {
-    let said = |text: &str| {
-        quoted(text).map_or_else(
-            || " ".to_owned(),
-            |quote| format!(" It said:\n\n{quote}\n\n"),
-        )
-    };
+pub fn verdict_question(checker: Checker, verdict: &Checked) -> Option<VerdictPark> {
     let subject = checker.subject();
-    match verdict {
-        Checked::Clean => None,
+    let (code, head, tail, said) = match verdict {
+        Checked::Clean => return None,
         Checked::Found(text) => {
             let what = match checker {
                 Checker::Reviewer => "found problems",
                 Checker::Qa => "failed a \"Done looks like\" line",
             };
-            Some((
+            (
                 ParkCode::FailedRounds,
                 format!(
                     "{subject} {what}, and the loop has no fix round yet, so osti opened no \
-                     draft.{}Should the plan change, or should someone take this by hand?",
-                    said(text)
+                     draft."
                 ),
-            ))
+                "Should the plan change, or should someone take this by hand?",
+                Some(text),
+            )
         }
-        Checked::Unreadable(Some(text)) => Some((
+        Checked::Miscounted { said, passed, done } => (
+            ParkCode::NoDraft,
+            format!(
+                "QA wrote {passed} \"Pass:\" lines where the plan has {done} \"Done looks like\" \
+                 lines, so osti opened no draft."
+            ),
+            ASK,
+            Some(said),
+        ),
+        Checked::Unreadable(Some(text)) => (
             ParkCode::NoDraft,
             format!(
                 "{subject} ended with a message osti cannot read as a verdict, so osti opened \
-                 no draft.{}{ASK}",
-                said(text)
+                 no draft."
             ),
-        )),
-        Checked::Unreadable(None) => Some((
+            ASK,
+            Some(text),
+        ),
+        Checked::Unreadable(None) => (
             ParkCode::NoDraft,
             format!(
-                "osti could not read the last message of {}, so it opened no draft. {ASK}",
+                "osti could not read the last message of {}, so it opened no draft.",
                 checker.name()
             ),
-        )),
-    }
+            ASK,
+            None,
+        ),
+    };
+    let told = if said.is_some() {
+        format!(
+            "{head} The run record on the machine that ran it says what {} said. {tail}",
+            checker.name()
+        )
+    } else {
+        format!("{head} {tail}")
+    };
+    let quote = said.and_then(|text| quoted(text));
+    let recorded = quote.map_or_else(
+        || format!("{head} {tail}"),
+        |quote| format!("{head} It said:\n\n{quote}\n\n{tail}"),
+    );
+    Some(VerdictPark {
+        code,
+        told,
+        recorded,
+    })
 }
 
 /// The question for a session that changed the builder's work: `who`
@@ -143,21 +192,24 @@ mod tests {
     #[test]
     fn the_reviewer_is_clean_only_with_no_findings() {
         for clean in ["No findings.", "  No findings\n", "No findings"] {
-            assert_eq!(read_verdict(Checker::Reviewer, Some(clean)), Checked::Clean);
+            assert_eq!(
+                read_verdict(Checker::Reviewer, Some(clean), 1),
+                Checked::Clean
+            );
         }
         for found in ["No findings!", "no findings.", "No findings.\nBut one nit."] {
             assert_eq!(
-                read_verdict(Checker::Reviewer, Some(found)),
+                read_verdict(Checker::Reviewer, Some(found), 1),
                 Checked::Found(found.trim().to_owned()),
                 "{found}"
             );
         }
         assert_eq!(
-            read_verdict(Checker::Reviewer, Some("  ")),
+            read_verdict(Checker::Reviewer, Some("  "), 1),
             Checked::Unreadable(None)
         );
         assert_eq!(
-            read_verdict(Checker::Reviewer, None),
+            read_verdict(Checker::Reviewer, None, 1),
             Checked::Unreadable(None)
         );
     }
@@ -165,10 +217,10 @@ mod tests {
     #[test]
     fn qa_is_clean_only_when_every_line_passes() {
         let clean = "Pass: the notes show.\n\n  Pass: the list sorts.\n";
-        assert_eq!(read_verdict(Checker::Qa, Some(clean)), Checked::Clean);
+        assert_eq!(read_verdict(Checker::Qa, Some(clean), 2), Checked::Clean);
         let failed = "Pass: the notes show.\nFail: the list does not sort.";
         assert_eq!(
-            read_verdict(Checker::Qa, Some(failed)),
+            read_verdict(Checker::Qa, Some(failed), 2),
             Checked::Found(failed.to_owned())
         );
         for unread in [
@@ -178,27 +230,74 @@ mod tests {
             "- Pass: the notes show.",
         ] {
             assert_eq!(
-                read_verdict(Checker::Qa, Some(unread)),
+                read_verdict(Checker::Qa, Some(unread), 1),
                 Checked::Unreadable(Some(unread.to_owned())),
                 "{unread}"
             );
         }
-        assert_eq!(read_verdict(Checker::Qa, None), Checked::Unreadable(None));
+        assert_eq!(
+            read_verdict(Checker::Qa, None, 1),
+            Checked::Unreadable(None)
+        );
     }
 
     #[test]
-    fn findings_park_with_failed_rounds_and_the_words_fenced() {
-        let found = Checked::Found("src/a.rs:3 drops the error".to_owned());
-        let (code, asked) = verdict_question(Checker::Reviewer, &found).unwrap();
-        assert_eq!(code, ParkCode::FailedRounds);
-        assert!(asked.starts_with("The reviewer found problems, and the loop has no fix round"));
-        assert!(asked.contains("\n\n```\nsrc/a.rs:3 drops the error\n```\n\n"));
-        let (code, asked) =
+    fn qa_passes_only_with_one_pass_line_per_done_line() {
+        let one = "Pass: the notes show.";
+        for done in [0, 2, 3] {
+            assert_eq!(
+                read_verdict(Checker::Qa, Some(one), done),
+                Checked::Miscounted {
+                    said: one.to_owned(),
+                    passed: 1,
+                    done
+                },
+                "{done}"
+            );
+        }
+        let failed = "Fail: the notes do not show.";
+        assert_eq!(
+            read_verdict(Checker::Qa, Some(failed), 3),
+            Checked::Found(failed.to_owned())
+        );
+        let park = verdict_question(Checker::Qa, &read_verdict(Checker::Qa, Some(one), 2)).unwrap();
+        assert_eq!(park.code, ParkCode::NoDraft);
+        assert!(
+            park.told
+                .starts_with("QA wrote 1 \"Pass:\" lines where the plan has 2"),
+            "{}",
+            park.told
+        );
+    }
+
+    #[test]
+    fn the_checker_s_words_go_to_the_record_only() {
+        let found = Checked::Found("src/a.rs:3 drops the error @someone".to_owned());
+        let park = verdict_question(Checker::Reviewer, &found).unwrap();
+        assert_eq!(park.code, ParkCode::FailedRounds);
+        assert_eq!(
+            park.told,
+            "The reviewer found problems, and the loop has no fix round yet, so osti opened no \
+             draft. The run record on the machine that ran it says what the reviewer said. \
+             Should the plan change, or should someone take this by hand?"
+        );
+        assert!(
+            park.recorded
+                .contains("\n\n```\nsrc/a.rs:3 drops the error @someone\n```\n\n"),
+            "{}",
+            park.recorded
+        );
+        let park =
             verdict_question(Checker::Qa, &Checked::Unreadable(Some("Hmm".to_owned()))).unwrap();
-        assert_eq!(code, ParkCode::NoDraft);
-        assert!(asked.contains("```\nHmm\n```"), "{asked}");
-        let (_, asked) = verdict_question(Checker::Qa, &Checked::Unreadable(None)).unwrap();
-        assert!(asked.starts_with("osti could not read the last message of QA"));
+        assert_eq!(park.code, ParkCode::NoDraft);
+        assert!(!park.told.contains("Hmm"), "{}", park.told);
+        assert!(park.recorded.contains("```\nHmm\n```"), "{}", park.recorded);
+        let park = verdict_question(Checker::Qa, &Checked::Unreadable(None)).unwrap();
+        assert!(
+            park.told
+                .starts_with("osti could not read the last message of QA")
+        );
+        assert_eq!(park.told, park.recorded);
         assert_eq!(verdict_question(Checker::Qa, &Checked::Clean), None);
     }
 }

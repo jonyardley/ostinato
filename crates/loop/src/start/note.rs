@@ -2,6 +2,7 @@
 //! asks for, before osti opens a draft from it.
 
 use crate::park::quoted;
+use crate::ready::{closes, heading, opens};
 
 /// A line the hand-over note must have, or must not say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,23 +106,33 @@ pub fn unfinished_question(missing: &[NoteLine], note: &str) -> String {
 pub const NO_RUN: &str = "The hand-over note does not say how to run it.";
 
 /// The note's "How to run it" part: the lines under a heading of that name
-/// up to the next heading, or the rest of a line labelled with it and the
-/// lines after it up to a blank one, stopping at a "Checks:" or
-/// "Lessons:" line; `None` when the note has no such part or it is empty.
+/// up to the next Markdown heading outside a code fence, or the rest of a
+/// line labelled with it and the lines after it up to a blank one, stopping
+/// at a "Checks:" or "Lessons:" line outside a fence; `None` when the note
+/// has no such part or it is empty.
 #[must_use]
 pub fn run_part(note: &str) -> Option<String> {
     let mut lines = note.lines();
-    let (heading, first) = lines.by_ref().find_map(run_label)?;
+    let (headed, first) = lines.by_ref().find_map(run_label)?;
     let mut part = vec![first];
+    let mut fence: Option<(char, usize)> = None;
     for line in lines {
-        let ends = if heading {
-            line.trim_start().starts_with('#')
+        if let Some((mark, len)) = fence {
+            if closes(line, mark, len) {
+                fence = None;
+            }
+            part.push(line);
+            continue;
+        }
+        let ends = if headed {
+            heading(line).is_some()
         } else {
             line.trim().is_empty()
         };
         if ends || said(line, "Checks").is_some() || said(line, "Lessons").is_some() {
             break;
         }
+        fence = opens(line);
         part.push(line);
     }
     let part = part.join("\n").trim().to_owned();
@@ -161,6 +172,12 @@ mod tests {
         );
         let last = "### how to run it\njust run\nChecks: ok\nLessons: none";
         assert_eq!(run_part(last).as_deref(), Some("just run"));
+        let fenced = "## How to run it\n\n```sh\n# start the server\njust run\n```\n\
+                      #hashtag stays\n## Riskiest spot\nThe parser.";
+        assert_eq!(
+            run_part(fenced).as_deref(),
+            Some("```sh\n# start the server\njust run\n```\n#hashtag stays")
+        );
         for none in [
             "Built it.\nChecks: ok",
             "## How to run it\n\n## Next",

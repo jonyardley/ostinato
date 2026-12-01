@@ -606,7 +606,11 @@ impl ParkIn<'_> {
             handover: built.note,
             cut_from: was_cut.then_some(base),
         });
-        let on = (checking.sandbox, head.as_str());
+        let on = (
+            checking.sandbox,
+            head.as_str(),
+            ready::done_lines(checking.plan),
+        );
         self.check(Checker::Reviewer, &reviewer, watch, on, spent)?;
         let run = run_part(built.note);
         let qa = qa_brief(&QaInput {
@@ -626,7 +630,7 @@ impl ParkIn<'_> {
         checker: Checker,
         brief: &str,
         watch: Watch<'_>,
-        (sandbox, head): (&SandboxValue, &str),
+        (sandbox, head, done): (&SandboxValue, &str, usize),
         spent: &mut Spent,
     ) -> Result<(), String> {
         let (log, worktree, issue) = (self.log, self.worktree, self.log.issue);
@@ -658,7 +662,7 @@ impl ParkIn<'_> {
                 let why = format!("#{issue}'s {name} finished, but osti opened no draft; {left}");
                 Err(log.ended(Outcome::Failed, sessions, priced, why))
             }
-            Watched::Finished => self.verdict(checker, &ran.own, watch.dirs, head, spent),
+            Watched::Finished => self.verdict(checker, &ran.own, watch.dirs, (head, done), spent),
         }
     }
 
@@ -669,39 +673,54 @@ impl ParkIn<'_> {
         checker: Checker,
         own: &[String],
         dirs: &ClaudeDirs,
-        head: &str,
+        (head, done): (&str, usize),
         spent: &Spent,
     ) -> Result<(), String> {
         let (sessions, priced) = (&spent.sessions, &spent.priced);
-        let park = |code, opened, asked: &str, why: &str| {
-            let asked = Some((asked, asked));
-            self.park(code, opened, asked, Some(why), sessions, priced)
-        };
         if let Some(change) = changed(self.worktree, head) {
             let asked = changed_question(checker.subject(), change.what());
-            let opened = change.opened();
-            return Err(park(ParkCode::NoDraft, opened, &asked, change.what()));
+            let asked = Some((asked.as_str(), asked.as_str()));
+            let (opened, why) = (change.opened(), Some(change.what()));
+            return Err(self.park(ParkCode::NoDraft, opened, asked, why, sessions, priced));
         }
         self.log.stage(checker.stage(), own);
         let said = own
             .last()
-            .and_then(|id| last_said_in(dirs, &self.worktree.path, id));
-        match verdict_question(checker, &read_verdict(checker, said.as_deref())) {
-            None => Ok(()),
-            Some((code, asked)) => {
-                let why = format!("{} did not come back clean", checker.name());
-                Err(park(code, Opened::Not, &asked, &why))
-            }
-        }
+            .and_then(|id| said_in(session::final_said, dirs, &self.worktree.path, id));
+        let verdict = read_verdict(checker, said.as_deref(), done);
+        let Some(parked) = verdict_question(checker, &verdict) else {
+            return Ok(());
+        };
+        let why = format!("{} did not come back clean", checker.name());
+        let asked = Some((parked.told.as_str(), parked.recorded.as_str()));
+        Err(self.park(
+            parked.code,
+            Opened::Not,
+            asked,
+            Some(&why),
+            sessions,
+            priced,
+        ))
     }
 }
 
 /// The last message of session `id`, run in `dir`, looked for under its
 /// path as given and as resolved.
 fn last_said_in(dirs: &ClaudeDirs, dir: &Path, id: &str) -> Option<String> {
-    session::last_said(dirs, dir, id).or_else(|| {
+    said_in(session::last_said, dirs, dir, id)
+}
+
+/// What `read` finds in session `id`'s transcript, run in `dir`, looked
+/// for under its path as given and as resolved.
+fn said_in(
+    reader: fn(&ClaudeDirs, &Path, &str) -> Option<String>,
+    dirs: &ClaudeDirs,
+    dir: &Path,
+    id: &str,
+) -> Option<String> {
+    reader(dirs, dir, id).or_else(|| {
         let real = std::fs::canonicalize(dir).ok()?;
-        session::last_said(dirs, &real, id)
+        reader(dirs, &real, id)
     })
 }
 
