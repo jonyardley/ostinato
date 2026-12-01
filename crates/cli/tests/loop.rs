@@ -674,6 +674,25 @@ fn drafted(world: &World, run: &Run) -> TestResult {
     Ok(())
 }
 
+/// The sessions the first `attempt_ended` line prices, in the order the
+/// builder, the reviewer and QA ran.
+fn costed(world: &World) -> Result<Vec<String>, Box<dyn Error>> {
+    for line in ostinato_record::read(&world.record())?.lines {
+        let json: serde_json::Value = serde_json::from_str(&line.to_json()?)?;
+        if json.get("event").and_then(serde_json::Value::as_str) != Some("attempt_ended") {
+            continue;
+        }
+        let costs = json
+            .get("session_costs")
+            .and_then(serde_json::Value::as_object)
+            .ok_or(format!("no session_costs: {json}"))?;
+        let mut ids: Vec<String> = costs.keys().cloned().collect();
+        ids.sort_by_key(|id| [SESSION, REVIEWER, QA].iter().position(|known| known == id));
+        return Ok(ids);
+    }
+    Err("no attempt_ended line".into())
+}
+
 /// The builder's, the reviewer's and QA's sessions, as the record lists them.
 fn all_sessions() -> String {
     format!("{SESSION},{REVIEWER},{QA}")
@@ -846,11 +865,7 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
 
     children_have_only_the_agents_env(&world)?;
 
-    let record = std::fs::read_to_string(world.record())?;
-    assert!(
-        record.contains(&format!("\"session_costs\":{{\"{SESSION}\":")),
-        "{record}"
-    );
+    assert_eq!(costed(&world)?, [SESSION, REVIEWER, QA]);
 
     let again = run_in(&world, &[])?;
     refused(&again, "left by an earlier attempt at #7", "osti guard");
@@ -2845,5 +2860,178 @@ fn loop_issue_parks_a_clean_turn_with_no_commit_with_todays_leftovers() -> TestR
          `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch `loop/7`, \
          there and on GitHub, or the next run cannot start."
     );
+    Ok(())
+}
+
+// The reviewer and QA
+
+/// A world for `fakes` with the builder's transcript priced, whose
+/// sessions end by saying what `said` gives each, and one run in it.
+fn checked_run(
+    name: &str,
+    fakes: &Fakes,
+    said: &[(&str, &str)],
+) -> Result<(World, Run), Box<dyn Error>> {
+    let world = world(name, fakes, TOML)?;
+    transcript(&world)?;
+    for (session, text) in said {
+        said_by(&world, session, text)?;
+    }
+    let run = run_in(&world, &[])?;
+    Ok((world, run))
+}
+
+/// The lines of attempt 1 parked with `code` once the reviewer ran,
+/// before QA; `reviewed` says whether the reviewer's stage was written.
+fn reviewer_parked(code: &str, reviewed: bool) -> Vec<String> {
+    let two = format!(" sessions=[{SESSION},{REVIEWER}]");
+    let mut lines = vec![
+        "run_started".to_owned(),
+        "picked attempt=1".to_owned(),
+        format!("stage stage=built attempt=1 sessions=[{SESSION}]"),
+    ];
+    if reviewed {
+        lines.push(format!(
+            "stage stage=reviewed attempt=1 sessions=[{REVIEWER}]"
+        ));
+    }
+    lines.extend([
+        format!("parked attempt=1 reason={code}{two}"),
+        format!("attempt_ended attempt=1 outcome=parked{two}"),
+        "run_ended attempts=1".to_owned(),
+    ]);
+    lines
+}
+
+/// The lines of attempt 1 parked with `no_draft` once QA changed the
+/// work, so only the builder's and the reviewer's stages were written.
+fn qa_changed() -> Vec<String> {
+    let all = all_sessions();
+    let mut lines = vec!["run_started".to_owned(), "picked attempt=1".to_owned()];
+    lines.extend(stages("1").into_iter().take(2));
+    lines.extend([
+        format!("parked attempt=1 reason=no_draft sessions=[{all}]"),
+        format!("attempt_ended attempt=1 outcome=parked sessions=[{all}]"),
+        "run_ended attempts=1".to_owned(),
+    ]);
+    lines
+}
+
+#[test]
+fn loop_issue_parks_the_reviewer_s_findings_before_qa() -> TestResult {
+    let said = [(REVIEWER, "src/a.rs:3 drops the error")];
+    let (world, run) = checked_run("reviewer-found", &Fakes::default(), &said)?;
+    assert!(!run.calls.contains("claude --bg qa"), "{}", run.calls);
+    parked_with(
+        &world,
+        &run,
+        "The reviewer found problems, and the loop has no fix round yet, so osti opened no \
+         draft. It said:\n\n```\nsrc/a.rs:3 drops the error\n```",
+        &reviewer_parked("failed_rounds", true),
+    )?;
+    assert_eq!(costed(&world)?, [SESSION, REVIEWER]);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_qa_fail_line() -> TestResult {
+    let said = [(QA, "Pass: the notes show.\nFail: the list does not sort.")];
+    let (world, run) = checked_run("qa-failed", &Fakes::default(), &said)?;
+    parked_with(
+        &world,
+        &run,
+        "QA failed a \"Done looks like\" line, and the loop has no fix round yet, so osti \
+         opened no draft. It said:\n\n```\nPass: the notes show.\nFail: the list does not sort.\n```",
+        &checked_park("failed_rounds"),
+    )
+}
+
+#[test]
+fn loop_issue_parks_a_verdict_it_cannot_read() -> TestResult {
+    let said = [(QA, "All good, I think.")];
+    let (world, run) = checked_run("qa-unreadable", &Fakes::default(), &said)?;
+    no_draft(
+        &world,
+        &run,
+        "QA ended with a message osti cannot read as a verdict, so osti opened no draft. It \
+         said:\n\n```\nAll good, I think.\n```",
+    )
+}
+
+#[test]
+fn loop_issue_parks_a_reviewer_whose_transcript_is_missing() -> TestResult {
+    let world = world("reviewer-unsaid", &Fakes::default(), TOML)?;
+    std::fs::remove_file(project_dir(&world).join(format!("{REVIEWER}.jsonl")))?;
+    let run = run_in(&world, &[])?;
+    assert!(!run.calls.contains("claude --bg qa"), "{}", run.calls);
+    parked_with(
+        &world,
+        &run,
+        "osti could not read the last message of the reviewer, so it opened no draft.",
+        &reviewer_parked("no_draft", true),
+    )
+}
+
+#[test]
+fn loop_issue_parks_a_reviewer_that_commits() -> TestResult {
+    let fakes = Fakes {
+        reviewer: format!("{COMMIT} -m 'Tidy it'"),
+        ..Fakes::default()
+    };
+    let (world, run) = run("reviewer-commits", &fakes)?;
+    assert!(!run.calls.contains("claude --bg qa"), "{}", run.calls);
+    parked_with(
+        &world,
+        &run,
+        "The reviewer left HEAD off the branch's last commit, or moved the branch, so osti \
+         cannot be sure the reviewer and QA checked what would ship, and opened no draft.",
+        &reviewer_parked("no_draft", false),
+    )
+}
+
+#[test]
+fn loop_issue_parks_qa_that_edits_a_file() -> TestResult {
+    let fakes = Fakes {
+        qa: "echo 'built' > out.txt".to_owned(),
+        ..Fakes::default()
+    };
+    let (world, run) = run("qa-edits", &fakes)?;
+    parked_with(
+        &world,
+        &run,
+        "QA left uncommitted changes in the worktree, so osti cannot be sure the reviewer and \
+         QA checked what would ship, and opened no draft.",
+        &qa_changed(),
+    )?;
+    assert!(world.worktree().join("out.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn loop_issue_cuts_a_long_diff_in_the_reviewer_s_brief() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\nseq 1 200 > lines.txt\ngit add lines.txt\n{COMMIT} -m 'Add the thing'\n\
+             {STARTED}"
+        ),
+        ..Fakes::default()
+    };
+    for (name, cap, cut) in [("diff-cut", Some("400"), true), ("diff-whole", None, false)] {
+        let world = world(name, &fakes, TOML)?;
+        let env: Vec<(&str, &str)> = cap
+            .map(|cap| ("OSTINATO_LOOP_DIFF_CAP", cap))
+            .into_iter()
+            .collect();
+        let run = run_in(&world, &env)?;
+        drafted(&world, &run)?;
+        let brief = std::fs::read_to_string(world.dir.join("reviewer-brief"))?;
+        assert!(brief.contains("+1\n+2\n"), "{brief}");
+        assert_eq!(brief.contains("+200\n"), !cut, "{brief}");
+        assert_eq!(
+            brief.contains("The diff above is cut short, at the end of a line."),
+            cut,
+            "{brief}"
+        );
+    }
     Ok(())
 }
