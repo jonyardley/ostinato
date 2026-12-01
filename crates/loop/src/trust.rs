@@ -52,12 +52,39 @@ pub enum Untrusted {
 ///
 /// The first rule the issue fails, as [`Untrusted`].
 pub fn check(facts: &IssueFacts, owner: &str, agent: &str, ready: &str) -> Result<(), Untrusted> {
+    failures(facts, owner, agent, ready)
+        .into_iter()
+        .next()
+        .map_or(Ok(()), Err)
+}
+
+/// Every rule the issue fails, in the order [`check`] meets them; a time
+/// GitHub gave in an unusual form ends the list.
+#[must_use]
+pub fn failures(facts: &IssueFacts, owner: &str, agent: &str, ready: &str) -> Vec<Untrusted> {
+    let mut found = Vec::new();
+    if let Err(bad) = collect(facts, (owner, agent, ready), &mut found) {
+        found.push(bad);
+    }
+    found
+}
+
+fn collect(
+    facts: &IssueFacts,
+    (owner, agent, ready): (&str, &str, &str),
+    found: &mut Vec<Untrusted>,
+) -> Result<(), Untrusted> {
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let mut add = |why: Untrusted| {
+        if !found.contains(&why) {
+            found.push(why);
+        }
+    };
     if !facts.open {
-        return Err(Untrusted::Closed);
+        add(Untrusted::Closed);
     }
     if !facts.labels.iter().any(|name| same(name, ready)) {
-        return Err(Untrusted::NotLabelled(ready.to_owned()));
+        add(Untrusted::NotLabelled(ready.to_owned()));
     }
     let mut label: Option<(&str, Option<&str>)> = None;
     for event in &facts.labelled {
@@ -69,38 +96,50 @@ pub fn check(facts: &IssueFacts, owner: &str, agent: &str, ready: &str) -> Resul
             label = Some((at, event.by.as_deref()));
         }
     }
-    let (label_at, label_by) = label.ok_or_else(|| Untrusted::NoLabelEvent(ready.to_owned()))?;
     let unnamed = || "an account GitHub no longer names".to_owned();
-    match label_by {
-        Some(by) if same(by, owner) => {}
-        other => {
-            return Err(Untrusted::LabelledBy {
-                label: ready.to_owned(),
-                by: other.map_or_else(unnamed, str::to_owned),
-            });
+    let label_at = match label {
+        None => {
+            add(Untrusted::NoLabelEvent(ready.to_owned()));
+            None
         }
-    }
+        Some((at, by)) => {
+            if !by.is_some_and(|by| same(by, owner)) {
+                add(Untrusted::LabelledBy {
+                    label: ready.to_owned(),
+                    by: by.map_or_else(unnamed, str::to_owned),
+                });
+            }
+            Some(at)
+        }
+    };
     let trusted = |by: Option<&str>| match by {
         Some(by) if same(by, owner) || same(by, agent) => Ok(()),
         other => Err(other.map_or_else(unnamed, str::to_owned)),
     };
     let mut latest = time(&facts.written.at)?;
     for text in std::iter::once(&facts.written).chain(&facts.edits) {
-        trusted(text.by.as_deref()).map_err(Untrusted::WrittenBy)?;
+        if let Err(by) = trusted(text.by.as_deref()) {
+            add(Untrusted::WrittenBy(by));
+        }
         latest = latest.max(time(&text.at)?);
     }
     for rename in &facts.renamed {
-        trusted(rename.by.as_deref()).map_err(Untrusted::RenamedBy)?;
+        if let Err(by) = trusted(rename.by.as_deref()) {
+            add(Untrusted::RenamedBy(by));
+        }
     }
     if let Some(at) = &facts.edited_at {
         latest = latest.max(time(at)?);
     }
+    let Some(label_at) = label_at else {
+        return Ok(());
+    };
     if latest >= label_at {
-        return Err(Untrusted::EditedAfterLabel(ready.to_owned()));
+        add(Untrusted::EditedAfterLabel(ready.to_owned()));
     }
     for rename in &facts.renamed {
         if time(&rename.at)? >= label_at {
-            return Err(Untrusted::RenamedAfterLabel(ready.to_owned()));
+            add(Untrusted::RenamedAfterLabel(ready.to_owned()));
         }
     }
     Ok(())
@@ -267,6 +306,43 @@ mod tests {
         for (f, why) in cases {
             assert_eq!(checked(&f), Err(why), "{f:?}");
         }
+    }
+
+    #[test]
+    fn lists_every_rule_an_issue_fails_once() {
+        let mut f = facts(
+            "outsider",
+            &[act("outsider", "13:00"), act("ghost", "14:00")],
+            &[("owner", "12:00")],
+        );
+        f.open = false;
+        f.labels.clear();
+        f.renamed.push(act("outsider", "15:00"));
+        let label = || "ready".to_owned();
+        assert_eq!(
+            failures(&f, "owner", "agent", "ready"),
+            [
+                Untrusted::Closed,
+                Untrusted::NotLabelled(label()),
+                Untrusted::WrittenBy("outsider".into()),
+                Untrusted::WrittenBy("ghost".into()),
+                Untrusted::RenamedBy("outsider".into()),
+                Untrusted::EditedAfterLabel(label()),
+                Untrusted::RenamedAfterLabel(label()),
+            ]
+        );
+        let mut stranger = facts("owner", &[], &[("stranger", "12:00")]);
+        stranger.written.at = "today".into();
+        assert_eq!(
+            failures(&stranger, "owner", "agent", "ready"),
+            [
+                Untrusted::LabelledBy {
+                    label: label(),
+                    by: "stranger".into()
+                },
+                Untrusted::BadTime("today".into()),
+            ]
+        );
     }
 
     fn renamed(by: &str, at: &str) -> IssueFacts {
