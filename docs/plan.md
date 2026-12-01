@@ -71,12 +71,17 @@ under 800 added lines.
 | 7 | 10. Fix rounds (#71) | Each round a fresh builder session, never a resume; two rounds, then park | 150 | 3c part 2 |
 | 7 | 11. Retro (#72) | Its own session before the draft: product lessons in the same pull request, loop lessons as their own | 300 | 3c part 2 |
 | 8 | 5. The milestone run (#66) | A reviewed and QA'd draft with its retro, or a park, from one command; then tag v0.1.0 | Live check | 3b part 2, 3c part 2, 10, 11, 4 |
-| Next | Ostinato's own folder (#26, part 1) | This repo's `ostinato/` folder, CODEOWNERS, `osti project check --working-tree` in `just check`, the loop mode note. Jon moved #26 ahead of the milestone on 30 Nov 2026 | 150 | Nothing |
-| Next | Ready hook from outside the worktree (#40) | The ready hook and osti's hook run from binaries built from main, kept outside the worktree | Not sized | Nothing |
-| Next | First-run follow-ups, through the loop | Jon chose on 30 Nov 2026 to run these through `osti loop` on Ostinato, in this order: #113 (crates/project's git calls let GIT_ variables through), #118 (show the hand-over note so it wraps and renders, safely), #111 (the draft title and the trust check), #114 (the probe checks the agent reaches the project repo), #115 (a park that could not tell the owner says so loudly), #116 (a first-run checklist) | Not sized | #26 part 1 and #40 merged; Jon's GitHub steps for #26 |
+| Done | Ostinato's own folder (#26, part 1) | This repo's `ostinato/` folder, CODEOWNERS, `osti project check --working-tree` in `just check`, the loop mode note | 150 | Nothing |
+| Done | Ready hook from outside the worktree (#40) | The ready hook and osti's hook run from binaries built from main, kept outside the worktree | Not sized | Nothing |
+| Done | First-run follow-ups, through the loop | #111, #113, #114, #115, #116, #118, then #124, #125, #126, #128, #132 and #133, built by `osti loop` on Ostinato by 1 Dec 2026 | Not sized | Nothing |
+| Next 1 | A finished builder parked as an unknown state (#142) | Claude Code marks a session blocked when its turn ends on a message for the owner; osti reads that as finished, and names any state it does not know. Built by hand, since the bug parks every loop run | 120 | Nothing |
+| Next 2 | The token outside gh (#101) | A guarded session reaches GitHub's API with curl and the agent's token; close it, and run the agent's gh from a checked absolute path. Guard code, so the second reviewer | Not sized | Research |
+| Next 2 | Small docs, through the loop (#88, #89) | Live proof that #142 is fixed | 60 | #142 merged |
+| Next 2 | First real run (#92) | Jon chose on 1 Dec 2026 to run it once on handwritten-daily-notes, builder alone, to prove the loop on a second project | Live check | #142 merged |
+| Next 3 | 3b part 1, then part 2 (#65) | The ready rules, then pick the next ready issue and keep going, as in steps 5 and 6 above | 1,250 | #142 merged |
+| Next 4 | Restart pick (#94) | Moved up from "After" on 1 Dec 2026: pick back up a stopped attempt from its branch | Not sized | 3b part 2 |
 | Deferred | 12. QA against the mockup (#73) | QA checks a built screen against the chosen mockup | Not sized | The first screen issue |
 | Deferred | 14. Risk check (#75) | A GitHub workflow and a prompt in the project, with no Rust in osti; the required check, two weeks of marking (none on handwritten-daily-notes) | In the project | Real pull requests from the loop |
-| After | Restart pick (#94) | The loop picks back up an issue whose attempt was stopped part way | Not sized | 5 |
 | After | `osti watch` (#78, #79) | A live terminal view of the loop, and a detail panel for the chosen issue | Not sized | 5 |
 | After | Agent PM (#84) | An agent drafts plans for the owner to approve | Not sized | 5 |
 | After | 16. Weekly report (#4) and docs tidy (#76) | `osti report` and a weekly tidy session | 800, split | About 20 real attempts |
