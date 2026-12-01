@@ -21,8 +21,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Add one line to a project's run record, and post the issue note for a
-    /// stage. Boxed, as the largest by far.
+    /// Add one line to a project's run record, and post the issue note for
+    /// picked, stage, draft, parked and attempt ended.
+    // Boxed, as the largest by far.
     Write(Box<WriteArgs>),
     /// Price one Claude Code session at API prices and print it as JSON.
     Price(PriceArgs),
