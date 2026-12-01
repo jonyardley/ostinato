@@ -155,7 +155,8 @@ pick rules, with Intrada's own parts taken out (hdn#12, decision 2):
   Design section with the chosen mockup.
 - No open issue blocks it, and it does not carry the needs-owner label.
 - Since the newest ready label, no one but the owner has taken off the
-  needs-owner label, unlinked a blocker or closed one.
+  needs-owner label or unlinked a blocker. A closed blocker counts as
+  closed whoever closed it.
 
 osti checks every rule before it briefs the builder, and prints every rule
 the issue fails. A heading inside fenced code or an HTML comment is not a
@@ -458,6 +459,10 @@ Starting a session, has both commands and this rule.
   so the agent account could post a mark that keeps osti from commenting;
   the issue is still refused. Screen paths come from the Files section
   only, and any web link in the Design section counts as the chosen
-  mockup.
+  mockup. A change to a blocker link or the needs-owner label by anyone but
+  the owner refuses the issue until the owner adds the ready label again,
+  even if the owner has since put it back. A path in the Files section is
+  cut at `#` or `:`, so a path with `#` in its name (a C# folder) can skip
+  the Design rule.
 - **The Mac must be awake.** The loop keeps it awake while it runs; it does
   not start itself.

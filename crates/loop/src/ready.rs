@@ -40,7 +40,7 @@ pub struct Extra {
     pub changes: Vec<Change>,
 }
 
-/// A label removed, or a blocker unlinked or closed, by whom and when.
+/// A label removed, or a blocker unlinked, by whom and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub what: Changed,
@@ -52,7 +52,6 @@ pub struct Change {
 pub enum Changed {
     Unlabelled(String),
     Unlinked(String),
-    Closed(String),
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -146,7 +145,6 @@ pub fn check(facts: &IssueFacts, plan: &str, extra: &Extra, rules: &Rules<'_>) -
             }
             Changed::Unlabelled(_) => continue,
             Changed::Unlinked(key) => format!("blocker {key} was unlinked"),
-            Changed::Closed(key) => format!("blocker {key} was closed"),
         };
         failed.push(NotReady::ChangedBy {
             what,
@@ -298,15 +296,6 @@ pub fn extra(json: &str, repo: &str) -> Result<Extra, String> {
     for node in whole("/blockedBy", "blockers")? {
         let key = key(node)?;
         let open = text(node, "/state")? == "OPEN";
-        if !open {
-            let closes = node
-                .pointer("/closes/nodes")
-                .and_then(Value::as_array)
-                .ok_or("GitHub's answer has no /closes/nodes for a blocker")?;
-            if let Some(close) = closes.last() {
-                changes.push(change(close, Changed::Closed(key.clone()))?);
-            }
-        }
         blockers.push((key, open));
     }
     for node in whole("/changes", "label removals and blocker unlinks")? {
@@ -423,24 +412,54 @@ fn read(plan: &str) -> Vec<Line> {
 }
 
 /// The line without its HTML comments, and whether a comment is still open
-/// at its end.
+/// at its end. A `<!--` inside an inline code span opens nothing.
 fn uncommented(line: &str, mut inside: bool) -> (String, bool) {
     let mut out = String::new();
     let mut rest = line;
-    loop {
-        let (mark, width) = if inside { ("-->", 3) } else { ("<!--", 4) };
-        let Some(at) = rest.find(mark) else {
-            if !inside {
-                out.push_str(rest);
-            }
-            return (out, inside);
-        };
-        if !inside {
-            out.push_str(rest.get(..at).unwrap_or_default());
+    while !rest.is_empty() {
+        if inside {
+            let Some(at) = rest.find("-->") else {
+                return (out, true);
+            };
+            rest = rest.get(at.saturating_add(3)..).unwrap_or_default();
+            inside = false;
+        } else if rest.starts_with("<!--") {
+            rest = rest.get(4..).unwrap_or_default();
+            inside = true;
+        } else if rest.starts_with('`') {
+            let span = code_span(rest);
+            out.push_str(rest.get(..span).unwrap_or_default());
+            rest = rest.get(span..).unwrap_or_default();
+        } else {
+            let next = rest
+                .char_indices()
+                .skip(1)
+                .find(|&(_, c)| matches!(c, '`' | '<'))
+                .map_or(rest.len(), |(at, _)| at);
+            out.push_str(rest.get(..next).unwrap_or_default());
+            rest = rest.get(next..).unwrap_or_default();
         }
-        rest = rest.get(at.saturating_add(width)..).unwrap_or_default();
-        inside = !inside;
     }
+    (out, inside)
+}
+
+/// How many bytes the backtick run at the start of `text` covers: the whole
+/// code span when a run of the same length closes it on this line, else the
+/// run alone.
+fn code_span(text: &str) -> usize {
+    let open = text.bytes().take_while(|&b| b == b'`').count();
+    let mut at = open;
+    while let Some(found) = text.get(at..).and_then(|rest| rest.find('`')) {
+        let start = at.saturating_add(found);
+        let run = text
+            .get(start..)
+            .map_or(0, |rest| rest.bytes().take_while(|&b| b == b'`').count());
+        at = start.saturating_add(run);
+        if run == open {
+            return at;
+        }
+    }
+    open
 }
 
 /// How far the line is indented, a tab counting to the next multiple of four.
@@ -829,14 +848,7 @@ mod tests {
     }
 
     fn node(n: u64, state: &str, repo: &str) -> String {
-        let closes = if state == "OPEN" {
-            ""
-        } else {
-            r#","closes":{"nodes":[{"createdAt":"2026-11-27T13:00:00Z","actor":{"login":"agent"}}]}"#
-        };
-        format!(
-            r#"{{"number":{n},"state":"{state}","repository":{{"nameWithOwner":"{repo}"}}{closes}}}"#
-        )
+        format!(r#"{{"number":{n},"state":"{state}","repository":{{"nameWithOwner":"{repo}"}}}}"#)
     }
 
     const NO_BLOCKERS: &str = r#""blockedBy":{"totalCount":0,"nodes":[]},"#;
@@ -853,18 +865,13 @@ mod tests {
             Ok(Extra {
                 blockers: vec![("#5".into(), true), ("other/repo#6".into(), false)],
                 comments: vec![(None, "Hi".into()), (Some("agent".into()), "Yes".into())],
-                changes: vec![Change {
-                    what: Changed::Closed("other/repo#6".into()),
-                    by: Some("agent".into()),
-                    at: "2026-11-27T13:00:00Z".into(),
-                }],
+                changes: Vec::new(),
             })
         );
         let partial = format!(
             r#""blockedBy":{{"totalCount":3,"nodes":[{}]}},"#,
             node(5, "OPEN", "o/r")
         );
-        let unclosed = r#""blockedBy":{"totalCount":1,"nodes":[{"number":6,"state":"CLOSED","repository":{"nameWithOwner":"o/r"}}]},"#;
         for (blocked, changes, why) in [
             ("", UNCHANGED, "GitHub's answer has no /blockedBy/nodes"),
             (
@@ -887,11 +894,6 @@ mod tests {
                 NO_BLOCKERS,
                 r#""changes":{"totalCount":1,"nodes":[{"__typename":"ClosedEvent"}]},"#,
                 "GitHub gave a ClosedEvent among the changes",
-            ),
-            (
-                unclosed,
-                UNCHANGED,
-                "GitHub's answer has no /closes/nodes for a blocker",
             ),
         ] {
             let got = extra(&answer_with(blocked, changes), "o/r");
@@ -947,7 +949,6 @@ mod tests {
             change(unlabel(), "agent", "11:00"),
             change(Changed::Unlabelled("bug".into()), "agent", "13:00"),
             change(Changed::Unlinked("#9".into()), "Owner", "13:00"),
-            change(Changed::Closed("#9".into()), "stranger", "11:59"),
         ] {
             assert_eq!(changed(vec![fine.clone()]), NONE, "{fine:?}");
         }
@@ -962,8 +963,8 @@ mod tests {
                 "blocker #9 was unlinked by triager",
             ),
             (
-                change(Changed::Closed("o/r#9".into()), "", "13:00"),
-                "blocker o/r#9 was closed by someone GitHub does not name",
+                change(Changed::Unlinked("o/r#9".into()), "", "13:00"),
+                "blocker o/r#9 was unlinked by someone GitHub does not name",
             ),
         ] {
             assert_eq!(changed(vec![bad]), [format!("{want} {after}")]);
@@ -997,6 +998,26 @@ mod tests {
         assert_eq!(
             failed(&facts(), &hidden, &Extra::default()),
             ["its plan has no Tests section"]
+        );
+    }
+
+    #[test]
+    fn a_comment_mark_inside_a_code_span_hides_nothing() {
+        for line in [
+            "Use `<!--` to hide text.",
+            "Use ``a `<!--` b`` to hide text.",
+            "Close with `-->` and open with `` <!-- ``.",
+        ] {
+            let plan = format!("{line}\n\n{PLAN}");
+            assert_eq!(failed(&facts(), &plan, &Extra::default()), NONE, "{plan}");
+        }
+        let unclosed = PLAN.replace("## Files", "Use `<!-- here\n\n## Files");
+        assert_eq!(
+            failed(&facts(), &unclosed, &Extra::default()),
+            [
+                "its plan has no Files section",
+                "its plan has no Tests section"
+            ]
         );
     }
 
