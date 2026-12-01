@@ -432,7 +432,11 @@ fn state_of(entry: &Map<String, Value>) -> SessionState {
 }
 
 fn turn_ended(entry: &Map<String, Value>, has_pid: bool) -> bool {
-    !has_pid || entry.get("status").and_then(Value::as_str) == Some("idle")
+    match entry.get("status").and_then(Value::as_str) {
+        Some("idle") => true,
+        None => !has_pid,
+        Some(_) => false,
+    }
 }
 
 /// The latest write to the session's transcript, its subagents'
@@ -1112,6 +1116,10 @@ mod tests {
             SessionState::Finished
         );
         assert_eq!(of(r#"{"pid":1,"state":"blocked"}"#), SessionState::Unknown);
+        assert_eq!(
+            of(r#"{"status":"busy","state":"blocked"}"#),
+            SessionState::Unknown
+        );
         assert_eq!(
             of(r#"{"pid":1,"status":"busy","state":"blocked"}"#),
             SessionState::Unknown
