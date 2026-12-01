@@ -3127,3 +3127,25 @@ fn loop_issue_builds_only_that_issue() -> TestResult {
     assert_eq!(world.lines()?.len(), 5);
     Ok(())
 }
+
+#[test]
+fn loop_ends_the_run_at_a_park_every_later_draft_would_meet() -> TestResult {
+    let fakes = Fakes {
+        required: r#"echo '{"protected":false}'"#,
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("needs-decision-ends", &fakes, TOML)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let parked = "handwritten-daily-notes#7 parked with needs_decision";
+    assert!(run.stderr.contains(parked), "{}", run.stderr);
+    assert!(!run.calls.contains("number=8"), "{}", run.calls);
+    assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
+    let lines = world.lines()?;
+    assert_eq!(lines.first().map(String::as_str), Some("run_started"));
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("run_ended attempts=1")
+    );
+    assert_eq!(lines.iter().filter(|l| l.starts_with("picked")).count(), 1);
+    Ok(())
+}
