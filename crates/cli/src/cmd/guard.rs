@@ -445,6 +445,18 @@ fn probe(worktree: &Path) -> CmdResult {
     let suffix = fixed.unwrap_or_else(probe_suffix);
     let target = ostinato_guard::probe_push_target(&repo, &suffix)
         .map_err(|why| format!("probe failed: {why}"))?;
+    let home = ostinato_guard::home_folder()
+        .ok_or("probe failed: HOME is not set, so the session env files cannot be checked")?;
+    let stale = ostinato_guard::tokens_in_session_envs(&home.join(".claude/session-env"));
+    if !stale.is_empty() {
+        let names: Vec<String> = stale.iter().map(|f| f.display().to_string()).collect();
+        return Err(format!(
+            "probe failed: these env files from earlier sessions hold a GitHub token any \
+             session could read: {}. Delete each once its session has ended",
+            names.join(", ")
+        )
+        .into());
+    }
     let settings = ostinato_guard::sandbox_settings(worktree)?;
     let prompt = ostinato_guard::probe_prompt();
     let stream = run_session(&program, worktree, &prompt, &settings, timeout)?;
@@ -481,11 +493,13 @@ fn as_agent(
             .map_err(|err| format!("{name}, which osti runs as the agent: {err}"))
     };
     let (gh, git) = (pin("gh")?, pin("git")?);
+    let home = ostinato_guard::home_folder().ok_or("HOME is not set")?;
+    let workdir = ostinato_guard::agent_workdir(&home)?;
     let agent = ostinato_loop::finish::agent_gh(
         identity.security(),
         identity.keychain(),
         Duration::from_secs(30),
-        (&gh, &std::env::temp_dir()),
+        (&gh, &workdir),
     )
     .map_err(|err| format!("could not act as the agent: {err}"))?;
     let asked = agent
@@ -499,12 +513,7 @@ fn as_agent(
     }
     let login = ostinato_guard::probe_login_check(&asked.stdout, identity.account())?;
     let read = |args: &[&str]| -> Result<String, String> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(worktree)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
+        let out = super::loop_::git_untrusted(worktree, args)
             .map_err(|err| format!("could not run git: {err}"))?;
         if !out.status.success() {
             return Err(format!(
@@ -544,7 +553,13 @@ fn run_session(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| format!("{PROBE_TIMEOUT_VAR} is too large to wait for"))?;
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_none_or(ostinato_guard::is_token_name) {
+            command.env_remove(name);
+        }
+    }
+    let mut child = command
         .args([
             "-p",
             prompt,
@@ -552,6 +567,7 @@ fn run_session(
             "project,local",
             "--settings",
             settings,
+            "--strict-mcp-config",
             "--permission-mode",
             "auto",
             "--model",

@@ -1224,15 +1224,18 @@ impl ParkIn<'_> {
     }
 
     /// The pinned gh as the agent, each call run from a new private folder
-    /// in the temporary folder, outside every checkout.
-    fn agent(&self) -> Result<AgentGh, ostinato_loop::finish::TokenError> {
+    /// in [`ostinato_guard::AGENT_WORKDIR`], which no session may read.
+    fn agent(&self) -> Result<AgentGh, String> {
         let token = &self.settings.agent_token;
+        let home = ostinato_guard::home_folder().ok_or("HOME is not set")?;
+        let workdir = ostinato_guard::agent_workdir(&home)?;
         agent_gh(
             self.security,
             (&token.keychain_service, &token.keychain_account),
             Duration::from_secs(30),
-            (self.gh, &std::env::temp_dir()),
+            (self.gh, &workdir),
         )
+        .map_err(|err| err.to_string())
     }
 
     /// Adds `label`, if any, and posts `comment` as the agent; says what failed.
@@ -1797,7 +1800,7 @@ fn agent_programs() -> Result<(Pinned, Pinned), String> {
 }
 
 // The GitHub commit list is the real gate; reading past local replace refs, grafts and commit graphs is extra protection.
-fn git_untrusted(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
+pub(crate) fn git_untrusted(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
     untrusted(dir, args).output()
 }
 

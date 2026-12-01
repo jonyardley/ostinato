@@ -28,13 +28,31 @@ const SESSION_REMOVE: [&str; 12] = [
 
 /// [`SESSION_REMOVE`], then every `GIT_` variable in `inherited`, so a
 /// `GIT_DIR` or `GIT_INDEX_FILE` in the owner's shell cannot aim the
-/// builder's commits at another repository.
+/// builder's commits at another repository, and every [`is_token_name`]
+/// one.
 fn session_remove(inherited: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     SESSION_REMOVE
         .iter()
         .map(OsString::from)
-        .chain(inherited.into_iter().filter(|name| is_git_variable(name)))
+        .chain(
+            inherited
+                .into_iter()
+                .filter(|name| is_git_variable(name) || name.to_str().is_none_or(is_token_name)),
+        )
         .collect()
+}
+
+/// Whether `name` may name a token of the owner's: it holds `TOKEN` or
+/// `GITHUB`, or has `PAT` as one of its `_` separated words, so `PATH`
+/// is kept, in any case. The token Claude Code signs in with is kept, as
+/// the guard's own copy of this test does (crates/guard/src/identity.rs).
+fn is_token_name(name: &str) -> bool {
+    const KEEP: [&str; 2] = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"];
+    let upper = name.to_ascii_uppercase();
+    !KEEP.contains(&name)
+        && (upper.contains("TOKEN")
+            || upper.contains("GITHUB")
+            || upper.split('_').any(|word| word == "PAT"))
 }
 
 /// A program, its arguments, its environment and the folder it runs in.
@@ -54,7 +72,8 @@ pub struct SessionCommand {
 }
 
 /// `claude --bg --settings <value> --setting-sources project,local
-/// --permission-mode auto <brief>`, run in `worktree` with `OSTINATO_RUN`
+/// --strict-mcp-config --permission-mode auto <brief>`, with no MCP
+/// server, since none runs in the sandbox or past the guard, run in `worktree` with `OSTINATO_RUN`
 /// set to `run` (docs/guards.md, "Which signal to rely on") and the
 /// owner's agent settings, GitHub tokens, gh repository and host, and git
 /// variables removed.
@@ -71,6 +90,7 @@ pub fn builder_command(
         sandbox.as_str(),
         "--setting-sources",
         "project,local",
+        "--strict-mcp-config",
         "--permission-mode",
         "auto",
         brief,
@@ -107,6 +127,7 @@ mod tests {
             "{\"sandbox\":{}}",
             "--setting-sources",
             "project,local",
+            "--strict-mcp-config",
             "--permission-mode",
             "auto",
             "Build it.",
@@ -150,6 +171,10 @@ mod tests {
             "GIT_COMMON_DIR",
             "HOME",
             "PATH",
+            "HOMEBREW_GITHUB_API_TOKEN",
+            "GITHUB_PAT",
+            "npm_token",
+            "CLAUDE_CODE_OAUTH_TOKEN",
         ]
         .map(OsString::from);
         let removed = session_remove(inherited);
@@ -161,6 +186,9 @@ mod tests {
             "GH_REPO",
             "GH_HOST",
             "GH_TOKEN",
+            "HOMEBREW_GITHUB_API_TOKEN",
+            "GITHUB_PAT",
+            "npm_token",
         ] {
             assert!(
                 removed.contains(&OsString::from(name)),
@@ -169,5 +197,6 @@ mod tests {
         }
         assert!(!removed.contains(&OsString::from("HOME")));
         assert!(!removed.contains(&OsString::from("PATH")));
+        assert!(!removed.contains(&OsString::from("CLAUDE_CODE_OAUTH_TOKEN")));
     }
 }

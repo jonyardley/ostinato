@@ -943,9 +943,11 @@ missing. The whole block has to be in the flag: with the strict host
 list, Claude Code counts host lists only from user, managed or flag
 settings, and a flag holding any sandbox list drops every sandbox list
 from the local settings (#53). The host list loses every entry that
-reaches GitHub's API (`api.github.com`, `*.github.com`,
-`*.api.github.com`), so one an older install or a project wrote does not
-carry into a session. The value is built in memory and written in one
+would match `api.github.com` or `uploads.github.com`, or a name under
+either, compared without case or trailing dots and with each `*`
+matching anything (`*`, `*.com` and `**.github.com` among them), so one
+an older install or a project wrote does not carry into a session.
+Plain `github.com` stays. The value is built in memory and written in one
 go.
 
 Every relative entry in the block's `filesystem` lists, the install's
@@ -987,7 +989,7 @@ copy of origin/main, not the network, so if that copy is behind, the
 repository it asks about may be an old one. It runs
 
     claude -p <prompt> --setting-sources project,local --settings <value> \
-      --permission-mode auto --model haiku --output-format stream-json --verbose
+      --strict-mcp-config --permission-mode auto --model haiku --output-format stream-json --verbose
 
 in the worktree, with the `sandbox-settings` value itself as the
 `--settings` argument, the way a loop passes it. The prompt asks for
@@ -1124,7 +1126,7 @@ Monitor alike (see "Monitor" below). First it makes an empty folder,
 700). Then the safe lines:
 
     export GH_TOKEN=osti-agent-token-missing
-    unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+    unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN [and each inherited token name]
     export GH_CONFIG_DIR='<the env file's folder>/osti-gh-config'
     osti_guard_slot=${osti_guard_slot:-${GIT_CONFIG_COUNT:-0}}
     case $osti_guard_slot in ''|0?*|*[!0-9]*) osti_guard_slot=0 ;; esac
@@ -1133,16 +1135,21 @@ Monitor alike (see "Monitor" below). First it makes an empty folder,
     export GIT_SSH_COMMAND='echo '\''osti guard: git over SSH is off ...'\'' >&2; false'
     export "GIT_CONFIG_KEY_$((osti_guard_slot + 1))=url.https://github.com/.insteadOf" "GIT_CONFIG_VALUE_$((osti_guard_slot + 1))=git@github.com:"
     export "GIT_CONFIG_KEY_$((osti_guard_slot + 2))=url.https://github.com/.insteadOf" "GIT_CONFIG_VALUE_$((osti_guard_slot + 2))=ssh://git@github.com/"
+    unset "GIT_CONFIG_KEY_$((osti_guard_slot + 3))" "GIT_CONFIG_VALUE_$((osti_guard_slot + 3))"
     export GIT_CONFIG_COUNT=$((osti_guard_slot + 3))
 
 and then the rest:
 
     export GIT_AUTHOR_NAME='...'      (and the committer's, and both emails)
-    # osti guard: the agent's identity is in place (service ..., account ...)
+    # osti guard: the agent's identity is in place, with no token (service ..., account ...)
 
 So the session holds no GitHub token: `GH_TOKEN` is a placeholder gh
 fails on, rather than falling back to the owner's login, and the other
-token variables gh reads are unset. gh reads its config from the empty
+token variables gh reads are unset, with every inherited variable whose
+name holds `TOKEN` or `GITHUB`, or has `PAT` as a word (so not `PATH`),
+in any case, apart from the token Claude Code signs in with. A loop
+also starts each session, and the probe its session, without those
+variables. gh reads its config from the empty
 folder, never the owner's `~/.config/gh` (gh reads its config folder even
 with `GH_TOKEN` set, and the sandbox refuses the owner's). The empty
 credential helper clears every helper before it (macOS's own
@@ -1171,7 +1178,16 @@ installed, zsh.
 A repeat start (resume, clear or compaction run the hook again) whose
 file already holds this identity's last line, which comes only at the
 end of a whole block, writes nothing. A file cut short before that line
-is finished by the next start.
+is finished by the next start. A block an osti before #101 wrote, which
+holds the agent's real token and gh's credential helper in the slot
+after the safe lines, ends with a different last line, so a resumed
+session gets the new block after it: the placeholder token replaces the
+old one, and the old helper's slot is unset and left out of the count.
+
+The probe also fails, naming each file, when any env file under
+`~/.claude/session-env` exports a `GH_TOKEN` other than the
+placeholder, since any session can read those files. It never changes
+them; delete each once its session has ended.
 
 Why no token. Until #101 the hook read the agent's token from the
 Keychain and wrote it into the env file, so a session could read it and
@@ -1302,7 +1318,8 @@ Beside the hooks, the install writes this block into the worktree's
                      "~/.gnupg", "~/.docker", "~/.kube", "~/.config/gcloud",
                      "~/.netrc", "~/.git-credentials", "~/.config/git/credentials",
                      "~/.cargo/credentials.toml", "~/.cargo/credentials",
-                     "~/.claude.json", "~/.claude/settings.json"],
+                     "~/.claude.json", "~/.claude/settings.json",
+                     "~/.local/state/ostinato-agent"],
         "allowWrite": ["~/.cargo/advisory-dbs", "~/.cargo/registry", "~/.cargo/git"],
         "denyWrite": ["./.claude/settings.local.json", "./.claude/ostinato-session",
                       "./.claude/settings.json", "~/.cargo/registry/index",
@@ -1776,7 +1793,11 @@ session.
   and Glob on a best effort basis only, and the tools can read anything
   else, as before.
 - Hooks, the guard and the identity hook among them, run outside the
-  sandbox. So does any MCP server.
+  sandbox. So would any MCP server, so a loop session and the probe's
+  start with `--strict-mcp-config` and no `--mcp-config`, which loads
+  none from the user's, project or local config. No flag in `claude
+  --help` turns off claude.ai connectors, so whether a connector still
+  loads in such a session is not shown.
 - `strictAllowlist` does nothing from local settings: Claude Code reads
   it only from user or managed settings or `--settings`. The install
   writes it so the block says what is meant. In the check above a host

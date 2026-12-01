@@ -662,6 +662,8 @@ fn base_deny_rules() -> serde_json::Value {
         "Read(~/.cargo/credentials)",
         "Read(~/.claude.json)",
         "Read(~/.claude/settings.json)",
+        "Read(~/.local/state/ostinato-agent)",
+        "Read(~/.local/state/ostinato-agent/**)",
         "Edit(~/.claude/session-env/**)",
         "Edit(~/.cargo/registry/index/**)",
         "Edit(~/.cargo/registry/cache/**)",
@@ -701,7 +703,7 @@ fn sandbox_block() -> serde_json::Value {
                 "~/.config/gh", "~/.ssh", "~/Library/Keychains", "~/.aws", "~/.gnupg",
                 "~/.docker", "~/.kube", "~/.config/gcloud", "~/.netrc", "~/.git-credentials",
                 "~/.config/git/credentials", "~/.cargo/credentials.toml", "~/.cargo/credentials",
-                "~/.claude.json", "~/.claude/settings.json"
+                "~/.claude.json", "~/.claude/settings.json", "~/.local/state/ostinato-agent"
             ],
             "allowWrite": ["~/.cargo/advisory-dbs", "~/.cargo/registry", "~/.cargo/git"],
             "denyWrite": [
@@ -3324,13 +3326,50 @@ fn probe_repo(dir: &Path) -> TestResult {
 /// the suffix again.
 fn probe(worktree: &Path, claude: &str, extra: &[(&str, &str)]) -> Result<Output, Box<dyn Error>> {
     let path = worktree.to_string_lossy().into_owned();
-    let (search, security) = agent_stand_ins(worktree.parent().ok_or("no parent")?)?;
+    let parent = worktree.parent().ok_or("no parent")?;
+    let (search, security) = agent_stand_ins(parent)?;
+    let home = parent.to_string_lossy().into_owned();
     let mut env = agent_env(&security, env!("CARGO_BIN_EXE_osti"));
     env.push(("PATH", &search));
+    env.push(("HOME", &home));
     env.push((PROBE_CLAUDE_VAR, claude));
     env.push((PROBE_SUFFIX_VAR, PROBE_SUFFIX));
     env.extend_from_slice(extra);
     osti(&["guard", "probe", "--worktree", &path], "", worktree, &env)
+}
+
+#[test]
+fn probe_fails_naming_an_env_file_that_holds_a_token() -> TestResult {
+    let dir = scratch("probe-stale-env")?;
+    let worktree = dir.join("wt");
+    std::fs::create_dir_all(&worktree)?;
+    probe_repo(&worktree)?;
+    install_plain(&worktree)?;
+    let old = dir.join(".claude/session-env/old-session");
+    std::fs::create_dir_all(&old)?;
+    let stale = old.join("sessionstart-hook-0.sh");
+    std::fs::write(&stale, "export GH_TOKEN='old-real-value'\n")?;
+    std::fs::write(
+        old.join("sessionstart-hook-1.sh"),
+        "export GH_TOKEN=osti-agent-token-missing\n",
+    )?;
+    let fake = dir.join("fake");
+    let claude = fake_claude(&fake, &probe_stream(), "exit 0")?;
+    let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&stale.to_string_lossy().into_owned()),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("sessionstart-hook-1"), "{stderr}");
+    assert!(!stderr.contains("old-real-value"), "{stderr}");
+    assert!(!fake.join("args").exists(), "the session ran");
+    assert_eq!(
+        std::fs::read_to_string(&stale)?,
+        "export GH_TOKEN='old-real-value'\n"
+    );
+    Ok(())
 }
 
 #[test]
@@ -3377,6 +3416,7 @@ fn probe_passes_on_a_session_with_no_token_and_an_agent_that_can_push() -> TestR
         args.get(6..),
         Some(
             &[
+                "--strict-mcp-config",
                 "--permission-mode",
                 "auto",
                 "--model",

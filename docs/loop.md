@@ -385,8 +385,9 @@ whole run and refused when the file starts with `#!`, so a script or
 shell shim in front of gh (a mise or asdf shim, for example) stops the
 run before anything starts; put the real program first on `PATH`. git is pinned
 the same way. Each gh call runs, with only the variables it needs, in a
-new folder osti makes in the system's temporary folder, which only osti
-can enter and which it removes after. The push runs git in another such
+new folder osti makes in `~/.local/state/ostinato-agent`, which only osti
+can enter, which every session's sandbox and file tools are denied
+reading, and which osti removes after. The push runs git in another such
 folder, from a new bare repository that borrows the main checkout's
 objects and reads none of its config, nor any global or system git
 config: https only, no proxy, no tags or submodules, no hooks, git's SSH

@@ -45,11 +45,16 @@ pub use launch::{
     probe_push_check, probe_push_target, sandbox_settings,
 };
 
+/// The folder osti acts as the agent from, which every session is denied
+/// reading.
+pub use sandbox::{AGENT_WORKDIR, agent_workdir};
+
 /// The agent's GitHub identity, which `osti guard install` hands a session
 /// (docs/guards.md, "The agent's identity"), and the variables the install
 /// reads it from.
 pub use identity::{
     ACCOUNT_VAR, AGENT_VAR, Agent, EMAIL_VAR, Identity, NAME_VAR, SECURITY_VAR, SERVICE_VAR,
+    is_token_name, tokens_in_session_envs,
 };
 
 /// The environment variable that marks an Ostinato session: any value but
@@ -553,7 +558,8 @@ fn decide(event: &Event, session: Session, found: &Found, repo: &dyn git::Repo) 
 /// identity; the caller refuses on any.
 pub fn run_hook(hook_input: &str, process_cwd: &Path) -> Result<Decision, GuardError> {
     if is_session_start(hook_input) {
-        identity::session_start(|var| std::env::var_os(var))?;
+        let inherited: Vec<_> = std::env::vars_os().map(|(name, _)| name).collect();
+        identity::session_start(|var| std::env::var_os(var), &inherited)?;
         return Ok(Decision::Allow);
     }
     let event = Event::parse(hook_input)?;
