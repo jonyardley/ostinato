@@ -121,6 +121,8 @@ struct Fakes {
     pr_create: &'static str,
     tell: &'static str,
     label: &'static str,
+    reap: String,
+    close: &'static str,
 }
 
 impl Default for Fakes {
@@ -142,6 +144,8 @@ impl Default for Fakes {
             pr_create: "echo https://github.com/jonyardley/handwritten-daily-notes/pull/12",
             tell: "true",
             label: "true",
+            reap: merged(&[]),
+            close: "true",
         }
     }
 }
@@ -165,7 +169,7 @@ fn answer(body: &str, editor: &str, edited: &str, labeller: &str) -> serde_json:
     } else {
         format!("## Done looks like\n\n{body}")
     };
-    serde_json::json!({ "data": { "repository": { "issue": {
+    serde_json::json!({ "data": { "repository": { "merged": { "nodes": [] }, "issue": {
         "body": body,
         "state": "OPEN",
         "createdAt": "2026-11-27T09:00:00Z",
@@ -294,9 +298,10 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
             "D='{d}'\necho \"gh $*\" >> '{d}/calls'\ncase \"$1 $2\" in\n\
              'api users/ostinato-agent') env > '{d}/gh-env'; {};;\n\
              'repo view') env >> '{d}/gh-env'; {};;\n\
-             'api graphql') env >> '{d}/gh-env'; {};;\n\
+             'api graphql') env >> '{d}/gh-env'; case \"$*\" in *mergedLoop*) {reap};; *) {};; esac;;\n\
              'issue edit') env > '{d}/agent-env'; {tell}; {label};;\n\
              'issue comment') cat > '{d}/comment'; {tell};;\n\
+             'issue close') {close};;\n\
              'pr create') cat > '{d}/pr-body'\n{};;\n\
              'api --method=GET') case \"$3\" in\n\
              */pulls/12/commits*) {};;\n\
@@ -318,7 +323,9 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
             fakes.required,
             fakes.runs,
             tell = fakes.tell,
-            label = fakes.label
+            label = fakes.label,
+            reap = fakes.reap,
+            close = fakes.close
         ),
     )?;
     script(
@@ -713,16 +720,19 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
     let w = run.worktree.display();
     let head = branch_head(&world)?;
     let calls: Vec<&str> = run.calls.lines().collect();
-    assert_eq!(calls.len(), 21, "{}", run.calls);
+    assert_eq!(calls.len(), 22, "{}", run.calls);
     assert_eq!(calls[0], "gh api users/ostinato-agent --jq .id");
     assert_eq!(
         calls[1],
         "gh repo view jonyardley/handwritten-daily-notes --json defaultBranchRef --jq .defaultBranchRef.name"
     );
-    let query = calls[2]
+    assert!(calls[2].contains("mergedLoop: pullRequests(states: MERGED"));
+    let query = calls[3]
         .strip_prefix("gh api graphql -f query=query(")
         .and_then(|rest| {
-            rest.strip_suffix(" -f owner=jonyardley -f name=handwritten-daily-notes -F number=7")
+            rest.strip_suffix(
+                " -f owner=jonyardley -f name=handwritten-daily-notes -F number=7 -f head=loop/7",
+            )
         })
         .ok_or("the issue query call has another shape")?;
     for field in [
@@ -734,7 +744,7 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
         assert!(query.contains(field), "{field} missing from {query}");
     }
     assert_eq!(
-        calls[3..].join("\n"),
+        calls[4..].join("\n"),
         format!(
             "osti guard install --worktree {w} --ready-label ready-to-build\n\
              osti guard probe --worktree {w}\n\
@@ -2918,6 +2928,141 @@ fn loop_issue_parks_a_clean_turn_with_no_commit_with_todays_leftovers() -> TestR
          ran it says more. What does it need?\n\nBefore adding the ready label again, remove the worktree \
          `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch `loop/7`, \
          there and on GitHub, or the next run cannot start."
+    );
+    Ok(())
+}
+
+/// GitHub's answer to the merged loop pull request read: open issue 18,
+/// labelled ready, in flight and bug, and `prs` as merged pull requests
+/// by number, head branch and author.
+fn merged(prs: &[(u64, &str, &str)]) -> String {
+    let nodes: Vec<serde_json::Value> = prs
+        .iter()
+        .map(|(number, head, by)| {
+            serde_json::json!({
+                "number": number,
+                "url": format!("https://github.com/jonyardley/handwritten-daily-notes/pull/{number}"),
+                "headRefName": head,
+                "isCrossRepository": false,
+                "author": { "login": by },
+            })
+        })
+        .collect();
+    let labels =
+        ["ready-to-build", "in-flight", "bug"].map(|name| serde_json::json!({ "name": name }));
+    printed(&serde_json::json!({ "data": { "repository": {
+        "mergedLoop": { "nodes": nodes },
+        "openIssues": { "nodes": [{ "number": 18, "labels": { "nodes": labels } }] },
+    } } }))
+}
+
+const CLOSE_18: &str = "gh issue close 18 --repo jonyardley/handwritten-daily-notes --comment \
+                        osti closed this issue because its loop pull request \
+                        https://github.com/jonyardley/handwritten-daily-notes/pull/20 merged into main.";
+
+#[test]
+fn loop_closes_an_issue_whose_agent_loop_pull_request_merged() -> TestResult {
+    let (_world, run) = run(
+        "reap",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "ostinato-agent")]),
+            ..Fakes::default()
+        },
+    )?;
+    let calls: Vec<&str> = run.calls.lines().collect();
+    let close = calls
+        .iter()
+        .position(|call| *call == CLOSE_18)
+        .ok_or_else(|| run.calls.clone())?;
+    let edit = "gh issue edit 18 --repo jonyardley/handwritten-daily-notes --remove-label=";
+    assert_eq!(
+        calls[close + 1..close + 3],
+        [format!("{edit}ready-to-build"), format!("{edit}in-flight")],
+        "{}",
+        run.calls
+    );
+    assert!(!run.calls.contains("--remove-label=bug"), "{}", run.calls);
+    assert!(
+        run.stderr
+            .contains("closed #18, whose loop pull request #20 merged"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ignores_a_merged_loop_branch_from_anyone_but_the_agent() -> TestResult {
+    let (_world, run) = run(
+        "reap-other",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "jonyardley")]),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(!run.calls.contains("issue close"), "{}", run.calls);
+    assert!(!run.calls.contains("issue edit 18"), "{}", run.calls);
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_carries_on_when_closing_a_merged_issue_fails() -> TestResult {
+    let (_world, run) = run(
+        "reap-fails",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "ostinato-agent")]),
+            close: "echo 'HTTP 403: Resource not accessible by integration' >&2; exit 1",
+            ..Fakes::default()
+        },
+    )?;
+    assert!(run.calls.contains(CLOSE_18), "{}", run.calls);
+    assert!(!run.calls.contains("issue edit 18"), "{}", run.calls);
+    assert!(
+        run.stderr
+            .contains("could not close #18, whose loop pull request #20 merged"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.calls.contains("claude --bg"), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_refuses_an_open_issue_whose_loop_pull_request_merged() -> TestResult {
+    let mut github = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    github["data"]["repository"]["merged"]["nodes"] = serde_json::json!([{
+        "number": 12,
+        "url": "https://github.com/jonyardley/handwritten-daily-notes/pull/12",
+        "headRefName": "loop/7",
+        "isCrossRepository": false,
+        "author": { "login": "ostinato-agent" },
+    }]);
+    let (_world, run) = run(
+        "merged-not-ready",
+        &Fakes {
+            plan: printed(&github),
+            ..Fakes::default()
+        },
+    )?;
+    refused(
+        &run,
+        "#7 is not ready: its loop pull request #12 already merged, so its work is done",
+        "osti guard",
     );
     Ok(())
 }

@@ -157,6 +157,8 @@ pick rules, with Intrada's own parts taken out (hdn#12, decision 2):
 - Since the newest ready label, no one but the owner has taken off the
   needs-owner label or unlinked a blocker. A closed blocker counts as
   closed whoever closed it.
+- No loop pull request for it has merged. A loop pull request is one
+  the agent opened from `loop/N` in the same repository into main.
 
 osti checks every rule before it briefs the builder, and prints every rule
 the issue fails. A heading inside fenced code or an HTML comment is not a
@@ -173,6 +175,16 @@ the agent's newest comment with a mark holds a different fingerprint, so a
 new plan edit, a new label or a new failure brings a new comment. Comments,
 plans and answers are read only from trusted logins: the owner and the
 agent.
+
+Loop pull requests carry no closing keyword, so their issues stay open
+when they merge. At the start of every run, after the environment checks
+and before any pick, osti reads the 100 most recently updated merged pull
+requests into main and the 100 most recently updated open issues. For
+each open issue with a merged loop pull request, the agent closes it with
+a comment linking the pull request, then takes off the ready and
+in-flight labels it carries. A failure is printed and the run carries
+on; the rule above keeps such an issue from being built again, and an
+issue outside those 100 is left for the owner.
 
 Lane 15 (#56) stops a session adding the ready label itself: the guard
 reads the label's name from the session marker written at install.

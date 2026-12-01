@@ -13,8 +13,8 @@ use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ostinato_github::{
-    AgentGh, Branches, IssueRef, Pinned, add_label_with, comment_with, commit_checks,
-    create_draft_pr, pr_commits_with, pr_head_with,
+    AgentGh, Branches, IssueRef, Pinned, add_label_with, close_with, comment_with, commit_checks,
+    create_draft_pr, pr_commits_with, pr_head_with, remove_label_with,
 };
 use ostinato_loop::finish::{
     CiResult, Clock, Commit, POLL_ERRORS_TOLERATED, agent_gh, closing_commits, draft_body,
@@ -28,12 +28,13 @@ use ostinato_loop::lines::{
 use ostinato_loop::park::{ParkCode, no_commit_question, no_commit_record};
 use ostinato_loop::price::price_sessions;
 use ostinato_loop::ready::{self, Rules, Tell};
+use ostinato_loop::reap::{self, REAP_QUERY};
 use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId};
 use ostinato_loop::spend::spend_gate;
 use ostinato_loop::start::{
     AgentEnv, BriefInput, HANDOVER_FILE, SandboxValue, SessionCommand, Worktree, WorktreeError,
-    agent_env, builder_brief, builder_command, clear_handover, missing_lines, read_handover,
-    sandbox_value, unfinished_question,
+    agent_env, branch_for, builder_brief, builder_command, clear_handover, missing_lines,
+    read_handover, sandbox_value, unfinished_question,
 };
 use ostinato_loop::trust::{Act, IssueFacts, Labelled};
 use ostinato_loop::watch::{HandOver, SessionState, SessionTimes, Verdict, decide};
@@ -77,7 +78,7 @@ const REPO_VARS: [&str; 4] = [
 ];
 
 // One answer, so the text checked is the text briefed.
-const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { totalCount nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } changes: timelineItems(itemTypes: [UNLABELED_EVENT, BLOCKED_BY_REMOVED_EVENT], last: 100) { totalCount nodes { __typename ... on UnlabeledEvent { createdAt actor { login } label { name } } ... on BlockedByRemovedEvent { createdAt actor { login } blockingIssue { number repository { nameWithOwner } } } } } blockedBy(first: 100) { totalCount nodes { number state repository { nameWithOwner } } } comments(last: 100) { nodes { author { login } body } } } } }";
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $head: String!) { repository(owner: $owner, name: $name) { merged: pullRequests(headRefName: $head, states: MERGED, baseRefName: \"main\", first: 100) { nodes { number url headRefName isCrossRepository author { login } } } issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { totalCount nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } changes: timelineItems(itemTypes: [UNLABELED_EVENT, BLOCKED_BY_REMOVED_EVENT], last: 100) { totalCount nodes { __typename ... on UnlabeledEvent { createdAt actor { login } label { name } } ... on BlockedByRemovedEvent { createdAt actor { login } blockingIssue { number repository { nameWithOwner } } } } } blockedBy(first: 100) { totalCount nodes { number state repository { nameWithOwner } } } comments(last: 100) { nodes { author { login } body } } } } }";
 
 /// Runs `osti loop`.
 pub fn run(args: &LoopArgs) -> CmdResult {
@@ -145,6 +146,7 @@ fn start(issue: u64) -> CmdResult {
         )
         .into());
     }
+    reap_merged(&gh, (&security, &agent_program), settings);
     let (plan, title) = trusted_plan(&gh, (&security, &agent_program), settings, issue)?;
     let limits = Limits::from_settings(&settings.limits)?;
     let dirs = ClaudeDirs::for_user()?;
@@ -1544,6 +1546,75 @@ fn agent_as(
     .map_err(|err| err.to_string())
 }
 
+/// Closes, as the agent, each open issue whose loop pull request merged,
+/// taking off its ready and in-flight labels. A failure is said and the
+/// run carries on: the ready check refuses such an issue anyway.
+fn reap_merged(
+    gh: &OsStr,
+    (security, agent): (&Path, &Pinned),
+    settings: &ostinato_project::Settings,
+) {
+    let Some((owner, name)) = settings.project.split_once('/') else {
+        return;
+    };
+    let read = [
+        "api".to_owned(),
+        "graphql".to_owned(),
+        "-f".to_owned(),
+        format!("query={REAP_QUERY}"),
+        "-f".to_owned(),
+        format!("owner={owner}"),
+        "-f".to_owned(),
+        format!("name={name}"),
+    ];
+    let read: Vec<&str> = read.iter().map(String::as_str).collect();
+    let found = answer(gh, &read, "the merged loop pull requests")
+        .and_then(|json| reap::merged(&json, &settings.agent));
+    let found = match found {
+        Ok(found) if found.is_empty() => return,
+        Ok(found) => found,
+        Err(why) => {
+            eprintln!("osti loop: could not look for merged loop pull requests: {why}");
+            return;
+        }
+    };
+    let agent = match agent_as(security, agent, settings) {
+        Ok(agent) => agent,
+        Err(why) => {
+            eprintln!(
+                "osti loop: could not close the issues whose loop pull request merged: {why}"
+            );
+            return;
+        }
+    };
+    let labels = [
+        settings.labels.ready.as_str(),
+        settings.labels.in_flight.as_str(),
+    ];
+    for merged in &found {
+        let at = IssueRef::new(&settings.project, merged.issue);
+        if let Err(err) = close_with(&agent, &at, &merged.comment()) {
+            eprintln!(
+                "osti loop: could not close #{}, whose loop pull request #{} merged: {err}",
+                merged.issue, merged.pr
+            );
+            continue;
+        }
+        eprintln!(
+            "osti loop: closed #{}, whose loop pull request #{} merged",
+            merged.issue, merged.pr
+        );
+        for label in merged.carried(&labels) {
+            if let Err(err) = remove_label_with(&agent, &at, label) {
+                eprintln!(
+                    "osti loop: could not take the {label} label off #{}: {err}",
+                    merged.issue
+                );
+            }
+        }
+    }
+}
+
 /// The issue's plan text and title, once it is ready by every rule; a
 /// refusal is said once on the issue, as the agent.
 fn trusted_plan(
@@ -1567,6 +1638,8 @@ fn trusted_plan(
         format!("name={name}"),
         "-F".to_owned(),
         format!("number={issue}"),
+        "-f".to_owned(),
+        format!("head={}", branch_for(issue)),
     ];
     let read: Vec<&str> = read.iter().map(String::as_str).collect();
     let json = answer(gh, &read, "the issue's plan text")?;
@@ -1575,7 +1648,9 @@ fn trusted_plan(
     if plan.is_empty() {
         return Err("GitHub gave nothing for the issue's plan text".into());
     }
-    let extra = ready::extra(&json, &settings.project)
+    let mut extra = ready::extra(&json, &settings.project)
+        .map_err(|why| format!("could not read the issue's plan text: {why}"))?;
+    extra.merged = reap::merged_for(&json, &settings.agent, issue)
         .map_err(|why| format!("could not read the issue's plan text: {why}"))?;
     let rules = Rules::of(settings);
     let failed = ready::check(&facts, &plan, &extra, &rules);
