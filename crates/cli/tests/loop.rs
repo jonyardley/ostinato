@@ -78,7 +78,7 @@ const PLAN: &str = "PLAN-TEXT-NEVER-PRINTED";
 const ORIGIN: &str = "https://github.com/jonyardley/handwritten-daily-notes.git";
 
 const STARTED: &str = "echo 'backgrounded · 0a1b2c3d · issue-7'";
-const NOTE: &str = "mkdir -p .ostinato && echo 'Built it.' > .ostinato/handover.md";
+const NOTE: &str = "mkdir -p .ostinato && printf 'Built it.\\nChecks: test result: ok\\nLessons: none\\n' > .ostinato/handover.md";
 const SESSION: &str = "0a1b2c3d-0000-4000-8000-000000000002";
 const COMMIT: &str = "git -c user.name=Builder -c user.email=builder@example.com \
                       -c commit.gpgsign=false -c core.hooksPath=/dev/null commit --quiet --allow-empty";
@@ -2075,6 +2075,58 @@ fn loop_issue_reads_closing_keywords_past_a_planted_origin_main() -> TestResult 
         closing.get(..12).ok_or("no commit")?
     );
     no_draft(&world, &run, &asked)
+}
+
+/// Fakes whose builder commits and writes a hand-over note of `lines`.
+fn noted(lines: &str) -> Fakes {
+    Fakes {
+        start: format!(
+            "mkdir -p .ostinato && printf '%s\\n' {lines} > .ostinato/handover.md\n\
+             {COMMIT} -m 'Add the thing'\n{STARTED}"
+        ),
+        ..Fakes::default()
+    }
+}
+
+#[test]
+fn loop_issue_parks_a_note_with_no_checks_line() -> TestResult {
+    let (world, run) = run("note-no-checks", &noted("'Built it.' 'Lessons: none'"))?;
+    no_draft(
+        &world,
+        &run,
+        "The builder's hand-over note has no \"Checks:\" line saying what the checks command \
+         printed, so osti treats the build as unfinished and opened no draft.",
+    )?;
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(!comment.contains("\"Lessons:\""), "{comment}");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_note_whose_last_line_is_not_lessons() -> TestResult {
+    let fakes = noted("'Built it.' 'Lessons: none' 'Checks: test result: ok'");
+    let (world, run) = run("note-no-lessons", &fakes)?;
+    no_draft(
+        &world,
+        &run,
+        "The builder's hand-over note has no last line starting with \"Lessons:\", so osti",
+    )?;
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(!comment.contains("\"Checks:\""), "{comment}");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_drafts_from_a_note_with_every_line() -> TestResult {
+    let fakes = noted(
+        "'## Built' 'Built it.' 'Checks: test result: ok. 4 passed' '' 'Lessons: keep it small'",
+    );
+    let (world, run) = run("note-full", &fakes)?;
+    drafted(&world, &run)?;
+    let body = std::fs::read_to_string(world.dir.join("pr-body"))?;
+    assert!(body.contains("Checks: test result: ok. 4 passed"), "{body}");
+    assert!(body.contains("Lessons: keep it small"), "{body}");
+    Ok(())
 }
 
 /// A world whose origin is a bare clone of its checkout, taken before the run.

@@ -31,7 +31,8 @@ use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId}
 use ostinato_loop::spend::spend_gate;
 use ostinato_loop::start::{
     AgentEnv, BriefInput, HANDOVER_FILE, SandboxValue, SessionCommand, Worktree, WorktreeError,
-    agent_env, builder_brief, builder_command, clear_handover, read_handover, sandbox_value,
+    agent_env, builder_brief, builder_command, clear_handover, missing_lines, read_handover,
+    sandbox_value, unfinished_question,
 };
 use ostinato_loop::trust::{self, Act, IssueFacts, Labelled};
 use ostinato_loop::watch::{HandOver, SessionState, SessionTimes, Verdict, decide};
@@ -303,6 +304,9 @@ fn builder(
     let said = match outcome {
         Watched::Finished => match read_handover(&worktree.path) {
             Ok(handover) if stopped.is_empty() => {
+                if let Some(said) = unfinished(park_in, &handover, &sessions, &priced) {
+                    return Err(said.into());
+                }
                 let built = Built {
                     title,
                     note: &handover,
@@ -345,6 +349,29 @@ fn builder(
         ),
     };
     Err(said.into())
+}
+
+/// Parks with `no_draft` when the hand-over note lacks a line the builder's
+/// brief asks for, saying what it parked with.
+fn unfinished(
+    park_in: &ParkIn<'_>,
+    note: &str,
+    sessions: &[String],
+    priced: &BTreeMap<String, f64>,
+) -> Option<String> {
+    let missing = missing_lines(note);
+    if missing.is_empty() {
+        return None;
+    }
+    let asked = unfinished_question(&missing);
+    Some(park_in.park(
+        ParkCode::NoDraft,
+        Opened::Not,
+        Some((&asked, &asked)),
+        Some("the hand-over note is unfinished"),
+        sessions,
+        priced,
+    ))
 }
 
 fn stop_and_price(

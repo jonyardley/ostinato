@@ -1,10 +1,15 @@
-//! The builder's brief: a template compiled into osti, filled with the
-//! issue, its plan and the project's own part. Lane 3c (#93) replaces it
-//! with the full brief.
+//! The role briefs: templates compiled into osti, each filled with only
+//! what its role is given (docs/loop.md, What each role is given).
 
 use super::worktree::branch_for;
 
 const TEMPLATE: &str = include_str!("builder-brief.md");
+const REVIEWER_TEMPLATE: &str = include_str!("reviewer-brief.md");
+const QA_TEMPLATE: &str = include_str!("qa-brief.md");
+
+/// What QA is told when the project has no `ostinato/qa.md`.
+pub const NO_QA_NOTES: &str =
+    "The project has no QA notes. Run the build as \"How to run it\" says.";
 
 /// Where, in the worktree, the builder writes its hand-over note. The
 /// install keeps `.ostinato/` out of git.
@@ -36,23 +41,97 @@ fn fenced(text: &str) -> String {
     format!("{fence}\n{text}\n{fence}")
 }
 
-/// The filled brief. Each placeholder is filled once, so placeholder text
-/// inside the plan or the project's brief stays as written.
+/// What the reviewer's brief is filled with. It has no place for the
+/// builder's chat, so the reviewer never sees the builder's reasoning.
+#[derive(Debug, Clone, Copy)]
+pub struct ReviewerInput<'a> {
+    /// The issue's number.
+    pub issue: u64,
+    /// The approved plan comment's text.
+    pub plan: &'a str,
+    /// The change, as a unified diff.
+    pub diff: &'a str,
+    /// The builder's hand-over note.
+    pub handover: &'a str,
+}
+
+/// What QA's brief is filled with. It has no place for the diff.
+#[derive(Debug, Clone, Copy)]
+pub struct QaInput<'a> {
+    /// The issue's number.
+    pub issue: u64,
+    /// The approved plan comment's text, which holds the "Done looks like"
+    /// lines.
+    pub plan: &'a str,
+    /// The project's `ostinato/qa.md`, if it has one.
+    pub qa: Option<&'a str>,
+    /// How to run the build.
+    pub run: &'a str,
+}
+
+/// The filled builder's brief. Each placeholder is filled once, so
+/// placeholder text inside the plan or the project's brief stays as
+/// written.
 #[must_use]
 pub fn builder_brief(input: &BriefInput<'_>) -> String {
     let issue = input.issue.to_string();
     let branch = branch_for(input.issue);
     let checks = fenced(input.checks);
-    let values = [
-        ("issue", issue.as_str()),
-        ("plan", input.plan),
-        ("brief", input.project_brief),
-        ("checks", checks.as_str()),
-        ("branch", branch.as_str()),
-        ("handover", HANDOVER_FILE),
-    ];
-    let mut filled = String::with_capacity(TEMPLATE.len() + input.plan.len());
-    let mut rest = TEMPLATE;
+    fill(
+        TEMPLATE,
+        &[
+            ("issue", issue.as_str()),
+            ("plan", input.plan),
+            ("brief", input.project_brief),
+            ("checks", checks.as_str()),
+            ("branch", branch.as_str()),
+            ("handover", HANDOVER_FILE),
+        ],
+    )
+}
+
+/// The filled reviewer's brief: the plan, the diff and the hand-over note,
+/// the diff and the note fenced so their text cannot pass for the brief's.
+#[must_use]
+pub fn reviewer_brief(input: &ReviewerInput<'_>) -> String {
+    let issue = input.issue.to_string();
+    let diff = fenced(input.diff);
+    let handover = fenced(input.handover);
+    fill(
+        REVIEWER_TEMPLATE,
+        &[
+            ("issue", issue.as_str()),
+            ("plan", input.plan),
+            ("diff", diff.as_str()),
+            ("handover", handover.as_str()),
+        ],
+    )
+}
+
+/// The filled QA brief: the plan, how to run the build and the project's
+/// QA notes, or [`NO_QA_NOTES`] when it has none.
+#[must_use]
+pub fn qa_brief(input: &QaInput<'_>) -> String {
+    let issue = input.issue.to_string();
+    let run = fenced(input.run);
+    fill(
+        QA_TEMPLATE,
+        &[
+            ("issue", issue.as_str()),
+            ("plan", input.plan),
+            ("run", run.as_str()),
+            ("qa", input.qa.unwrap_or(NO_QA_NOTES)),
+        ],
+    )
+}
+
+/// `template` with each `{{key}}` replaced by its value, once, so
+/// placeholder text inside a value stays as written.
+fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut filled = String::with_capacity(
+        template.len() + values.iter().map(|(_, value)| value.len()).sum::<usize>(),
+    );
+    let mut rest = template;
     while let Some(open) = rest.find("{{") {
         let (before, after) = rest.split_at(open);
         filled.push_str(before);
@@ -144,6 +223,113 @@ mod tests {
         });
         assert!(brief.contains("Print {{checks}} and {{issue}}."));
         assert!(brief.contains("Keep {{plan}}."));
+    }
+
+    #[test]
+    fn asks_for_the_checks_line_and_lessons_in_one_place() {
+        let brief = builder_brief(&input());
+        for part in [
+            "This step is not optional",
+            "a line starting with \"Checks:\"",
+            "Lessons go in one place only: the hand-over note's last line.",
+            "names lessons docs, read them first",
+            "a test that fails\n   without the change",
+            "belong to another lane",
+            "the plan does not name",
+            "sensitive surface",
+        ] {
+            assert!(brief.contains(part), "{part:?} missing from:\n{brief}");
+        }
+        let lessons = brief.find("## Where lessons go").unwrap_or(usize::MAX);
+        assert!(lessons < brief.find("## The project").unwrap_or(0));
+    }
+
+    fn reviewer_input() -> ReviewerInput<'static> {
+        ReviewerInput {
+            issue: 12,
+            plan: "PLAN-MARK",
+            diff: "+DIFF-MARK",
+            handover: "NOTE-MARK",
+        }
+    }
+
+    fn qa_input() -> QaInput<'static> {
+        QaInput {
+            issue: 12,
+            plan: "PLAN-MARK",
+            qa: Some("QA-MARK"),
+            run: "RUN-MARK",
+        }
+    }
+
+    #[test]
+    fn the_reviewer_gets_the_diff_plan_and_note_once_each() {
+        let brief = reviewer_brief(&reviewer_input());
+        for part in ["PLAN-MARK", "```\n+DIFF-MARK\n```", "```\nNOTE-MARK\n```"] {
+            assert_eq!(brief.matches(part).count(), 1, "{part:?} in:\n{brief}");
+        }
+        assert!(brief.starts_with("You are the reviewer for issue #12."));
+        assert!(brief.contains("You did not write this change"));
+        assert!(brief.contains("No human reads your final message"));
+        assert!(!brief.contains("{{"), "a placeholder is left:\n{brief}");
+    }
+
+    #[test]
+    fn qa_gets_the_plan_notes_and_how_to_run_it_once_each() {
+        let brief = qa_brief(&qa_input());
+        for part in ["PLAN-MARK", "QA-MARK", "```\nRUN-MARK\n```"] {
+            assert_eq!(brief.matches(part).count(), 1, "{part:?} in:\n{brief}");
+        }
+        assert!(brief.starts_with("You are QA for issue #12."));
+        assert!(brief.contains("You are not given the code\nchange"));
+        assert!(brief.contains("A line with no test fails"));
+        assert!(!brief.contains(NO_QA_NOTES));
+        assert!(!brief.contains("{{"), "a placeholder is left:\n{brief}");
+    }
+
+    #[test]
+    fn qa_without_notes_is_told_there_are_none() {
+        let brief = qa_brief(&QaInput {
+            qa: None,
+            ..qa_input()
+        });
+        assert_eq!(brief.matches(NO_QA_NOTES).count(), 1, "{brief}");
+        assert!(!brief.contains("{{"), "a placeholder is left:\n{brief}");
+    }
+
+    #[test]
+    fn placeholders_inside_the_checkers_inputs_stay_as_written() {
+        let reviewer = reviewer_brief(&ReviewerInput {
+            plan: "Keep {{diff}}.",
+            diff: "+{{handover}}",
+            handover: "Ran {{plan}}.",
+            ..reviewer_input()
+        });
+        for part in ["Keep {{diff}}.", "+{{handover}}", "Ran {{plan}}."] {
+            assert_eq!(
+                reviewer.matches(part).count(),
+                1,
+                "{part:?} in:\n{reviewer}"
+            );
+        }
+        let qa = qa_brief(&QaInput {
+            plan: "Keep {{qa}}.",
+            qa: Some("Use {{run}}."),
+            run: "just {{plan}}",
+            ..qa_input()
+        });
+        for part in ["Keep {{qa}}.", "Use {{run}}.", "just {{plan}}"] {
+            assert_eq!(qa.matches(part).count(), 1, "{part:?} in:\n{qa}");
+        }
+    }
+
+    #[test]
+    fn a_diff_with_backticks_keeps_its_own_fence() {
+        let brief = reviewer_brief(&ReviewerInput {
+            diff: "+```rust",
+            ..reviewer_input()
+        });
+        assert!(brief.contains("````\n+```rust\n````"), "{brief}");
     }
 
     #[test]
