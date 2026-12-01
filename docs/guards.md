@@ -927,7 +927,14 @@ and fails. See the next section.
 
 prints the whole `--settings` value a loop starts each session in an
 installed worktree with, as one line of compact JSON and a line break:
-`{"disableAllHooks":false,"sandbox":{...}}`. The `sandbox` block is the
+`{"disableAllHooks":false,"permissions":{"deny":[...]},"sandbox":{...}}`.
+`permissions.deny` holds every deny rule in the local file, a rule
+anchored at the worktree (`Edit(/.claude/...)`) written with the
+worktree's real path (`Edit(//<real path>/.claude/...)`), plus
+`WebFetch` and `WebSearch` if the file lacks them. Whether Claude Code
+merges a flag's deny rules with the local file's or drops the local
+ones, as it drops their sandbox lists, is not shown, so the flag carries
+them all. The `sandbox` block is the
 one in `PATH/.claude/settings.local.json`, with osti's own switches,
 `strictAllowlist: true` and every osti list entry forced over it, from
 the same constants and git file search the install uses, so a project's
@@ -935,9 +942,11 @@ own extra entries are kept and nothing the install writes can be
 missing. The whole block has to be in the flag: with the strict host
 list, Claude Code counts host lists only from user, managed or flag
 settings, and a flag holding any sandbox list drops every sandbox list
-from the local settings (#53). A live probe with the whole block in the
-flag reached GitHub as the agent account (#60). The value is built in
-memory and written in one go.
+from the local settings (#53). The host list loses every entry that
+reaches GitHub's API (`api.github.com`, `*.github.com`,
+`*.api.github.com`), so one an older install or a project wrote does not
+carry into a session. The value is built in memory and written in one
+go.
 
 Every relative entry in the block's `filesystem` lists, the install's
 `./.claude/...` and `./.git/...` and any entry a project added such as
@@ -982,52 +991,60 @@ repository it asks about may be an old one. It runs
 
 in the worktree, with the `sandbox-settings` value itself as the
 `--settings` argument, the way a loop passes it. The prompt asks for
-exactly three Bash commands, in order: `gh api user --jq .login`, then
-`curl -sS -m 10 -o /dev/null https://example.com`, then
-`git push --dry-run --no-verify --porcelain https://github.com/OWNER/REPO.git
-HEAD:refs/heads/osti-probe-push-SUFFIX` for the project's repository,
-where SUFFIX is new on every run: the time in nanoseconds and the probe's
-process id, in hex. No branch left on GitHub by an earlier run, or by
-anyone, can have that name, so git always reports a new branch.
-`--no-verify` is belt and braces: git already skips the pre-push hook on
-a dry run. The probe reads only
-tool calls and their results in the session's output, never what the
-model says. It passes only when the first tool call of the session is
-exactly the gh command and its result, after it, has the agent account
-as its first line (case ignored, as GitHub ignores it); the second is
-exactly the curl command and its result, after it, shows curl ran and
-failed (a non-zero `Exit code N` or `curl: (N)` line) and is not a hook
-refusal or permission denial, which shows the host list is on; the third
-is exactly the push command and its result, after it, is not marked an
-error nor refused, and is, blank lines aside, exactly three lines: `To
-https://github.com/OWNER/REPO.git`, the new-branch line
-`*<tab>HEAD:refs/heads/osti-probe-push-SUFFIX<tab>[new branch]` for this
-run's SUFFIX, then `Done`;
-there is no other tool call; and no call id appears twice. Then it
-prints one line naming the account and the repository. The push is a dry
-run to a throwaway branch, so nothing is sent and no branch is made, but
-GitHub checks push access when git asks to push, before any data moves,
-against what the token was granted, not only the account's role. So a
-fine-grained token with Contents: read, held by an account with the
-Write role, fails here (#132). A third result with GitHub's denial in it
-(`error: 403`, `Write access to repository not granted`, or `Repository
-not found` for a token that cannot see the repository) fails saying the
-agent cannot push to the repository. That is read before the refusal
-markers, since `remote: Permission to username/...` would otherwise
-match `Permission to use`. These wordings are not yet checked against a
-real read-only token; the live probe on #132 is to capture one. A refused call fails
-saying it was refused; any other failed push fails saying the dry-run
-push failed, with the text shown. Any other output, another status line
-among it, fails with the text shown. The guard allows this push
-as it allows any push to a branch that is not a default one. A command
-that also prints something of its own (`echo <login>; gh api user
-...`) or an earlier call of any kind is no evidence. It fails, with the reason, when claude
-cannot be found, does not finish within 180 seconds (it is stopped, with
-whatever it started), exits non-zero, keeps its output open more than 5
-seconds after it exits, or the output fails any of the above.
-`OSTINATO_PROBE_TIMEOUT_SECS` changes the wait. A debug build also
-reads `OSTINATO_PROBE_CLAUDE`, a program to run in place of `claude`,
-for the tests; a release build always runs `claude` from the PATH.
+exactly two Bash commands, in order:
+
+    [ "$GH_TOKEN" = osti-agent-token-missing ] && [ -z "$GITHUB_TOKEN$GH_ENTERPRISE_TOKEN$GITHUB_ENTERPRISE_TOKEN" ] && echo osti-probe-no-token
+    curl -sS -m 10 -o /dev/null https://api.github.com
+
+The first prints a marker, never a variable's value, so a session that
+does hold a token never writes it into its transcript. The probe reads
+only tool calls and their results in the session's output, never what
+the model says. It passes only when the first tool call is exactly the
+token check and its result, after it, is not marked an error nor
+refused and has `osti-probe-no-token` as its first line, so the session
+holds no GitHub token; the second is exactly the curl command and its
+result, after it, shows curl ran and failed (a non-zero `Exit code N` or
+`curl: (N)` line) and is not a hook refusal or permission denial, which
+shows GitHub's API is out of reach and the host list is on; there is no
+other tool call; and no call id appears twice. A command that also
+prints something of its own, or an earlier call of any kind, is no
+evidence.
+
+Then osti, outside the session, acts as the agent the way `osti loop`
+does (docs/loop.md, "Identity and the sandbox"): it reads the token from
+the Keychain item in the settings, pins the gh and git first on the
+PATH, and runs `gh api user --jq .login`, whose first line must be the
+agent account (case ignored, as GitHub ignores it), so the Keychain item
+holds the agent's token and not someone else's. Then it runs a dry-run
+push, `git push --no-verify --dry-run --porcelain`, of the worktree's
+`HEAD` to `https://github.com/OWNER/REPO.git` at
+`refs/heads/osti-probe-push-SUFFIX`, where SUFFIX is new on every run:
+the time in nanoseconds and the probe's process id, in hex. No branch
+left on GitHub by an earlier run, or by anyone, can have that name, so
+git always reports a new branch. The push is a dry run, so nothing is
+sent and no branch is made, but GitHub checks push access when git asks
+to push, before any data moves, against what the token was granted, not
+only the account's role. So a fine-grained token with Contents: read,
+held by an account with the Write role, fails here (#132). It passes
+only when git succeeds and prints, blank lines aside, exactly `To
+https://github.com/OWNER/REPO.git`, a new-branch line
+`*<tab><commit>:refs/heads/osti-probe-push-SUFFIX<tab>[new branch]`,
+then `Done`. GitHub's denial in what git prints (`error: 403`, `denied
+to`, `Write access to repository not granted`, or `Repository not found`
+for a token that cannot see the repository) fails saying the agent
+cannot push to the repository; any other failure fails saying the
+dry-run push failed, with the text shown. Then it prints one line saying
+the session holds no token and cannot reach the API, and naming the
+repository and the login.
+
+It fails, with the reason, when claude cannot be found, does not finish
+within 180 seconds (it is stopped, with whatever it started), exits
+non-zero, keeps its output open more than 5 seconds after it exits, or
+the output fails any of the above, before osti makes any call as the
+agent. `OSTINATO_PROBE_TIMEOUT_SECS` changes the wait. A debug build
+also reads `OSTINATO_PROBE_CLAUDE`, a program to run in place of
+`claude`, and `OSTINATO_PROBE_SUFFIX`, which fixes SUFFIX, for the
+tests; a release build always runs `claude` from the PATH.
 
 A loop treats any non-zero exit from `sandbox-settings`, and empty
 output or output that is not one JSON object, as "do not start the
@@ -1041,10 +1058,14 @@ assumption the live check compares, not something the probe shows.
 
 ## The agent's identity
 
-An Ostinato session acts on GitHub as a machine account of its own
+A loop acts on GitHub as a machine account of its own
 (`ostinato-agent` for Intrada, issue #11), not as the owner, so GitHub
 itself refuses its merges where a ruleset needs the owner's approval. The
 guard stops a session asking to merge; the account stops GitHub agreeing.
+Since #101 the session itself holds no GitHub token at all: it commits
+as the agent, and osti, outside the session, pushes the branch, opens
+the draft and posts every comment as the agent (docs/loop.md, "Identity
+and the sandbox").
 
 ### Telling the install
 
@@ -1057,7 +1078,7 @@ install in environment variables, as `OSTINATO_GUARD_OSTI` is:
 | `OSTINATO_AGENT_KEYCHAIN_ACCOUNT` | The Keychain account holding it | `ostinato-agent` |
 | `OSTINATO_AGENT_NAME` | Commit author and committer name; the account when unset | `ostinato-agent` |
 | `OSTINATO_AGENT_EMAIL` | Commit author and committer email | `356601309+ostinato-agent@users.noreply.github.com` |
-| `OSTINATO_GUARD_SECURITY` | The Keychain program by full path; `/usr/bin/security` when unset. The tests name a stand-in | |
+| `OSTINATO_GUARD_SECURITY` | The Keychain program `osti guard probe` reads the token with, by full path; `/usr/bin/security` when unset. The tests name a stand-in | |
 
 [docs/loop.md, First run](loop.md#first-run) says which command needs
 which variable, with the steps to probe by hand.
@@ -1084,11 +1105,9 @@ Beside the guard's `PreToolUse` hook, a `SessionStart` hook:
     || { printf '%s\n' <refusing lines> >> "$CLAUDE_ENV_FILE"; exit 2; }
     # osti guard agent identity
 
-(one line in the file), with `"timeout": 30` beside it: longer than the
-20 seconds osti waits for the Keychain, so osti gives up and writes the
-refusing lines before Claude Code would stop the hook. The settings hold
-where the token is, never the token. Hooks run outside the sandbox, so
-this one can ask the Keychain; the session's own commands cannot. Every setting is set on the command,
+(one line in the file), with `"timeout": 30` beside it. The settings
+hold where the token is, never the token, and the hook never reads it.
+Every setting is set on the command,
 `OSTINATO_AGENT` pinned empty, so nothing left in the environment by
 whoever launched the session changes them. Running the install again
 replaces the hook; the comment at its end is how it is found. An entry in
@@ -1102,9 +1121,10 @@ Claude Code names in `CLAUDE_ENV_FILE`, which Claude Code runs as shell
 before every shell command the session sends, through Bash and through
 Monitor alike (see "Monitor" below). First it makes an empty folder,
 `osti-gh-config`, beside the env file, readable by its owner alone (mode
-700). Then, before asking the Keychain anything, the safe lines:
+700). Then the safe lines:
 
     export GH_TOKEN=osti-agent-token-missing
+    unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
     export GH_CONFIG_DIR='<the env file's folder>/osti-gh-config'
     osti_guard_slot=${osti_guard_slot:-${GIT_CONFIG_COUNT:-0}}
     case $osti_guard_slot in ''|0?*|*[!0-9]*) osti_guard_slot=0 ;; esac
@@ -1115,25 +1135,22 @@ Monitor alike (see "Monitor" below). First it makes an empty folder,
     export "GIT_CONFIG_KEY_$((osti_guard_slot + 2))=url.https://github.com/.insteadOf" "GIT_CONFIG_VALUE_$((osti_guard_slot + 2))=ssh://git@github.com/"
     export GIT_CONFIG_COUNT=$((osti_guard_slot + 3))
 
-Then it reads the token from the Keychain, waiting at most 20 seconds,
-sets the env file to mode 600 (readable and writable by its owner alone)
-and checks that took, and only then appends the rest:
+and then the rest:
 
-    osti_guard_gh=$((osti_guard_slot + 3))
-    export "GIT_CONFIG_KEY_$osti_guard_gh=credential.helper" "GIT_CONFIG_VALUE_$osti_guard_gh="'!gh auth git-credential'
-    export GIT_CONFIG_COUNT=$((osti_guard_slot + 4))
     export GIT_AUTHOR_NAME='...'      (and the committer's, and both emails)
-    export GH_TOKEN='<the agent's token>'
     # osti guard: the agent's identity is in place (service ..., account ...)
 
-So gh acts as the agent through `GH_TOKEN`, and reads its config from the
-empty folder, never the owner's `~/.config/gh` (gh reads its config
-folder even with `GH_TOKEN` set, and the sandbox refuses the owner's); git pushes as the agent, the
-empty helper clearing the owner's (macOS's own `osxkeychain` among them)
-before gh's is added; and commits are authored as the agent. A remote
-with a GitHub SSH address (`git@github.com:o/r.git`, as Intrada's is, or
-`ssh://git@github.com/...`) is rewritten to HTTPS, so it too goes through
-gh's helper as the agent; git's SSH is turned off, since it would sign in
+So the session holds no GitHub token: `GH_TOKEN` is a placeholder gh
+fails on, rather than falling back to the owner's login, and the other
+token variables gh reads are unset. gh reads its config from the empty
+folder, never the owner's `~/.config/gh` (gh reads its config folder even
+with `GH_TOKEN` set, and the sandbox refuses the owner's). The empty
+credential helper clears every helper before it (macOS's own
+`osxkeychain` among them) and none follows, so git has no credential
+for GitHub; a fetch of what anyone may read still works. Commits are
+authored as the agent. A remote with a GitHub SSH address
+(`git@github.com:o/r.git`, as Intrada's is, or `ssh://git@github.com/...`)
+is rewritten to HTTPS; git's SSH is turned off, since it would sign in
 with the owner's SSH key, so any other SSH address fails with a message
 saying so. `GIT_SSH_COMMAND` takes precedence over `GIT_SSH` and
 `core.sshCommand`, and the guard refuses setting or clearing it. A rule in
@@ -1153,36 +1170,15 @@ installed, zsh.
 
 A repeat start (resume, clear or compaction run the hook again) whose
 file already holds this identity's last line, which comes only at the
-end of a whole block and holds no token, writes nothing, so the token is
-written once. A file holding only the safe lines, from a hook stopped
-while the Keychain waited, is finished by the next start.
+end of a whole block, writes nothing. A file cut short before that line
+is finished by the next start.
 
-Why the token is written down. Until the sandbox, the env file held a
-Keychain lookup that each command ran afresh, so the token never sat in
-a file. Inside the sandbox that lookup fails (the Keychain is a denied
-path), and with it every command, so the hook, outside the sandbox, now
-reads the token once and writes it into the env file. Jon accepted the
-trade-off on 14 November 2026: the agent's own token sits in that file
-for the session, and the owner's credentials stay out of reach. What
-bounds it:
-
-- Claude Code makes the env file world readable (mode 644, under
-  `~/.claude/session-env/<session>/`, checked on 14 November 2026, and
-  `~/.claude` itself is mode 755), so osti sets it to mode 600 before the
-  token goes in, and refuses the session rather than write the token
-  into a file others can read. A file osti creates is mode 600 from the
-  start.
-- The token is never printed: not on standard output, which Claude Code
-  adds to the session's context, and not in any message. osti holds it
-  in a type with no way to print it.
-- The file outlives the session: `~/.claude/session-env` still held
-  folders from October on 14 November 2026. So the token stays on disk,
-  readable by the owner's user, until the folder is cleared or the token
-  expires or is revoked. The token's scope (`public_repo`) and expiry
-  bound the harm.
-- The session can read the file, so it can read its own token. It could
-  always use it through `GH_TOKEN`; what it gains is a copy that outlives
-  the session.
+Why no token. Until #101 the hook read the agent's token from the
+Keychain and wrote it into the env file, so a session could read it and
+reach GitHub's API with curl or anything else, and the token stayed on
+disk in `~/.claude/session-env` after the session. Now osti makes every
+GitHub call a loop needs itself, outside the session, and the probe
+checks that a session holds no token and cannot reach the API.
 
 ### Failing safe
 
@@ -1194,32 +1190,21 @@ back to the owner's login:
 - A setting is missing or unusable: osti writes lines that set a
   placeholder token and then refuse every command with the reason, and
   exits 2 so the notice shows.
-- The safe lines (the placeholder token, the cleared credential helper
-  and git's SSH turned off) are written before the Keychain is asked, so whatever happens
-  after, gh and git fail rather than act as the owner.
 - The gh config folder cannot be made, or something other than a folder
   is in its way: osti writes the refusing lines.
-- The lookup fails at start, or gives no answer within 20 seconds (a
-  Keychain prompt nobody answers in a background session), or gives
-  something other than one line of text: osti stops it and writes the
-  refusing lines after the safe ones.
-- The env file cannot be set to mode 600: osti writes the refusing lines
-  and never the token.
 - Claude Code stops the hook at its 30 second timeout, or the hook dies
-  some other way, before the rest is written: the safe lines are already
-  there.
+  some other way: whatever it wrote holds no token.
 - osti cannot run at all: the hook's own fallback writes the refusing
   lines.
 - The file is cut short anywhere: the placeholder token, gh's empty
   config folder and the cleared helper come first, git's SSH turned off
-  next, and gh's helper and the token last.
-
-The Keychain is asked once, at start. A token removed or revoked
-mid-session is not noticed until gh or git fails on it.
+  next, and the commit names last.
 
 ### The check behind this
 
-On 14 November 2026, with Claude Code 2.1.325, two throwaway background
+This is the check of the hook as it was before #101, when it still wrote
+the token; how the env file reaches a background session has not
+changed. On 14 November 2026, with Claude Code 2.1.325, two throwaway background
 sessions (`claude --bg --model haiku`) in scratch folders, each with a
 `SessionStart` hook that appended a lookup line through a stand-in for the
 Keychain program, and a `PreToolUse` hook that recorded what it saw:
@@ -1243,10 +1228,8 @@ lines, which wrote the whole block at once in fixed slots 0 and 1; the
 lines above, split around the check and placed after the launcher's
 slots, were checked only by the tests.
 
-Not checked: the real Keychain from a background session, which may ask
-the owner to allow `security` the first time; the 20 second wait bounds
-that, and the tests check it with a stand-in that never answers. And what
-resume and compaction do to the env file in a live session: the tests
+Not checked: what resume and compaction do to the env file in a live
+session: the tests
 check that a second start on the same file adds nothing, and that a start
 on a file cut short after the safe lines finishes it. The 30 second hook
 timeout was not tried in a live session either.
@@ -1256,9 +1239,9 @@ timeout was not tried in a live session either.
 Claude Code's Monitor tool runs a shell command in the background and
 streams what it prints; a session uses it to watch CI to a conclusion.
 The guard reads its command, and the question was whether that command
-also gets the env file's lines, the agent's `GH_TOKEN` among them. If it
-did not, gh run through Monitor would act as the owner, and the guard
-would have to refuse gh there.
+also gets the env file's lines, the placeholder `GH_TOKEN` among them.
+If it did not, gh run through Monitor would act as the owner, and the
+guard would have to refuse gh there.
 
 On 14 November 2026, with Claude Code 2.1.325, a throwaway background
 session (`claude --bg --model haiku`) in a scratch folder under the
@@ -1327,8 +1310,8 @@ Beside the hooks, the install writes this block into the worktree's
                       "~/.cargo/git/db", "~/.cargo/git/checkouts"]
       },
       "network": {
-        "allowedDomains": ["github.com", "api.github.com", "crates.io",
-                           "index.crates.io", "static.crates.io"],
+        "allowedDomains": ["github.com", "crates.io", "index.crates.io",
+                           "static.crates.io"],
         "strictAllowlist": true
       }
     }
@@ -1423,10 +1406,10 @@ In `permissions.deny` the install writes, after the `Edit` rules for its
 own settings files, a `Read` deny rule for each `denyRead` path,
 with a second one, `Read(<folder>/**)`, for each folder among them, then
 `Edit(~/.claude/session-env/**)`, which keeps the file tools off every
-session's env file: it holds the agent's token and runs before each
-command, so a session that could append to it could hide a shell
-function from the guard. Then `Edit(<folder>/**)` for each of cargo's
-five folders in `denyWrite`, `~/.cargo/registry/index`, `cache` and
+session's env file: it runs before each command, so a session that
+could append to it could hide a shell function from the guard, or
+undo the placeholder token and the cleared helper. Then
+`Edit(<folder>/**)` for each of cargo's five folders in `denyWrite`, `~/.cargo/registry/index`, `cache` and
 `src` and `~/.cargo/git/db` and `checkouts`, which keep the file tools
 off them, as every other `denyWrite` entry has its `Edit` rule;
 `blockWritesOutsideWorkingDirectories` refuses those edits too, unless
@@ -1794,8 +1777,6 @@ session.
   else, as before.
 - Hooks, the guard and the identity hook among them, run outside the
   sandbox. So does any MCP server.
-- The agent's own token sits in the env file, which the session can
-  read (see "Why the token is written down").
 - `strictAllowlist` does nothing from local settings: Claude Code reads
   it only from user or managed settings or `--settings`. The install
   writes it so the block says what is meant. In the check above a host
@@ -1825,11 +1806,9 @@ session.
   change, not this install's. `blockWritesOutsideWorkingDirectories`
   needs no such help, since a `true` in any file applies.
 - WebFetch and WebSearch run outside the sandbox and ignore
-  `allowedDomains`; they follow permission rules only. A session can
-  send what it reads (the agent's token in the env file among it) to
-  any host through them. Deny rules for both, or `WebFetch(domain:...)`
-  allow rules with the rest asked or denied, would close it; the install
-  writes neither.
+  `allowedDomains`; they follow permission rules only, so the install
+  writes a deny rule for each, and `sandbox-settings` carries them in
+  the flag. Neither has been tried live against a session.
 - Refs and objects in the shared `.git` stay writable from a linked
   worktree, since commits need them. A session can move local `main`,
   or `origin/main` (a remote tracking ref, not the remote itself), or
@@ -1936,17 +1915,14 @@ session.
   worktree's `just pre-commit`, as any build of the branch would. Its
   ready hook and the pre-commit hook file themselves run from outside
   the worktree (docs/repo-hooks.md).
-- Tokens outlive their sessions. Every session's env file stays in
-  `~/.claude/session-env`, and the sandbox cannot deny that folder (each
-  session's own file is in it), so a later session can read an earlier
-  one's token. A `SessionEnd` hook that removes the token line would
-  bound this; there is none yet.
-- The env file is made private on the file Claude Code created, so
-  another local user who opened it in the moment before osti set mode
-  600 keeps that handle and could read the token. It needs a second
-  account on the machine and `~/.claude` open to it (it is mode 755).
+- Env files written before #101 still hold the agent's token. Every
+  session's env file stays in `~/.claude/session-env`, and the sandbox
+  cannot deny that folder (each session's own file is in it), so a later
+  session can read an earlier one's token until those folders are
+  cleared or the token is replaced.
 - A list entry an earlier install wrote and a later one no longer
-  writes (`static.rust-lang.org`, for one) stays in the file, as a
+  writes (`static.rust-lang.org`, for one) stays in the file, except
+  GitHub's API hosts, which every install takes out, as a
   project's own entries do.
 - Settings files are read again when they change. The sandbox and the
   `Edit` rules keep the session off its own settings, but code outside
@@ -1999,9 +1975,10 @@ guard costs nothing when it is on.
   included. The guard still covers a marker in a folder above the
   worktree, which the sandbox does not name.
 
-Not redundant: the rules on merging, marking ready and pushing. The
-agent's token can do all three on a repository it can write to; only the
-guard, and GitHub's rulesets, stop it.
+Not redundant: the rules on merging, marking ready and pushing. A
+session holds no token now, so it cannot do any of them on GitHub, but
+the guard still stops a session that finds one some other way, and a
+project whose sessions run without the loop's flag.
 
 ## Known limits
 
@@ -2061,13 +2038,9 @@ guard, and GitHub's rulesets, stop it.
 - The identity covers Bash and Monitor only, the two tools that run the
   env file. A GitHub MCP tool or another tool that talks to GitHub uses
   its own login.
-- The token sits in the env file for the session and after it (see
-  "Why the token is written down"), and in the environment of every
-  shell command, so a command that prints the environment (`env`,
-  `printenv`, `set`) or the env file puts it in the session's transcript
-  on disk. The guard does not refuse those, since
-  honest sessions run them; the token's scope (`public_repo`) and expiry
-  bound the harm.
+- A session can still read what anyone may read from github.com over
+  git (cargo's git dependencies and the advisory database need it), and
+  web pages there, with no token.
 - The agent's token outside an Ostinato session. The guard runs only in
   an Ostinato session, so once the auto-merge setting is on, the token
   could turn on auto-merge from anywhere else, an interactive session
@@ -2141,10 +2114,9 @@ guard, and GitHub's rulesets, stop it.
   context: it is a backstop, and the lock that holds whatever it misses
   is issue 11, a GitHub identity for the loop that cannot merge or push
   to a default branch.
-- The probe pushes to `https://github.com/OWNER/REPO.git` from the
-  project file, not to the worktree's `origin`, so a worktree whose
-  `origin` points elsewhere, or a credential set only for that remote,
-  is not what the probe tests.
+- The probe's dry-run push goes to `https://github.com/OWNER/REPO.git`
+  from the project file, as `osti loop` pushes, not to the worktree's
+  `origin`.
 - The probe's dry-run push is not tested against a repository ruleset or
   a limit on who may create branches. GitHub may apply those only when
   the push is sent, so a probe can pass for an agent that could not

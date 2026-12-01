@@ -413,7 +413,35 @@ impl AgentGh {
         git: &Pinned,
         objects: &Path,
         url: &str,
+        target: (&str, &str),
+    ) -> std::io::Result<Ran> {
+        self.send(git, objects, url, target, &["--quiet"])
+    }
+
+    /// [`Self::push`] as a dry run with `--porcelain` output, which GitHub
+    /// answers only once it has checked the token may push, so nothing is
+    /// sent and no branch is made (#132).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push`].
+    pub fn dry_run_push(
+        &self,
+        git: &Pinned,
+        objects: &Path,
+        url: &str,
+        target: (&str, &str),
+    ) -> std::io::Result<Ran> {
+        self.send(git, objects, url, target, &["--dry-run", "--porcelain"])
+    }
+
+    fn send(
+        &self,
+        git: &Pinned,
+        objects: &Path,
+        url: &str,
         (sha, branch): (&str, &str),
+        flags: &[&str],
     ) -> std::io::Result<Ran> {
         use std::os::unix::fs::OpenOptionsExt;
         let private = Private::new(&self.workdir)?;
@@ -436,7 +464,9 @@ impl AgentGh {
         alternates.push(b'\n');
         std::fs::write(bare.join("objects/info/alternates"), alternates)?;
         let mut push = self.git(git, &bare, &token);
-        push.args(["push", "--no-verify", "--quiet", url])
+        push.args(["push", "--no-verify"])
+            .args(flags)
+            .arg(url)
             .arg(format!("{sha}:refs/heads/{branch}"));
         run_command(push, &[], "")
     }
@@ -2164,6 +2194,20 @@ exec "$REAL" -c protocol.file.allow=always "$@"
             0,
             "a private folder was left"
         );
+        read_nothing_planted(&dir);
+
+        let dry = gh
+            .dry_run_push(&fake_git, &objects, &url, (&second, "probe-x"))
+            .unwrap();
+        assert_eq!(dry.failure, None, "{}", dry.stderr);
+        assert!(
+            dry.stdout
+                .lines()
+                .any(|l| l.starts_with('*') && l.ends_with(":refs/heads/probe-x\t[new branch]")),
+            "{}",
+            dry.stdout
+        );
+        assert_eq!(git(&bare, &["branch", "--list", "probe-x"]), "");
         read_nothing_planted(&dir);
 
         let ahead = push(&second, "loop/8");

@@ -28,7 +28,7 @@ Today you merge every pull request yourself.
 | The run record: `osti write` adds a line and posts the issue note, `osti check` checks the file | Works |
 | `osti price`: one session at API prices, subagents included | Works |
 | The guard and the sandbox, set up by `osti guard install` | Works |
-| Sandboxed sessions reaching GitHub as the agent: `osti guard sandbox-settings`, `osti guard probe` | Works, see [docs/guards.md](docs/guards.md) |
+| Sandboxed sessions with no GitHub token, osti acting as the agent: `osti guard sandbox-settings`, `osti guard probe` | Works, see [docs/guards.md](docs/guards.md) |
 | `osti project check`: reads and checks a project's `ostinato/` folder | Built and merged, [#63](https://github.com/jonyardley/ostinato/issues/63) |
 | `osti loop`: the worktree, the sessions, the limits, parking | Planned, [#64](https://github.com/jonyardley/ostinato/issues/64) |
 | The ready rules, and carrying on to the next ready issue | Planned, [#65](https://github.com/jonyardley/ostinato/issues/65) |
@@ -270,8 +270,9 @@ A project supplies one folder, `ostinato/`, at its root.
 2. Install osti at a version the project names. Until v0.1.0 is tagged,
    run `just install` in a clone of this repo. After it:
    `cargo install --locked --git https://github.com/jonyardley/ostinato --tag v0.1.0 ostinato-cli`.
-3. Give sessions the agent account, `ostinato-agent`, with its token in
-   the Keychain under the service and account `project.toml` names.
+3. Give the loop the agent account, `ostinato-agent`, with its token in
+   the Keychain under the service and account `project.toml` names. osti
+   reads it outside every session; sessions get no token.
 4. Create the labels: ready, needs-owner and in-flight, or the names in
    `[labels]`.
 5. Protect main with a ruleset that has no bypass, so the agent account
@@ -297,7 +298,7 @@ A project supplies one folder, `ostinato/`, at its root.
 | `osti price` | Prices one Claude Code session at API prices, subagents included | Works |
 | `osti write` | Adds a line to the run record and posts the issue note; for loop authors | Works |
 | `osti guard` | The hook each session runs before a command; `osti guard install` sets it up ([docs/guards.md](docs/guards.md)) | Works |
-| `osti guard sandbox-settings`, `osti guard probe` | Prints the settings a loop starts each session with, and checks before a run that a session started with them reaches GitHub as the agent ([docs/guards.md](docs/guards.md)) | Works |
+| `osti guard sandbox-settings`, `osti guard probe` | Prints the settings a loop starts each session with, and checks before a run that a session started with them holds no GitHub token and cannot reach GitHub's API, and that the agent can push ([docs/guards.md](docs/guards.md)) | Works |
 | `osti project check` | Checks a project's `ostinato/` folder, in its own CI | Built and merged, [#63](https://github.com/jonyardley/ostinato/issues/63) |
 | `osti report` | The weekly trends across the run records | Planned, [#4](https://github.com/jonyardley/ostinato/issues/4) |
 

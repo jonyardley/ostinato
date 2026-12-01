@@ -1216,9 +1216,9 @@ impl Walk<'_> {
             "just" | "make" => recipe(name, args),
             "security" => Some(
                 "security reads the macOS Keychain, which holds the owner's own \
-                 GitHub login, so an Ostinato session leaves it alone. Where the \
-                 project has an agent account, each command already gets its \
-                 token in GH_TOKEN, so the session never needs to run security."
+                 GitHub login, so an Ostinato session leaves it alone. osti \
+                 itself pushes and posts to GitHub as the agent, so the \
+                 session never needs a token or security."
                     .to_owned(),
             ),
             _ => None,

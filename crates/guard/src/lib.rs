@@ -37,10 +37,12 @@ pub use rules::{HEADERS, LEADING_RESERVED, WRAPPERS, is_wrapper};
 pub use install::OUTBOX_EXCLUDE;
 
 /// What a loop starts a session with, and what `osti guard probe` reads
-/// back: the full `--settings` value and the login a probe session's gh
-/// answered with (docs/guards.md, "Installing it").
+/// back: the full `--settings` value, and the checks on the probe
+/// session's evidence and on osti's own calls as the agent (docs/guards.md,
+/// "Installing it").
 pub use launch::{
-    PROBE_COMMAND, PROBE_CURL, probe_check, probe_prompt, probe_repo_command, sandbox_settings,
+    PROBE_CURL, PROBE_NO_TOKEN, PROBE_TOKEN, probe_check, probe_login_check, probe_prompt,
+    probe_push_check, probe_push_target, sandbox_settings,
 };
 
 /// The agent's GitHub identity, which `osti guard install` hands a session

@@ -75,22 +75,33 @@ pub const CARGO_LOCKED: [&str; 5] = [
     "~/.cargo/git/checkouts",
 ];
 
-/// The hosts a sandboxed command may reach: GitHub, for gh, git and the
-/// advisory database, and the crates hosts, for cargo. Not rustup's: a
-/// sandboxed command may not write `~/.rustup`, whose toolchains run
-/// outside the sandbox too, so the pinned toolchain is installed
-/// beforehand.
-pub const ALLOWED_DOMAINS: [&str; 5] = [
+/// The hosts a sandboxed command may reach: github.com, for `cargo deny`'s
+/// advisory database and git dependencies, which cargo clones from there,
+/// and the crates hosts, for cargo. Not GitHub's API ([`GITHUB_API`]):
+/// osti does everything a session once used gh for, as the agent (#101).
+/// Not rustup's: a sandboxed command may not write `~/.rustup`, whose
+/// toolchains run outside the sandbox too, so the pinned toolchain is
+/// installed beforehand.
+pub const ALLOWED_DOMAINS: [&str; 4] = [
     "github.com",
-    "api.github.com",
     "crates.io",
     "index.crates.io",
     "static.crates.io",
 ];
 
-/// The folder of every session's env file, which holds the agent's token
-/// and is run before each shell command, so the file tools may not change
-/// it (docs/guards.md, "Why the token is written down").
+/// Host entries that would let a sandboxed command reach GitHub's API. The
+/// install takes each out of the host list, so an older install's entry,
+/// or a project's, does not carry into a session.
+pub const GITHUB_API: [&str; 3] = ["api.github.com", "*.github.com", "*.api.github.com"];
+
+/// The built-in tools that fetch from the web. They run outside the
+/// sandbox and ignore its host list, so each gets a deny rule
+/// (docs/guards.md, "What it does not block").
+pub const WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
+
+/// The folder of every session's env file, which is run before each shell
+/// command and keeps every GitHub token out of it, so the file tools may
+/// not change it (docs/guards.md, "The agent's identity").
 pub const SESSION_ENV: &str = "~/.claude/session-env";
 
 /// The files in a linked worktree's admin folder (`<common git
@@ -661,6 +672,15 @@ fn fill(settings: &mut Json, checkout: &Checkout) -> Result<(), String> {
     let network = object(sandbox, "network", "sandbox.network")?;
     let hosts = ALLOWED_DOMAINS.iter().map(|host| (*host).to_owned());
     add_all(network, "allowedDomains", "sandbox.network", hosts)?;
+    if let Some((_, Json::Array(list))) =
+        network.iter_mut().find(|(key, _)| key == "allowedDomains")
+    {
+        list.retain(|host| {
+            !host
+                .as_str()
+                .is_some_and(|host| GITHUB_API.contains(&host.to_ascii_lowercase().as_str()))
+        });
+    }
     if let Some(have) = entry(network, STRICT_ALLOWLIST, || Json::Bool(true)) {
         *have = Json::Bool(true);
     }
@@ -769,8 +789,7 @@ pub(crate) mod tests {
                 },
                 "network": {
                     "allowedDomains": [
-                        "github.com", "api.github.com", "crates.io", "index.crates.io",
-                        "static.crates.io"
+                        "github.com", "crates.io", "index.crates.io", "static.crates.io"
                     ],
                     "strictAllowlist": true
                 }
@@ -809,7 +828,7 @@ pub(crate) mod tests {
                 "allowRead": ["."]
             },
             "network": {
-                "allowedDomains": ["dl.google.com", "github.com"],
+                "allowedDomains": ["dl.google.com", "github.com", "API.github.com", "*.github.com"],
                 "allowMachLookup": ["com.apple.CoreSimulator.CoreSimulatorService"]
             }
         } }));

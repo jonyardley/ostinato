@@ -401,18 +401,16 @@ const PROBE_GRACE: Duration = Duration::from_secs(5);
 const PROBE_POLL: Duration = Duration::from_millis(50);
 
 /// Runs `osti guard probe`: starts a short session in `worktree` with the
-/// value `osti guard sandbox-settings` prints, and passes only when gh in
-/// that session's sandbox answers as the agent account, a request to a
-/// host off the sandbox's list fails, and GitHub would take a dry-run push
-/// to a throwaway branch of the project's repository, named in the project
-/// file on origin/main of the current directory. Any doubt fails.
+/// value `osti guard sandbox-settings` prints, and passes only when that
+/// session holds no GitHub token and cannot reach GitHub's API, then
+/// [`as_agent`] shows the agent can push. Any doubt fails.
 fn probe(worktree: &Path) -> CmdResult {
-    let account = match ostinato_guard::Agent::from_env(|var| std::env::var_os(var))? {
-        ostinato_guard::Agent::Account(identity) => identity.account().to_owned(),
+    let identity = match ostinato_guard::Agent::from_env(|var| std::env::var_os(var))? {
+        ostinato_guard::Agent::Account(identity) => identity,
         ostinato_guard::Agent::None => {
             return Err(format!(
-                "the probe checks that a session acts as the agent account, and \
-                 {}=none says this project has none",
+                "the probe checks that the agent account can push, and {}=none says \
+                 this project has none",
                 ostinato_guard::AGENT_VAR
             )
             .into());
@@ -445,22 +443,91 @@ fn probe(worktree: &Path) -> CmdResult {
         None
     };
     let suffix = fixed.unwrap_or_else(probe_suffix);
-    let prompt = ostinato_guard::probe_prompt(&repo, &suffix)
+    let target = ostinato_guard::probe_push_target(&repo, &suffix)
         .map_err(|why| format!("probe failed: {why}"))?;
     let settings = ostinato_guard::sandbox_settings(worktree)?;
+    let prompt = ostinato_guard::probe_prompt();
     let stream = run_session(&program, worktree, &prompt, &settings, timeout)?;
-    let login = ostinato_guard::probe_check(&stream, &account, &repo, &suffix)
+    ostinato_guard::probe_check(&stream).map_err(|why| format!("probe failed: {why}"))?;
+    let login = as_agent(&identity, worktree, &repo, &target)
         .map_err(|why| format!("probe failed: {why}"))?;
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "osti guard probe: a sandboxed session in {} reaches GitHub as {login}, \
-         GitHub would take a push to {repo}, and it reaches nothing off the host list",
+        "osti guard probe: a sandboxed session in {} holds no GitHub token and cannot \
+         reach GitHub's API, and GitHub would take a push to {repo} from osti as {login}",
         worktree.display()
     )
     .and_then(|()| out.flush())
     .map_err(|err| format!("could not write the result: {err}"))?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// osti's own calls as the agent, outside every session, with the token
+/// from the agent's Keychain item and the gh and git first on `PATH`, as
+/// `osti loop` makes them: gh must answer as the agent account, and GitHub
+/// must take a dry-run push of the worktree's `HEAD` to the probe's
+/// throwaway branch `target` of `repo`. Returns the login.
+fn as_agent(
+    identity: &ostinato_guard::Identity,
+    worktree: &Path,
+    repo: &str,
+    (url, branch): &(String, String),
+) -> Result<String, String> {
+    use ostinato_github::Runner;
+    let path = std::env::var_os("PATH");
+    let pin = |name: &str| {
+        ostinato_github::Pinned::find(name, path.as_deref())
+            .map_err(|err| format!("{name}, which osti runs as the agent: {err}"))
+    };
+    let (gh, git) = (pin("gh")?, pin("git")?);
+    let agent = ostinato_loop::finish::agent_gh(
+        identity.security(),
+        identity.keychain(),
+        Duration::from_secs(30),
+        (&gh, &std::env::temp_dir()),
+    )
+    .map_err(|err| format!("could not act as the agent: {err}"))?;
+    let asked = agent
+        .run(&["api", "user", "--jq", ".login"], "")
+        .map_err(|err| format!("could not run gh as the agent: {err}"))?;
+    if let Some(status) = &asked.failure {
+        return Err(format!(
+            "gh api user failed as the agent ({status}): {}",
+            asked.stderr.trim()
+        ));
+    }
+    let login = ostinato_guard::probe_login_check(&asked.stdout, identity.account())?;
+    let read = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| format!("could not run git: {err}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {} failed in {}: {}",
+                args.join(" "),
+                worktree.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let sha = read(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let common = read(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let objects = Path::new(&common).join("objects");
+    let ran = agent
+        .dry_run_push(&git, &objects, url, (&sha, branch))
+        .map_err(|err| format!("could not run the dry-run push: {err}"))?;
+    ostinato_guard::probe_push_check(
+        repo,
+        branch,
+        (ran.failure.as_deref(), &ran.stdout, &ran.stderr),
+    )?;
+    Ok(login)
 }
 
 /// Runs the probe session on `prompt` with `settings` as its `--settings`
