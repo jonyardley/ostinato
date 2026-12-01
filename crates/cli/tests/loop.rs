@@ -426,6 +426,7 @@ fn world(name: &str, fakes: &Fakes, toml: &str) -> Result<World, Box<dyn Error>>
     let checkout = dir.join("checkout");
     std::fs::create_dir_all(checkout.join("ostinato"))?;
     std::fs::create_dir_all(dir.join("bin"))?;
+    std::fs::create_dir_all(dir.join("home"))?;
     let world = World {
         dir: dir.canonicalize()?,
     };
@@ -526,6 +527,7 @@ fn loop_command(
         .env("OSTINATO_LOOP_POLL_SECS", "0")
         .env("OSTINATO_HOME", dir.join("records"))
         .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
+        .env("HOME", dir.join("home"))
         .env("PATH", path)
         .env_remove("OSTINATO_CLAUDE")
         .env_remove("OSTINATO_LOOP_STARTED_AGO")
@@ -1337,6 +1339,8 @@ fn parked(world: &World, run: &Run, code: ParkCode, lines: &[&str]) -> TestResul
         "{agent}"
     );
     assert!(!agent.contains("owner-token"), "{agent}");
+    let workdir = world.dir.join("home/.local/state/ostinato-agent");
+    assert!(workdir.is_dir(), "{}", workdir.display());
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert_eq!(comment, question(code));
     Ok(())

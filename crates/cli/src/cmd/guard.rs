@@ -554,6 +554,7 @@ fn run_session(
         .checked_add(timeout)
         .ok_or_else(|| format!("{PROBE_TIMEOUT_VAR} is too large to wait for"))?;
     let mut command = Command::new(program);
+    command.env_remove("GH_TOKEN");
     for (name, _) in std::env::vars_os() {
         if name.to_str().is_none_or(ostinato_guard::is_token_name) {
             command.env_remove(name);

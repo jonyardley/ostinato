@@ -2708,10 +2708,13 @@ fn a_repeat_start_adds_no_second_identity_block() -> TestResult {
     // (GitHub's runners set safe.directory to *), so only the end of each
     // part is fixed.
     let (token, rest) = seen.split_once('#').ok_or("no token part")?;
-    let (safe, _) = rest.split_once('#').ok_or("no helper part")?;
+    let (safe, helpers) = rest.split_once('#').ok_or("no helper part")?;
     assert_eq!(token, "osti-agent-token-missing", "{seen}");
     assert!(safe.ends_with("x|"), "{seen}");
-    assert!(seen.ends_with("||"), "{seen}");
+    // Xcode's git sets osxkeychain system wide and Linux sets none, so only
+    // the last helper, the empty one that clears the list, is fixed.
+    let last = helpers.strip_suffix('|').map(|h| h.rsplit('|').next());
+    assert_eq!(last, Some(Some("")), "{seen}");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -3158,6 +3161,7 @@ fn fake_claude(dir: &Path, stream: &str, tail: &str) -> Result<PathBuf, Box<dyn 
         format!(
             "#!/bin/sh\n\
              pwd -P > '{d}/cwd'\n\
+             env > '{d}/env'\n\
              printf '%s\\n' \"$@\" > '{d}/args'\n\
              printf '%s' \"$6\" > '{d}/settings.json'\n\
              cat '{d}/stream.jsonl'\n\
@@ -3381,11 +3385,16 @@ fn probe_passes_on_a_session_with_no_token_and_an_agent_that_can_push() -> TestR
     install_plain(&worktree)?;
     let fake = dir.join("fake");
     let claude = fake_claude(&fake, &probe_stream(), "exit 0")?;
-    let out = probe(&worktree, &claude.to_string_lossy(), &[])?;
+    let owner = [("GH_TOKEN", "owner-real-token"), ("MY_PAT", "owner-pat")];
+    let out = probe(&worktree, &claude.to_string_lossy(), &owner)?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(code(&out), Some(0), "{stderr}");
     let stdout = String::from_utf8(out.stdout)?;
     assert!(stdout.contains("holds no GitHub token"), "{stdout}");
+    let seen = std::fs::read_to_string(fake.join("env"))?;
+    assert!(seen.lines().any(|l| l.starts_with("PATH=")));
+    let leaked: Vec<&str> = seen.lines().filter(|l| l.contains("owner-")).collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
     assert!(
         stdout.contains(&format!(
             "GitHub would take a push to {PROBE_REPO} from osti as test-bot"
