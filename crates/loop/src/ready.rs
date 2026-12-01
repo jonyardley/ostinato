@@ -31,12 +31,28 @@ impl<'a> Rules<'a> {
 }
 
 /// What the rules read beyond [`IssueFacts`]: the issues that block this
-/// one, as `#N` or `owner/repo#N` with whether each is open, and the
-/// comments, oldest first.
+/// one, as `#N` or `owner/repo#N` with whether each is open, the comments,
+/// oldest first, and the changes to labels and blockers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Extra {
     pub blockers: Vec<(String, bool)>,
     pub comments: Vec<(Option<String>, String)>,
+    pub changes: Vec<Change>,
+}
+
+/// A label removed, or a blocker unlinked or closed, by whom and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub what: Changed,
+    pub by: Option<String>,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    Unlabelled(String),
+    Unlinked(String),
+    Closed(String),
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -56,6 +72,12 @@ pub enum NotReady {
     Blocked(String),
     #[error("it carries the {0} label, so it waits for the owner")]
     NeedsOwner(String),
+    #[error("{what} by {by} after the {label} label was added, and only the owner may do that")]
+    ChangedBy {
+        what: String,
+        by: String,
+        label: String,
+    },
 }
 
 /// What osti does on the issue about the rules it fails.
@@ -76,21 +98,21 @@ pub fn check(facts: &IssueFacts, plan: &str, extra: &Extra, rules: &Rules<'_>) -
         .map(NotReady::Untrusted)
         .collect();
     let sections = sections(plan);
-    let section = |name: &str| sections.iter().find(|(title, _)| same(title, name));
+    let section = |name: &str| sections.iter().find(|found| same(&found.title, name));
     for name in rules.sections {
         match section(name) {
             None => failed.push(NotReady::NoSection(name.clone())),
-            Some((_, body)) if body.trim().is_empty() => {
+            Some(found) if !found.filled => {
                 failed.push(NotReady::EmptySection(name.clone()));
             }
             Some(_) => {}
         }
     }
-    let files = section("Files").map_or("", |(_, body)| body.as_str());
-    let screen =
-        paths(files).find_map(|path| rules.screen_paths.iter().find(|glob| matches(glob, path)));
-    let linked = section("Design")
-        .is_some_and(|(_, body)| body.contains("https://") || body.contains("http://"));
+    let files = section("Files").map_or("", |found| found.body.as_str());
+    let screen = paths(files)
+        .iter()
+        .find_map(|path| rules.screen_paths.iter().find(|glob| matches(glob, path)));
+    let linked = section("Design").is_some_and(|found| linked(&found.body));
     if let Some(glob) = screen
         && !linked
     {
@@ -112,13 +134,38 @@ pub fn check(facts: &IssueFacts, plan: &str, extra: &Extra, rules: &Rules<'_>) -
     {
         failed.push(NotReady::NeedsOwner(rules.needs_owner.to_owned()));
     }
+    let labelled = labelled_at(facts, rules.ready);
+    for change in &extra.changes {
+        let by_owner = change.by.as_deref().is_some_and(|by| same(by, rules.owner));
+        if change.at.as_str() <= labelled || by_owner {
+            continue;
+        }
+        let what = match &change.what {
+            Changed::Unlabelled(name) if same(name, rules.needs_owner) => {
+                format!("the {name} label was removed")
+            }
+            Changed::Unlabelled(_) => continue,
+            Changed::Unlinked(key) => format!("blocker {key} was unlinked"),
+            Changed::Closed(key) => format!("blocker {key} was closed"),
+        };
+        failed.push(NotReady::ChangedBy {
+            what,
+            by: change
+                .by
+                .clone()
+                .unwrap_or_else(|| "someone GitHub does not name".to_owned()),
+            label: rules.ready.to_owned(),
+        });
+    }
     failed
 }
 
 /// What osti prints for issue `issue` failing `failed`.
 #[must_use]
 pub fn said(issue: u64, failed: &[NotReady]) -> String {
-    let untrusted = failed.iter().any(|f| matches!(f, NotReady::Untrusted(_)));
+    let untrusted = failed
+        .iter()
+        .any(|f| matches!(f, NotReady::Untrusted(_) | NotReady::ChangedBy { .. }));
     let list: Vec<String> = failed.iter().map(ToString::to_string).collect();
     if untrusted {
         format!(
@@ -143,15 +190,10 @@ pub fn tell(facts: &IssueFacts, failed: &[NotReady], extra: &Extra, rules: &Rule
     if unasked || failed.is_empty() {
         return Tell::Silent;
     }
-    let mark = format!(
-        "<!-- osti not-ready {:016x} -->",
-        fingerprint(facts, failed, rules.ready)
-    );
-    let newest = extra
-        .comments
-        .iter()
-        .rev()
-        .find(|(by, _)| by.as_deref().is_some_and(|by| same(by, rules.agent)));
+    let mark = format!("{MARK}{:016x} -->", fingerprint(facts, failed, rules.ready));
+    let newest = extra.comments.iter().rev().find(|(by, body)| {
+        by.as_deref().is_some_and(|by| same(by, rules.agent)) && body.contains(MARK)
+    });
     if newest.is_some_and(|(_, body)| body.contains(&mark)) {
         return Tell::AlreadySaid;
     }
@@ -164,6 +206,19 @@ pub fn tell(facts: &IssueFacts, failed: &[NotReady], extra: &Extra, rules: &Rule
     ))
 }
 
+const MARK: &str = "<!-- osti not-ready ";
+
+/// The newest time anyone added the ready label, or none.
+fn labelled_at<'a>(facts: &'a IssueFacts, ready: &str) -> &'a str {
+    facts
+        .labelled
+        .iter()
+        .filter(|e| e.label.as_deref().is_some_and(|name| same(name, ready)))
+        .filter_map(|e| e.at.as_deref())
+        .max()
+        .unwrap_or_default()
+}
+
 /// FNV-1a over the failures, the body's last edit and the newest ready
 /// label, so it stays the same across Rust versions, unlike std's hasher.
 fn fingerprint(facts: &IssueFacts, failed: &[NotReady], ready: &str) -> u64 {
@@ -172,13 +227,7 @@ fn fingerprint(facts: &IssueFacts, failed: &[NotReady], ready: &str) -> u64 {
         .chain(facts.edited_at.as_deref())
         .max()
         .unwrap_or_default();
-    let labelled = facts
-        .labelled
-        .iter()
-        .filter(|e| e.label.as_deref().is_some_and(|name| same(name, ready)))
-        .filter_map(|e| e.at.as_deref())
-        .max()
-        .unwrap_or_default();
+    let labelled = labelled_at(facts, ready);
     let mut text: Vec<String> = failed.iter().map(ToString::to_string).collect();
     text.extend([edited.to_owned(), labelled.to_owned()]);
     text.join("\n")
@@ -211,87 +260,225 @@ pub fn extra(json: &str, repo: &str) -> Result<Extra, String> {
             .map(str::to_owned)
             .ok_or_else(|| format!("GitHub's answer has no {path}"))
     };
-    let nodes = list("/blockedBy/nodes")?;
-    let total = issue
-        .pointer("/blockedBy/totalCount")
-        .and_then(Value::as_u64)
-        .ok_or("GitHub's answer has no /blockedBy/totalCount")?;
-    if u64::try_from(nodes.len()).map_err(|err| err.to_string())? < total {
-        return Err(format!(
-            "GitHub gave {} of the issue's {total} blockers; the rest cannot be checked",
-            nodes.len()
-        ));
-    }
-    let mut blockers = Vec::new();
-    for node in nodes {
+    let whole = |path: &str, what: &str| -> Result<&Vec<Value>, String> {
+        let nodes = list(&format!("{path}/nodes"))?;
+        let total = issue
+            .pointer(&format!("{path}/totalCount"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("GitHub's answer has no {path}/totalCount"))?;
+        if u64::try_from(nodes.len()).map_err(|err| err.to_string())? < total {
+            return Err(format!(
+                "GitHub gave {} of the issue's {total} {what}; the rest cannot be checked",
+                nodes.len()
+            ));
+        }
+        Ok(nodes)
+    };
+    let key = |node: &Value| -> Result<String, String> {
         let number = node
             .pointer("/number")
             .and_then(Value::as_u64)
             .ok_or("GitHub's answer has no /number for a blocker")?;
         let from = text(node, "/repository/nameWithOwner")?;
-        let key = if same(&from, repo) {
+        Ok(if same(&from, repo) {
             format!("#{number}")
         } else {
             format!("{from}#{number}")
+        })
+    };
+    let change = |node: &Value, what: Changed| -> Result<Change, String> {
+        Ok(Change {
+            what,
+            by: text(node, "/actor/login").ok(),
+            at: text(node, "/createdAt")?,
+        })
+    };
+    let mut blockers = Vec::new();
+    let mut changes = Vec::new();
+    for node in whole("/blockedBy", "blockers")? {
+        let key = key(node)?;
+        let open = text(node, "/state")? == "OPEN";
+        if !open {
+            let closes = node
+                .pointer("/closes/nodes")
+                .and_then(Value::as_array)
+                .ok_or("GitHub's answer has no /closes/nodes for a blocker")?;
+            if let Some(close) = closes.last() {
+                changes.push(change(close, Changed::Closed(key.clone()))?);
+            }
+        }
+        blockers.push((key, open));
+    }
+    for node in whole("/changes", "label removals and blocker unlinks")? {
+        let what = match node.pointer("/__typename").and_then(Value::as_str) {
+            Some("UnlabeledEvent") => Changed::Unlabelled(text(node, "/label/name")?),
+            Some("BlockedByRemovedEvent") => Changed::Unlinked(
+                match node.pointer("/blockingIssue").filter(|n| n.is_object()) {
+                    Some(blocker) => key(blocker)?,
+                    None => "an issue GitHub does not show".to_owned(),
+                },
+            ),
+            Some(other) => return Err(format!("GitHub gave a {other} among the changes")),
+            None => return Err("GitHub gave a change with no __typename".into()),
         };
-        blockers.push((key, text(node, "/state")? == "OPEN"));
+        changes.push(change(node, what)?);
     }
     let comments = list("/comments/nodes")?
         .iter()
         .map(|c| Ok((text(c, "/author/login").ok(), text(c, "/body")?)))
         .collect::<Result<_, String>>()?;
-    Ok(Extra { blockers, comments })
+    Ok(Extra {
+        blockers,
+        comments,
+        changes,
+    })
 }
 
 fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// Each heading's title and the text under it, down to the next heading
-/// at its level or above, without the headings between; fenced code is
-/// never a heading.
-fn sections(plan: &str) -> Vec<(String, String)> {
-    let mut headings = Vec::new();
-    let mut fenced = false;
-    for (at, line) in plan.lines().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-        }
-        headings.push(
-            (!fenced)
-                .then(|| heading(trimmed))
-                .flatten()
-                .map(|h| (at, h)),
-        );
-    }
-    let lines: Vec<&str> = plan.lines().collect();
-    let found: Vec<(usize, (usize, &str))> = headings.into_iter().flatten().collect();
-    found
+/// A plan heading's title, the text under it down to the next heading
+/// at its level or above (without the headings between, fence lines and
+/// HTML comments), and whether that text holds anything.
+struct Section {
+    title: String,
+    body: String,
+    filled: bool,
+}
+
+enum Line {
+    Heading(usize, String),
+    Fence,
+    Text(String),
+}
+
+fn sections(plan: &str) -> Vec<Section> {
+    let lines = read(plan);
+    let heads: Vec<(usize, usize, &str)> = lines
         .iter()
         .enumerate()
-        .map(|(i, &(at, (level, title)))| {
-            let end = found
+        .filter_map(|(at, line)| match line {
+            Line::Heading(level, title) => Some((at, *level, title.as_str())),
+            _ => None,
+        })
+        .collect();
+    heads
+        .iter()
+        .enumerate()
+        .map(|(i, &(at, level, title))| {
+            let end = heads
                 .iter()
                 .skip(i.saturating_add(1))
-                .find(|(_, (deeper, _))| *deeper <= level)
-                .map_or(lines.len(), |(end, _)| *end);
+                .find(|(_, deeper, _)| *deeper <= level)
+                .map_or(lines.len(), |(end, _, _)| *end);
             let body = lines
                 .iter()
-                .enumerate()
                 .take(end)
                 .skip(at.saturating_add(1))
-                .filter(|(n, _)| !found.iter().any(|(h, _)| h == n))
-                .map(|(_, line)| *line)
+                .filter_map(|line| match line {
+                    Line::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
-            (title.to_owned(), body)
+            Section {
+                title: title.to_owned(),
+                filled: !body.trim().is_empty(),
+                body,
+            }
         })
         .collect()
 }
 
-/// A Markdown heading's level and title.
+/// Each line of the plan as the rules read it: fenced code is text,
+/// never a heading, and HTML comments are left out.
+fn read(plan: &str) -> Vec<Line> {
+    let mut fence: Option<(char, usize)> = None;
+    let mut comment = false;
+    let mut out = Vec::new();
+    for line in plan.lines() {
+        if let Some((mark, len)) = fence {
+            if closes(line, mark, len) {
+                fence = None;
+                out.push(Line::Fence);
+            } else {
+                out.push(Line::Text(line.to_owned()));
+            }
+            continue;
+        }
+        if !comment && let Some(open) = opens(line) {
+            fence = Some(open);
+            out.push(Line::Fence);
+            continue;
+        }
+        let (text, inside) = uncommented(line, comment);
+        comment = inside;
+        out.push(match heading(&text) {
+            Some((level, title)) => Line::Heading(level, title.to_owned()),
+            None => Line::Text(text),
+        });
+    }
+    out
+}
+
+/// The line without its HTML comments, and whether a comment is still open
+/// at its end.
+fn uncommented(line: &str, mut inside: bool) -> (String, bool) {
+    let mut out = String::new();
+    let mut rest = line;
+    loop {
+        let (mark, width) = if inside { ("-->", 3) } else { ("<!--", 4) };
+        let Some(at) = rest.find(mark) else {
+            if !inside {
+                out.push_str(rest);
+            }
+            return (out, inside);
+        };
+        if !inside {
+            out.push_str(rest.get(..at).unwrap_or_default());
+        }
+        rest = rest.get(at.saturating_add(width)..).unwrap_or_default();
+        inside = !inside;
+    }
+}
+
+/// How far the line is indented, a tab counting to the next multiple of four.
+fn indent(line: &str) -> usize {
+    let mut width = 0usize;
+    for c in line.chars() {
+        match c {
+            ' ' => width = width.saturating_add(1),
+            '\t' => width = width.saturating_add(4).saturating_sub(width % 4),
+            _ => break,
+        }
+    }
+    width
+}
+
+/// The fence character and length a line opens a fenced block with.
+fn opens(line: &str) -> Option<(char, usize)> {
+    if indent(line) >= 4 {
+        return None;
+    }
+    let trimmed = line.trim_start();
+    let mark = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let len = trimmed.chars().take_while(|&c| c == mark).count();
+    let info = trimmed.get(len..).unwrap_or_default();
+    (len >= 3 && !(mark == '`' && info.contains('`'))).then_some((mark, len))
+}
+
+fn closes(line: &str, mark: char, len: usize) -> bool {
+    let trimmed = line.trim();
+    indent(line) < 4 && trimmed.chars().count() >= len && trimmed.chars().all(|c| c == mark)
+}
+
+/// A Markdown heading's level and title; setext headings are not read.
 fn heading(line: &str) -> Option<(usize, &str)> {
+    if indent(line) >= 4 {
+        return None;
+    }
+    let line = line.trim_start();
     let level = line.bytes().take_while(|&b| b == b'#').count();
     let rest = line.get(level..)?;
     let spaced = rest.is_empty() || rest.starts_with([' ', '\t']);
@@ -299,16 +486,34 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     spaced.then(|| (level, rest.trim().trim_end_matches('#').trim()))
 }
 
+/// Whether the text holds a web link: http:// or https:// and more.
+fn linked(text: &str) -> bool {
+    ["https://", "http://"].iter().any(|scheme| {
+        text.match_indices(scheme).any(|(at, _)| {
+            text.get(at.saturating_add(scheme.len())..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|c| !c.is_whitespace())
+        })
+    })
+}
+
 /// The words in the Files section that could be paths, without the
-/// Markdown and punctuation around them.
-fn paths(files: &str) -> impl Iterator<Item = &str> {
+/// Markdown and punctuation around them, a link's text, or a `:line` or
+/// `#anchor` after them.
+fn paths(files: &str) -> Vec<String> {
     files
+        .replace("](", " ")
         .split(|c: char| c.is_whitespace() || c == ',')
         .map(|word| {
-            word.trim_matches(|c: char| "`*\"'()[]<>;:".contains(c))
+            let word = word.trim_matches(|c: char| "`*\"'()[]<>;:".contains(c));
+            word.split(['#', ':'])
+                .next()
+                .unwrap_or_default()
                 .trim_end_matches('.')
+                .to_owned()
         })
         .filter(|word| word.len() > 1)
+        .collect()
 }
 
 /// Whether `path` matches `glob`: `**` any run of characters, `*` and `?`
@@ -417,7 +622,7 @@ mod tests {
         edited.edited_at = Some("2026-11-27T11:00:00Z".into());
         let closed = Extra {
             blockers: vec![("#2700".into(), false)],
-            comments: Vec::new(),
+            ..Extra::default()
         };
         for f in [facts(), agent, edited] {
             assert_eq!(failed(&f, PLAN, &closed), NONE, "{f:?}");
@@ -483,7 +688,7 @@ mod tests {
                 ("#2700".into(), false),
                 ("other/repo#3".into(), true),
             ],
-            comments: Vec::new(),
+            ..Extra::default()
         };
         assert_eq!(
             failed(&facts(), PLAN, &blocked),
@@ -504,7 +709,7 @@ mod tests {
         f.labelled.push(label("agent", "14:00"));
         let blocked = Extra {
             blockers: vec![("#2810".into(), true)],
-            comments: Vec::new(),
+            ..Extra::default()
         };
         let all = with(|rules| check(&f, "## Files\n\nx", &blocked, rules));
         assert_eq!(
@@ -531,6 +736,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            ..Extra::default()
         };
         with(|rules| tell(f, &check(f, PLAN, &extra, rules), &extra, rules))
     }
@@ -558,6 +764,11 @@ mod tests {
         }
         assert_eq!(
             told(&facts(), &[("agent", &first), ("agent", "Parked.")]),
+            Tell::AlreadySaid
+        );
+        let older = "<!-- osti not-ready 0000000000000000 -->";
+        assert_eq!(
+            told(&facts(), &[("agent", &first), ("agent", older)]),
             Tell::Post(first.clone())
         );
         let mut relabelled = facts();
@@ -606,14 +817,29 @@ mod tests {
         }
     }
 
+    const UNCHANGED: &str = r#""changes":{"totalCount":0,"nodes":[]},"#;
+
     fn answer(blocked: &str) -> String {
+        answer_with(blocked, UNCHANGED)
+    }
+
+    fn answer_with(blocked: &str, changes: &str) -> String {
         let comments = r#""comments":{"nodes":[{"author":null,"body":"Hi"},{"author":{"login":"agent"},"body":"Yes"}]}"#;
-        format!(r#"{{"data":{{"repository":{{"issue":{{{blocked}{comments}}}}}}}}}"#)
+        format!(r#"{{"data":{{"repository":{{"issue":{{{blocked}{changes}{comments}}}}}}}}}"#)
     }
 
     fn node(n: u64, state: &str, repo: &str) -> String {
-        format!(r#"{{"number":{n},"state":"{state}","repository":{{"nameWithOwner":"{repo}"}}}}"#)
+        let closes = if state == "OPEN" {
+            ""
+        } else {
+            r#","closes":{"nodes":[{"createdAt":"2026-11-27T13:00:00Z","actor":{"login":"agent"}}]}"#
+        };
+        format!(
+            r#"{{"number":{n},"state":"{state}","repository":{{"nameWithOwner":"{repo}"}}{closes}}}"#
+        )
     }
+
+    const NO_BLOCKERS: &str = r#""blockedBy":{"totalCount":0,"nodes":[]},"#;
 
     #[test]
     fn reads_blockers_and_comments_and_refuses_a_missing_or_partial_list() {
@@ -627,22 +853,210 @@ mod tests {
             Ok(Extra {
                 blockers: vec![("#5".into(), true), ("other/repo#6".into(), false)],
                 comments: vec![(None, "Hi".into()), (Some("agent".into()), "Yes".into())],
+                changes: vec![Change {
+                    what: Changed::Closed("other/repo#6".into()),
+                    by: Some("agent".into()),
+                    at: "2026-11-27T13:00:00Z".into(),
+                }],
             })
         );
         let partial = format!(
             r#""blockedBy":{{"totalCount":3,"nodes":[{}]}},"#,
             node(5, "OPEN", "o/r")
         );
-        for (blocked, why) in [
-            ("", "GitHub's answer has no /blockedBy/nodes"),
+        let unclosed = r#""blockedBy":{"totalCount":1,"nodes":[{"number":6,"state":"CLOSED","repository":{"nameWithOwner":"o/r"}}]},"#;
+        for (blocked, changes, why) in [
+            ("", UNCHANGED, "GitHub's answer has no /blockedBy/nodes"),
             (
                 r#""blockedBy":null,"#,
+                UNCHANGED,
                 "GitHub's answer has no /blockedBy/nodes",
             ),
-            (partial.as_str(), "GitHub gave 1 of the issue's 3 blockers"),
+            (
+                partial.as_str(),
+                UNCHANGED,
+                "GitHub gave 1 of the issue's 3 blockers",
+            ),
+            (NO_BLOCKERS, "", "GitHub's answer has no /changes/nodes"),
+            (
+                NO_BLOCKERS,
+                r#""changes":{"totalCount":101,"nodes":[]},"#,
+                "GitHub gave 0 of the issue's 101 label removals and blocker unlinks",
+            ),
+            (
+                NO_BLOCKERS,
+                r#""changes":{"totalCount":1,"nodes":[{"__typename":"ClosedEvent"}]},"#,
+                "GitHub gave a ClosedEvent among the changes",
+            ),
+            (
+                unclosed,
+                UNCHANGED,
+                "GitHub's answer has no /closes/nodes for a blocker",
+            ),
         ] {
-            let got = extra(&answer(blocked), "o/r");
+            let got = extra(&answer_with(blocked, changes), "o/r");
             assert!(got.as_ref().is_err_and(|e| e.contains(why)), "{got:?}");
+        }
+    }
+
+    fn change(what: Changed, by: &str, at: &str) -> Change {
+        Change {
+            what,
+            by: (!by.is_empty()).then(|| by.to_owned()),
+            at: format!("2026-11-27T{at}:00Z"),
+        }
+    }
+
+    #[test]
+    fn reads_label_removals_and_unlinked_blockers() {
+        let changes = r#""changes":{"totalCount":3,"nodes":[
+            {"__typename":"UnlabeledEvent","createdAt":"2026-11-27T13:00:00Z","actor":{"login":"agent"},"label":{"name":"needs-owner"}},
+            {"__typename":"BlockedByRemovedEvent","createdAt":"2026-11-27T14:00:00Z","actor":null,"blockingIssue":{"number":9,"repository":{"nameWithOwner":"o/r"}}},
+            {"__typename":"BlockedByRemovedEvent","createdAt":"2026-11-27T15:00:00Z","actor":{"login":"owner"},"blockingIssue":null}
+        ]},"#;
+        assert_eq!(
+            extra(&answer_with(NO_BLOCKERS, changes), "o/r").map(|e| e.changes),
+            Ok(vec![
+                change(Changed::Unlabelled("needs-owner".into()), "agent", "13:00"),
+                change(Changed::Unlinked("#9".into()), "", "14:00"),
+                change(
+                    Changed::Unlinked("an issue GitHub does not show".into()),
+                    "owner",
+                    "15:00"
+                ),
+            ])
+        );
+    }
+
+    fn changed(changes: Vec<Change>) -> Vec<String> {
+        failed(
+            &facts(),
+            PLAN,
+            &Extra {
+                changes,
+                ..Extra::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_label_or_blocker_change_after_the_label_counts_only_from_the_owner() {
+        let unlabel = || Changed::Unlabelled("Needs-Owner".into());
+        for fine in [
+            change(unlabel(), "owner", "13:00"),
+            change(unlabel(), "agent", "11:00"),
+            change(Changed::Unlabelled("bug".into()), "agent", "13:00"),
+            change(Changed::Unlinked("#9".into()), "Owner", "13:00"),
+            change(Changed::Closed("#9".into()), "stranger", "11:59"),
+        ] {
+            assert_eq!(changed(vec![fine.clone()]), NONE, "{fine:?}");
+        }
+        let after = "after the ready label was added, and only the owner may do that";
+        for (bad, want) in [
+            (
+                change(unlabel(), "agent", "13:00"),
+                "the Needs-Owner label was removed by agent",
+            ),
+            (
+                change(Changed::Unlinked("#9".into()), "triager", "12:01"),
+                "blocker #9 was unlinked by triager",
+            ),
+            (
+                change(Changed::Closed("o/r#9".into()), "", "13:00"),
+                "blocker o/r#9 was closed by someone GitHub does not name",
+            ),
+        ] {
+            assert_eq!(changed(vec![bad]), [format!("{want} {after}")]);
+        }
+        let extra = Extra {
+            changes: vec![change(unlabel(), "agent", "13:00")],
+            ..Extra::default()
+        };
+        let all = with(|rules| check(&facts(), PLAN, &extra, rules));
+        assert!(said(7, &all).starts_with("#7 is not trusted"), "{all:?}");
+    }
+
+    #[test]
+    fn comments_and_fences_are_not_content() {
+        let tests = "its plan's Tests section has nothing under it";
+        for (filler, want) in [
+            ("<!-- What tests? -->", vec![tests]),
+            ("<!--\nWhat tests?\n## Tests\n-->", vec![tests]),
+            ("```\n```", vec![tests]),
+            ("~~~~\n~~~~", vec![tests]),
+            ("<!-- note --> One per rule.", vec![]),
+            ("```\ncargo test\n```", vec![]),
+        ] {
+            let plan = PLAN.replace("One per rule.", filler);
+            assert_eq!(failed(&facts(), &plan, &Extra::default()), want, "{plan}");
+        }
+        let hidden = PLAN.replace(
+            "## Tests\n\nOne per rule.",
+            "<!--\n## Tests\nOne per rule.\n-->",
+        );
+        assert_eq!(
+            failed(&facts(), &hidden, &Extra::default()),
+            ["its plan has no Tests section"]
+        );
+    }
+
+    #[test]
+    fn a_fence_closes_only_on_its_own_mark_and_indented_lines_are_not_headings() {
+        let tests = "## Tests\n\nOne per rule.";
+        for plan in [
+            PLAN.replace(tests, "~~~\n```\n## Tests\nOne per rule.\n~~~"),
+            PLAN.replace(tests, "````\n```\n## Tests\nOne per rule.\n````"),
+            PLAN.replace("## Tests", "    ## Tests"),
+            PLAN.replace("## Tests", "\t## Tests"),
+        ] {
+            assert_eq!(
+                failed(&facts(), &plan, &Extra::default()),
+                ["its plan has no Tests section"],
+                "{plan}"
+            );
+        }
+        for plan in [
+            PLAN.replace("## Tests", "~~~\nx\n~~~~\n## Tests"),
+            PLAN.replace("## Tests", "   ## Tests"),
+        ] {
+            assert_eq!(failed(&facts(), &plan, &Extra::default()), NONE, "{plan}");
+        }
+    }
+
+    const SCREEN: &str = "it changes a screen (its Files section names a path matching \
+                          widget/**), so its plan needs a Design section linking the chosen mockup";
+
+    #[test]
+    fn links_and_line_numbers_in_files_still_name_the_path() {
+        for listed in [
+            "- [Today](widget/Today.swift)",
+            "- [The today screen](./widget/Today.swift)",
+            "- widget/x.swift:12",
+            "- `widget/x.swift:12-20`",
+            "- widget/x.swift#L12",
+        ] {
+            let plan = files(listed, "");
+            assert_eq!(
+                failed(&facts(), &plan, &Extra::default()),
+                [SCREEN],
+                "{listed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_design_link_needs_something_after_the_scheme() {
+        for (design, want) in [
+            ("https://", vec![SCREEN]),
+            ("See http:// later", vec![SCREEN]),
+            ("http://x", vec![]),
+            ("[mockup](https://claude.ai/design/p/abc)", vec![]),
+        ] {
+            let plan = files(
+                "- widget/Today.swift",
+                &format!("\n## Design\n\n{design}\n"),
+            );
+            assert_eq!(failed(&facts(), &plan, &Extra::default()), want, "{design}");
         }
     }
 }

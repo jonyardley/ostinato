@@ -176,13 +176,14 @@ fn answer(body: &str, editor: &str, edited: &str, labeller: &str) -> serde_json:
             "editedAt": edited,
             "editor": { "login": editor },
         }] },
-        "labels": { "nodes": [ready] },
+        "labels": { "totalCount": 1, "nodes": [ready] },
         "timelineItems": { "totalCount": 1, "nodes": [{
             "__typename": "LabeledEvent",
             "createdAt": "2026-11-27T12:00:00Z",
             "actor": { "login": labeller },
             "label": ready,
         }] },
+        "changes": { "totalCount": 0, "nodes": [] },
         "blockedBy": { "totalCount": 0, "nodes": [] },
         "comments": { "nodes": [] },
     } } } })
@@ -727,7 +728,7 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
     for field in [
         "issue(number: $number) { body state createdAt lastEditedAt author { login } ",
         "userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } }",
-        "labels(first: 100) { nodes { name } }",
+        "labels(first: 100) { totalCount nodes { name } }",
         "timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } }",
     ] {
         assert!(query.contains(field), "{field} missing from {query}");
@@ -1317,6 +1318,28 @@ fn loop_issue_refuses_a_timeline_it_only_half_saw() -> TestResult {
         "unseen-events",
         &unseen,
         "GitHub gave 1 of the issue's 101 label and title events",
+    )?;
+    let mut labels = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    labels["data"]["repository"]["issue"]["labels"]["totalCount"] = 101.into();
+    refused_issue(
+        "unseen-labels",
+        &labels,
+        "GitHub gave 1 of the issue's 101 labels",
+    )
+}
+
+#[test]
+fn loop_issue_refuses_when_the_agent_took_off_the_needs_owner_label() -> TestResult {
+    let mut github = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    github["data"]["repository"]["issue"]["changes"] = serde_json::json!({
+        "totalCount": 1,
+        "nodes": [{ "__typename": "UnlabeledEvent", "createdAt": "2026-11-27T13:00:00Z",
+            "actor": { "login": "ostinato-agent" }, "label": { "name": "needs-owner" } }],
+    });
+    refused_issue(
+        "unparked",
+        &github,
+        "the needs-owner label was removed by ostinato-agent after the ready-to-build label",
     )
 }
 
