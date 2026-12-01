@@ -12,4 +12,5 @@ pub mod session;
 pub mod spend;
 pub mod start;
 pub mod trust;
+pub mod verdict;
 pub mod watch;

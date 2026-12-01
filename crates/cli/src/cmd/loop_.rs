@@ -24,17 +24,20 @@ use ostinato_loop::interrupt::Interrupt;
 use ostinato_loop::limits::{Limits, SPEND_WINDOW_HOURS};
 use ostinato_loop::lines::{
     AttemptRef, Stamp, Stop, attempt_ended, park_lines, picked, run_ended, run_started,
+    stage as stage_line,
 };
 use ostinato_loop::park::{ParkCode, no_commit_question, no_commit_record};
 use ostinato_loop::price::price_sessions;
 use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId};
 use ostinato_loop::spend::spend_gate;
 use ostinato_loop::start::{
-    AgentEnv, BriefInput, HANDOVER_FILE, SandboxValue, SessionCommand, Worktree, WorktreeError,
-    agent_env, builder_brief, builder_command, clear_handover, missing_lines, read_handover,
+    AgentEnv, BriefInput, DIFF_CAP, HANDOVER_FILE, NO_RUN, QaInput, ReviewerInput, SandboxValue,
+    SessionCommand, Worktree, WorktreeError, agent_env, builder_brief, builder_command,
+    capped_diff, clear_handover, missing_lines, qa_brief, read_handover, reviewer_brief, run_part,
     sandbox_value, unfinished_question,
 };
 use ostinato_loop::trust::{self, Act, IssueFacts, Labelled};
+use ostinato_loop::verdict::{Checker, changed_question, read_verdict, verdict_question};
 use ostinato_loop::watch::{HandOver, SessionState, SessionTimes, Verdict, decide};
 use ostinato_project::CheckOptions;
 use ostinato_record::{
@@ -55,6 +58,7 @@ const POLL_VAR: &str = "OSTINATO_LOOP_POLL_SECS";
 const STARTED_AGO_VAR: &str = "OSTINATO_LOOP_STARTED_AGO";
 const CI_POLL_VAR: &str = "OSTINATO_LOOP_CI_POLL_SECS";
 const CI_LIMIT_VAR: &str = "OSTINATO_LOOP_CI_LIMIT_SECS";
+const DIFF_CAP_VAR: &str = "OSTINATO_LOOP_DIFF_CAP";
 
 /// How often osti reads the draft's checks, and for how long at most.
 const CI_POLL_SECS: i64 = 60;
@@ -170,20 +174,6 @@ fn start(issue: u64) -> CmdResult {
         Err(err) => return Err(log.failed(format!("{err}; {}", unmake(&worktree))).into()),
     };
 
-    let brief = builder_brief(&BriefInput {
-        issue,
-        plan: &plan,
-        project_brief: &project.brief,
-        checks: &settings.commands.checks,
-    });
-    let command = builder_command(&sandbox, &brief, &worktree.path, &log.run);
-    eprintln!(
-        "osti loop: #{issue} is ready to start: {} in {}, run {}, with a brief of {} characters",
-        claude.display(),
-        command.dir.display(),
-        log.run,
-        brief.chars().count()
-    );
     let watch = Watch {
         claude: &claude,
         worktree: &worktree.path,
@@ -192,8 +182,16 @@ fn start(issue: u64) -> CmdResult {
         started: 0,
         interrupt: &interrupt,
         every: poll_every(),
+        note: true,
     };
-    builder(&park_in, &command, watch, &title)
+    let checking = Checking {
+        sandbox: &sandbox,
+        plan: &plan,
+        brief: &project.brief,
+        checks: &settings.commands.checks,
+        qa: project.qa.as_deref(),
+    };
+    builder(&park_in, watch, &title, &checking)
 }
 
 /// Makes the worktree and writes `picked`, or says why not: a leftover
@@ -245,77 +243,49 @@ fn accounts(settings: &ostinato_project::Settings) -> Result<(), String> {
 
 fn builder(
     park_in: &ParkIn<'_>,
-    command: &SessionCommand,
-    mut watch: Watch<'_>,
+    watch: Watch<'_>,
     title: &str,
+    checking: &Checking<'_>,
 ) -> CmdResult {
     let (log, worktree, issue) = (park_in.log, park_in.worktree, park_in.log.issue);
-    let none = BTreeMap::new();
-    if watch.interrupt.raised() {
-        let why = format!("osti loop was stopped before #{issue}'s session started");
-        return Err(log
-            .ended(
-                Outcome::Cancelled,
-                &[],
-                &none,
-                format!("{why}; {}", unmake(worktree)),
-            )
-            .into());
-    }
-    watch.started = now().saturating_sub(debug_number(STARTED_AGO_VAR).unwrap_or(0));
+    let brief = builder_brief(&BriefInput {
+        issue,
+        plan: checking.plan,
+        project_brief: checking.brief,
+        checks: checking.checks,
+    });
+    let command = builder_command(checking.sandbox, &brief, &worktree.path, &log.run);
+    eprintln!(
+        "osti loop: #{issue} is ready to start: {} in {}, run {}, with a brief of {} characters",
+        watch.claude.display(),
+        command.dir.display(),
+        log.run,
+        brief.chars().count()
+    );
     let cut = head_of(&worktree.path);
-    let id = match session::start(command, watch.claude) {
-        Ok(id) => id,
-        Err(err @ (SessionError::Untrusted { .. } | SessionError::NotProgram { .. })) => {
-            return Err(log.failed(format!("{err}; {}", unmake(worktree))).into());
-        }
-        Err(err) if watch.interrupt.raised() => {
-            return Err(log
-                .ended(
-                    Outcome::Cancelled,
-                    &[],
-                    &none,
-                    format!("osti loop was stopped: {err}"),
-                )
-                .into());
-        }
-        Err(err) => {
-            return Err(park_in
-                .park(
-                    ParkCode::SessionFailed,
-                    Opened::Not,
-                    None,
-                    Some(&err.to_string()),
-                    &[],
-                    &none,
-                )
-                .into());
-        }
-    };
-
-    let mut sessions = vec![id.as_str().to_owned()];
-    let outcome = watch.run(&id, &mut sessions);
-    let (stopped, priced) = stop_and_price(&watch, &id, &mut sessions, &worktree.path);
+    let mut spent = Spent::default();
+    let ran = park_in.launch(&command, watch, "builder", &mut spent)?;
+    let (sessions, priced, stopped) = (&spent.sessions, &spent.priced, &ran.stopped);
     let left = format!(
         "the worktree {} and the branch {} are left as they are{stopped}",
         worktree.path.display(),
         worktree.branch
     );
-    let said = match outcome {
+    let said = match ran.watched {
         Watched::Finished => match read_handover(&worktree.path) {
             Ok(handover) if stopped.is_empty() => {
                 let built = Built {
                     title,
                     note: &handover,
-                    sessions: &sessions,
-                    priced: &priced,
+                    sessions,
+                    priced,
                 };
-                return hand_over(park_in, &built, watch.interrupt);
+                return hand_over(park_in, &built, watch, checking, cut.as_deref());
             }
             Ok(_) => log.ended(
                 Outcome::Failed,
-                &sessions,
-                &priced,
+                sessions,
+                priced,
                 format!(
                     "#{issue}'s builder finished with a hand-over note, but osti opened no draft; {left}"
                 ),
@@ -326,8 +296,8 @@ fn builder(
                     Opened::Not,
                     None,
                     Some(&err.to_string()),
-                    &sessions,
-                    &priced,
+                    sessions,
+                    priced,
                 );
                 format!("{said}{stopped}")
             }
@@ -335,22 +305,30 @@ fn builder(
         Watched::Park(code, detail) => {
             let watched = (code, detail.as_deref());
             let cut = cut.as_deref().filter(|_| stopped.is_empty());
-            let said = park_in.watched(watched, cut, watch.dirs, &sessions, &priced);
+            let said = park_in.watched(watched, cut, watch.dirs, sessions, priced);
             format!("{said}{stopped}")
         }
         Watched::Interrupted => log.ended(
             Outcome::Cancelled,
-            &sessions,
-            &priced,
+            sessions,
+            priced,
             format!("osti loop was stopped while #{issue}'s builder ran; {left}"),
         ),
     };
     Err(said.into())
 }
 
-/// Opens the draft from a finished builder's note, unless the run was
-/// stopped or the note is unfinished.
-fn hand_over(park_in: &ParkIn<'_>, built: &Built<'_>, interrupt: &Interrupt) -> CmdResult {
+/// Checks a finished builder's note, runs the reviewer and QA on its last
+/// commit, and opens the draft once both come back clean, unless the run
+/// was stopped first.
+fn hand_over(
+    park_in: &ParkIn<'_>,
+    built: &Built<'_>,
+    watch: Watch<'_>,
+    checking: &Checking<'_>,
+    cut: Option<&str>,
+) -> CmdResult {
+    let interrupt = watch.interrupt;
     if interrupt.raised() {
         let why = "stopped before osti read the hand-over note";
         let parked = (ParkCode::NoDraft, NOT_OPENED, why);
@@ -359,7 +337,336 @@ fn hand_over(park_in: &ParkIn<'_>, built: &Built<'_>, interrupt: &Interrupt) -> 
     if let Some(said) = unfinished(park_in, built.note, built.sessions, built.priced) {
         return Err(said.into());
     }
-    park_in.draft(built, interrupt)
+    park_in.log.stage("built", built.sessions);
+    let mut spent = Spent {
+        sessions: built.sessions.to_vec(),
+        priced: built.priced.clone(),
+    };
+    park_in.checkers(built, watch, checking, cut, &mut spent)?;
+    let checked = Built {
+        sessions: &spent.sessions,
+        priced: &spent.priced,
+        ..*built
+    };
+    park_in.draft(&checked, interrupt)
+}
+
+// The reviewer and QA
+
+const NOT_CHECKED: &str = "osti could not read the builder's commits, so it started no \
+                           reviewer and opened no draft. Should the loop try again, or does the \
+                           plan need a change?";
+
+/// What the builder, the reviewer and QA are started with: the sandbox,
+/// the plan, and the project's brief, checks command and QA notes.
+struct Checking<'a> {
+    sandbox: &'a SandboxValue,
+    plan: &'a str,
+    brief: &'a str,
+    checks: &'a str,
+    qa: Option<&'a str>,
+}
+
+/// The attempt's sessions so far, and the prices osti could read.
+#[derive(Default)]
+struct Spent {
+    sessions: Vec<String>,
+    priced: BTreeMap<String, f64>,
+}
+
+/// How one session ended: what the watch saw, the session's own ids, and
+/// why osti may not have stopped it.
+struct Ran {
+    watched: Watched,
+    own: Vec<String>,
+    stopped: String,
+}
+
+/// How a session left the builder's work at its last commit.
+#[derive(Clone, Copy)]
+enum Changed {
+    Moved,
+    Uncommitted,
+}
+
+impl Changed {
+    fn what(self) -> &'static str {
+        match self {
+            Self::Moved => "left HEAD off the branch's last commit, or moved the branch",
+            Self::Uncommitted => "left uncommitted changes in the worktree",
+        }
+    }
+
+    /// Where the draft stands once it parks, so uncommitted work is kept.
+    fn opened(self) -> Opened {
+        match self {
+            Self::Moved => Opened::Not,
+            Self::Uncommitted => Opened::NotUncommitted,
+        }
+    }
+}
+
+/// How the worktree differs from the commit `head` checked out on its
+/// branch with nothing uncommitted; `None` when it does not.
+fn changed(worktree: &Worktree, head: &str) -> Option<Changed> {
+    let at = |name: &str| sha_of(&worktree.path, name).ok();
+    let branch = format!("refs/heads/{}", worktree.branch);
+    if at("HEAD").as_deref() != Some(head) || at(&branch).as_deref() != Some(head) {
+        return Some(Changed::Moved);
+    }
+    uncommitted(&worktree.path, head).then_some(Changed::Uncommitted)
+}
+
+fn sha_of(dir: &Path, name: &str) -> Result<String, String> {
+    let name = format!("{name}^{{commit}}");
+    checked(
+        git_untrusted(dir, &["rev-parse", "--verify", &name]),
+        "git rev-parse",
+    )
+}
+
+/// The diff from `base` to `head`, read past any diff program or text
+/// conversion the session may have configured.
+fn diff_of(dir: &Path, base: &str, head: &str) -> Result<String, String> {
+    let range = format!("{base}..{head}");
+    let args = [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        &range,
+        "--",
+    ];
+    let out = git_untrusted(dir, &args).map_err(|err| format!("could not run git diff: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("git diff {range} failed ({})", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+impl Log {
+    /// Writes a `stage` line for `sessions`; a failed write is only
+    /// reported, since the attempt's own lines still price them.
+    fn stage(&self, name: &str, sessions: &[String]) {
+        let line = stage_line(self.stamp(), self.attempt(sessions), name);
+        if let Err(err) = self.write(&[line]) {
+            eprintln!("osti loop: {err}");
+        }
+    }
+}
+
+impl ParkIn<'_> {
+    /// Starts `command`'s session as `role` and watches it until it
+    /// finishes, parks or is stopped, then stops and prices it into
+    /// `spent`. A session that cannot start ends the attempt and says how;
+    /// the first, the builder's, removes the worktree then, as it holds
+    /// nothing yet.
+    fn launch(
+        &self,
+        command: &SessionCommand,
+        watch: Watch<'_>,
+        role: &str,
+        spent: &mut Spent,
+    ) -> Result<Ran, String> {
+        let (log, worktree, issue) = (self.log, self.worktree, self.log.issue);
+        let first = spent.sessions.is_empty();
+        let left = || {
+            if first {
+                unmake(worktree)
+            } else {
+                format!(
+                    "the worktree {} and the branch {} are left as they are",
+                    worktree.path.display(),
+                    worktree.branch
+                )
+            }
+        };
+        let (sessions, priced) = (&spent.sessions, &spent.priced);
+        if watch.interrupt.raised() {
+            let why = format!("osti loop was stopped before #{issue}'s {role} started");
+            return Err(log.ended(
+                Outcome::Cancelled,
+                sessions,
+                priced,
+                format!("{why}; {}", left()),
+            ));
+        }
+        let started = now().saturating_sub(debug_number(STARTED_AGO_VAR).unwrap_or(0));
+        let watch = Watch { started, ..watch };
+        let id = match session::start(command, watch.claude) {
+            Ok(id) => id,
+            Err(err @ (SessionError::Untrusted { .. } | SessionError::NotProgram { .. })) => {
+                let why = format!("{err}; {}", left());
+                return Err(log.ended(Outcome::Failed, sessions, priced, why));
+            }
+            Err(err) if watch.interrupt.raised() => {
+                let why = format!("osti loop was stopped: {err}");
+                return Err(log.ended(Outcome::Cancelled, sessions, priced, why));
+            }
+            Err(err) => {
+                let why = err.to_string();
+                let code = ParkCode::SessionFailed;
+                return Err(self.park(code, Opened::Not, None, Some(&why), sessions, priced));
+            }
+        };
+        let mut own = vec![id.as_str().to_owned()];
+        let watched = watch.run(&id, &mut own);
+        let (stopped, priced) = stop_and_price(&watch, &id, &mut own, &worktree.path);
+        spent.sessions.extend(own.iter().cloned());
+        spent.priced.extend(priced);
+        Ok(Ran {
+            watched,
+            own,
+            stopped,
+        })
+    }
+
+    /// Runs the reviewer, then QA, on the builder's last commit past `cut`,
+    /// ending the attempt unless both come back clean and leave the work as
+    /// it was. A branch with no commit past `cut` goes on to the draft,
+    /// which refuses it.
+    fn checkers(
+        &self,
+        built: &Built<'_>,
+        watch: Watch<'_>,
+        checking: &Checking<'_>,
+        cut: Option<&str>,
+        spent: &mut Spent,
+    ) -> Result<(), String> {
+        let (log, worktree) = (self.log, self.worktree);
+        let branch = format!("refs/heads/{}", worktree.branch);
+        let head = sha_of(&worktree.path, &branch);
+        let refuse = |asked: &str, opened, why: &str, spent: &Spent| {
+            let asked = Some((asked, asked));
+            self.park(
+                ParkCode::NoDraft,
+                opened,
+                asked,
+                Some(why),
+                &spent.sessions,
+                &spent.priced,
+            )
+        };
+        let (Some(base), Ok(head)) = (cut, head) else {
+            let why = "could not read the builder's first or last commit";
+            return Err(refuse(NOT_CHECKED, Opened::Not, why, spent));
+        };
+        if head == base {
+            return Ok(());
+        }
+        if let Some(change) = changed(worktree, &head) {
+            let asked = changed_question("The builder", change.what());
+            return Err(refuse(&asked, change.opened(), change.what(), spent));
+        }
+        let diff = diff_of(&worktree.path, base, &head)
+            .map_err(|why| refuse(NOT_CHECKED, Opened::Not, &why, spent))?;
+        let cap = debug_number(DIFF_CAP_VAR)
+            .map_or(DIFF_CAP, |cap| usize::try_from(cap).unwrap_or(DIFF_CAP));
+        let (diff, was_cut) = capped_diff(&diff, cap);
+        let reviewer = reviewer_brief(&ReviewerInput {
+            issue: log.issue,
+            plan: checking.plan,
+            diff,
+            handover: built.note,
+            cut_from: was_cut.then_some(base),
+        });
+        let on = (checking.sandbox, head.as_str());
+        self.check(Checker::Reviewer, &reviewer, watch, on, spent)?;
+        let run = run_part(built.note);
+        let qa = qa_brief(&QaInput {
+            issue: log.issue,
+            plan: checking.plan,
+            qa: checking.qa,
+            run: run.as_deref().unwrap_or(NO_RUN),
+        });
+        self.check(Checker::Qa, &qa, watch, on, spent)
+    }
+
+    /// Runs `checker`'s session from `brief` in the builder's worktree at
+    /// `head`, ending the attempt unless it finishes, leaves the work as it
+    /// was and comes back clean.
+    fn check(
+        &self,
+        checker: Checker,
+        brief: &str,
+        watch: Watch<'_>,
+        (sandbox, head): (&SandboxValue, &str),
+        spent: &mut Spent,
+    ) -> Result<(), String> {
+        let (log, worktree, issue) = (self.log, self.worktree, self.log.issue);
+        let command = builder_command(sandbox, brief, &worktree.path, &log.run);
+        let watch = Watch {
+            note: false,
+            ..watch
+        };
+        let name = checker.name();
+        let ran = self.launch(&command, watch, name, spent)?;
+        let (sessions, priced) = (&spent.sessions, &spent.priced);
+        let left = format!(
+            "the worktree {} and the branch {} are left as they are{}",
+            worktree.path.display(),
+            worktree.branch,
+            ran.stopped
+        );
+        match ran.watched {
+            Watched::Interrupted => {
+                let why = format!("osti loop was stopped while #{issue}'s {name} ran; {left}");
+                Err(log.ended(Outcome::Cancelled, sessions, priced, why))
+            }
+            Watched::Park(code, detail) => {
+                let watched = (code, detail.as_deref());
+                let said = self.watched(watched, None, watch.dirs, sessions, priced);
+                Err(format!("{said}{}", ran.stopped))
+            }
+            Watched::Finished if !ran.stopped.is_empty() => {
+                let why = format!("#{issue}'s {name} finished, but osti opened no draft; {left}");
+                Err(log.ended(Outcome::Failed, sessions, priced, why))
+            }
+            Watched::Finished => self.verdict(checker, &ran.own, watch.dirs, head, spent),
+        }
+    }
+
+    /// Reads a finished checker's verdict from its last message, once it
+    /// has left the builder's work at `head` as it was.
+    fn verdict(
+        &self,
+        checker: Checker,
+        own: &[String],
+        dirs: &ClaudeDirs,
+        head: &str,
+        spent: &Spent,
+    ) -> Result<(), String> {
+        let (sessions, priced) = (&spent.sessions, &spent.priced);
+        let park = |code, opened, asked: &str, why: &str| {
+            let asked = Some((asked, asked));
+            self.park(code, opened, asked, Some(why), sessions, priced)
+        };
+        if let Some(change) = changed(self.worktree, head) {
+            let asked = changed_question(checker.subject(), change.what());
+            let opened = change.opened();
+            return Err(park(ParkCode::NoDraft, opened, &asked, change.what()));
+        }
+        self.log.stage(checker.stage(), own);
+        let said = own
+            .last()
+            .and_then(|id| last_said_in(dirs, &self.worktree.path, id));
+        match verdict_question(checker, &read_verdict(checker, said.as_deref())) {
+            None => Ok(()),
+            Some((code, asked)) => {
+                let why = format!("{} did not come back clean", checker.name());
+                Err(park(code, Opened::Not, &asked, &why))
+            }
+        }
+    }
+}
+
+/// The last message of session `id`, run in `dir`, looked for under its
+/// path as given and as resolved.
+fn last_said_in(dirs: &ClaudeDirs, dir: &Path, id: &str) -> Option<String> {
+    session::last_said(dirs, dir, id).or_else(|| {
+        let real = std::fs::canonicalize(dir).ok()?;
+        session::last_said(dirs, &real, id)
+    })
 }
 
 /// Parks with `no_draft` when the hand-over note lacks a line the builder's
@@ -495,12 +802,7 @@ fn no_commit(
         return None;
     }
     let uncommitted = uncommitted(&worktree.path, cut);
-    let said = transcript.and_then(|id| {
-        session::last_said(dirs, &worktree.path, id).or_else(|| {
-            let real = std::fs::canonicalize(&worktree.path).ok()?;
-            session::last_said(dirs, &real, id)
-        })
-    });
+    let said = transcript.and_then(|id| last_said_in(dirs, &worktree.path, id));
     let opened = if uncommitted {
         Opened::NotUncommitted
     } else {
@@ -1352,6 +1654,9 @@ enum Watched {
     Interrupted,
 }
 
+/// What a session is watched against; `note` says it finishes only once
+/// the hand-over note is written, as the builder does.
+#[derive(Clone, Copy)]
 struct Watch<'a> {
     claude: &'a Path,
     worktree: &'a Path,
@@ -1360,6 +1665,7 @@ struct Watch<'a> {
     started: i64,
     interrupt: &'a Interrupt,
     every: Duration,
+    note: bool,
 }
 
 /// One look at the session: its transcript, once listed, and what to do.
@@ -1438,11 +1744,12 @@ impl Watch<'_> {
         } else {
             None
         };
-        let hand_over = if self.worktree.join(HANDOVER_FILE).symlink_metadata().is_ok() {
-            HandOver::Written
-        } else {
-            HandOver::Missing
-        };
+        let hand_over =
+            if !self.note || self.worktree.join(HANDOVER_FILE).symlink_metadata().is_ok() {
+                HandOver::Written
+            } else {
+                HandOver::Missing
+            };
         let times = SessionTimes {
             started: self.started,
             latest_write,

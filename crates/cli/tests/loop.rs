@@ -80,6 +80,10 @@ const ORIGIN: &str = "https://github.com/jonyardley/handwritten-daily-notes.git"
 const STARTED: &str = "echo 'backgrounded · 0a1b2c3d · issue-7'";
 const NOTE: &str = "mkdir -p .ostinato && printf 'Built it.\\nChecks: test result: ok\\nLessons: none\\n' > .ostinato/handover.md";
 const SESSION: &str = "0a1b2c3d-0000-4000-8000-000000000002";
+/// The reviewer's and QA's sessions, as fixtures/session/agents.json lists
+/// issue-8 and issue-9.
+const REVIEWER: &str = "1b2c3d4e-0000-4000-8000-000000000003";
+const QA: &str = "2c3d4e5f-0000-4000-8000-000000000004";
 const COMMIT: &str = "git -c user.name=Builder -c user.email=builder@example.com \
                       -c commit.gpgsign=false -c core.hooksPath=/dev/null commit --quiet --allow-empty";
 const TOKEN: &str = "agent-token";
@@ -112,6 +116,8 @@ struct Fakes {
     probe: &'static str,
     settings: &'static str,
     start: String,
+    reviewer: String,
+    qa: String,
     agents: &'static [&'static str],
     security: &'static str,
     required: &'static str,
@@ -133,6 +139,8 @@ impl Default for Fakes {
             probe: "exit 0",
             settings: r#"printf '%s' '{"sandbox":{}}'"#,
             start: format!("{NOTE}\n{COMMIT} -m 'Add the thing'\n{STARTED}"),
+            reviewer: String::new(),
+            qa: String::new(),
             agents: &["issue-7", "issue-8"],
             security: "echo agent-token",
             required: REQUIRED,
@@ -254,7 +262,7 @@ impl World {
             let json: serde_json::Value = serde_json::from_str(&line.to_json()?)?;
             let mut said = line.event.name().to_owned();
             for field in [
-                "attempt", "attempts", "reason", "outcome", "stopped", "sessions",
+                "stage", "attempt", "attempts", "reason", "outcome", "stopped", "sessions",
             ] {
                 if let Some(value) = json.get(field) {
                     write!(said, " {field}={value}")?;
@@ -314,13 +322,20 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
         &dir.join("bin/claude.sh"),
         &format!(
             "case \"$1\" in\n\
-             --bg) echo 'claude --bg' >> '{d}/calls'; env > '{d}/claude-env'\n{}\n;;\n\
+             --bg) for a; do last=$a; done\ncase \"$last\" in\n\
+             'You are the reviewer'*) echo 'claude --bg reviewer' >> '{d}/calls'\n\
+             printf '%s' \"$last\" > '{d}/reviewer-brief'\n{}\n\
+             echo 'backgrounded · 1b2c3d4e · reviewer';;\n\
+             'You are QA'*) echo 'claude --bg qa' >> '{d}/calls'\n\
+             printf '%s' \"$last\" > '{d}/qa-brief'\n{}\n\
+             echo 'backgrounded · 2c3d4e5f · qa';;\n\
+             *) echo 'claude --bg' >> '{d}/calls'; env > '{d}/claude-env'\n{}\n;;\nesac;;\n\
              agents) echo \"claude $*\" >> '{d}/calls'\n\
              n=$(( $(cat '{d}/agents-count' 2>/dev/null || echo 0) + 1 )); echo $n > '{d}/agents-count'\n\
              f='{d}'/agents-$n.json; [ -f \"$f\" ] || f='{d}/agents-last.json'; cat \"$f\";;\n\
              stop) echo \"claude $*\" >> '{d}/calls'; echo \"stopped $2\";;\n\
              *) exit 9;;\nesac",
-            fakes.start
+            fakes.reviewer, fakes.qa, fakes.start
         ),
     )?;
     script(
@@ -343,17 +358,25 @@ fn agents(dir: &Path, names: &[&str]) -> TestResult {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/session/agents.json");
     let all: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(fixture)?)?;
     let worktree = dir.join("checkout/.claude/worktrees/handwritten-daily-notes-7");
-    for (n, name) in names.iter().enumerate() {
+    let cwd = serde_json::Value::from(worktree.to_string_lossy().into_owned());
+    let listed = |name: &str| -> Result<serde_json::Map<String, serde_json::Value>, String> {
         let mut entry = all
             .iter()
-            .find(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(*name))
+            .find(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(name))
             .and_then(serde_json::Value::as_object)
             .ok_or(format!("no {name} in the fixture"))?
             .clone();
+        entry.insert("cwd".into(), cwd.clone());
+        Ok(entry)
+    };
+    let checkers = [listed("issue-8")?, listed("issue-9")?];
+    for (n, name) in names.iter().enumerate() {
+        let mut entry = listed(name)?;
         entry.insert("id".into(), "0a1b2c3d".into());
         entry.insert("sessionId".into(), SESSION.into());
-        entry.insert("cwd".into(), worktree.to_string_lossy().into_owned().into());
-        let list = serde_json::to_string(&[entry])?;
+        let mut list = vec![entry];
+        list.extend(checkers.iter().cloned());
+        let list = serde_json::to_string(&list)?;
         std::fs::write(dir.join(format!("agents-{}.json", n + 1)), &list)?;
         std::fs::write(dir.join("agents-last.json"), &list)?;
     }
@@ -463,8 +486,47 @@ fn world(name: &str, fakes: &Fakes, toml: &str) -> Result<World, Box<dyn Error>>
         &checkout,
         &["config", &format!("url.{path}.insteadOf"), ORIGIN],
     )?;
+    // The guard's install keeps the hand-over note out of git; its stand-in does not.
+    std::fs::write(checkout.join(".git/info/exclude"), ".ostinato/\n")?;
     stand_ins(&world.dir, fakes)?;
+    said_by(&world, REVIEWER, "No findings.")?;
+    said_by(&world, QA, "Pass: the thing works.")?;
     Ok(world)
+}
+
+/// Claude Code's folder for sessions run in the issue's worktree.
+fn project_dir(world: &World) -> PathBuf {
+    let folder: String = world
+        .worktree()
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    world.dir.join("claude/projects").join(folder)
+}
+
+/// Writes `session`'s transcript, one priced message ending with `text`.
+fn said_by(world: &World, session: &str, text: &str) -> TestResult {
+    let line = serde_json::json!({
+        "type": "assistant",
+        "timestamp": "2026-11-01T09:00:05.000Z",
+        "requestId": format!("req-{session}"),
+        "sessionId": session,
+        "message": {
+            "id": format!("msg-{session}"),
+            "model": "claude-opus-4-7",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": text }],
+            "usage": { "input_tokens": 1000, "output_tokens": 100 },
+        },
+    });
+    let project = project_dir(world);
+    std::fs::create_dir_all(&project)?;
+    std::fs::write(
+        project.join(format!("{session}.jsonl")),
+        format!("{line}\n"),
+    )?;
+    Ok(())
 }
 
 /// What one `osti loop --issue 7` did.
@@ -584,7 +646,7 @@ fn drafted(world: &World, run: &Run) -> TestResult {
     let last: Vec<&str> = lines
         .iter()
         .rev()
-        .take(5)
+        .take(8)
         .rev()
         .map(String::as_str)
         .collect();
@@ -592,22 +654,38 @@ fn drafted(world: &World, run: &Run) -> TestResult {
         .get(1)
         .and_then(|line| line.strip_prefix("picked attempt="))
         .ok_or(format!("{lines:?}"))?;
-    assert_eq!(
-        last,
-        [
-            "run_started".to_owned(),
-            format!("picked attempt={attempt}"),
-            format!("draft attempt={attempt} sessions=[{SESSION}]"),
-            format!("attempt_ended attempt={attempt} outcome=draft sessions=[{SESSION}]"),
-            "run_ended attempts=1".to_owned(),
-        ]
-    );
+    let all = all_sessions();
+    let mut wanted = vec![
+        "run_started".to_owned(),
+        format!("picked attempt={attempt}"),
+    ];
+    wanted.extend(stages(attempt));
+    wanted.extend([
+        format!("draft attempt={attempt} sessions=[{all}]"),
+        format!("attempt_ended attempt={attempt} outcome=draft sessions=[{all}]"),
+        "run_ended attempts=1".to_owned(),
+    ]);
+    assert_eq!(last, wanted);
     let record = std::fs::read_to_string(world.record())?;
     assert!(
         record.contains(r#""pr":"handwritten-daily-notes#12""#),
         "{record}"
     );
     Ok(())
+}
+
+/// The builder's, the reviewer's and QA's sessions, as the record lists them.
+fn all_sessions() -> String {
+    format!("{SESSION},{REVIEWER},{QA}")
+}
+
+/// The stage lines of attempt `attempt` whose builder, reviewer and QA finished.
+fn stages(attempt: &str) -> [String; 3] {
+    [
+        format!("stage stage=built attempt={attempt} sessions=[{SESSION}]"),
+        format!("stage stage=reviewed attempt={attempt} sessions=[{REVIEWER}]"),
+        format!("stage stage=qa attempt={attempt} sessions=[{QA}]"),
+    ]
 }
 
 /// The agent's token is in none of osti's output, the comment, the draft or the record.
@@ -702,7 +780,7 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
     let w = run.worktree.display();
     let head = branch_head(&world)?;
     let calls: Vec<&str> = run.calls.lines().collect();
-    assert_eq!(calls.len(), 21, "{}", run.calls);
+    assert_eq!(calls.len(), 27, "{}", run.calls);
     assert_eq!(calls[0], "gh api users/ostinato-agent --jq .id");
     assert_eq!(
         calls[1],
@@ -732,6 +810,12 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
              claude agents --json --all\n\
              claude agents --json --all\n\
              claude stop 0a1b2c3d\n\
+             claude --bg reviewer\n\
+             claude agents --json --all\n\
+             claude stop 1b2c3d4e\n\
+             claude --bg qa\n\
+             claude agents --json --all\n\
+             claude stop 2c3d4e5f\n\
              security find-generic-password -s ostinato-hdn-loop -a ostinato-agent -w\n\
              gh pr create --draft --repo=jonyardley/handwritten-daily-notes --base=main \
              --head=loop/7 --title=Add the thing (#7) --body-file=-\n\
@@ -770,19 +854,9 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
 
     let again = run_in(&world, &[])?;
     refused(&again, "left by an earlier attempt at #7", "osti guard");
-    let ended = format!("attempt_ended attempt=1 outcome=draft sessions=[{SESSION}]");
-    assert_eq!(
-        world.lines()?,
-        [
-            "run_started",
-            "picked attempt=1",
-            &format!("draft attempt=1 sessions=[{SESSION}]"),
-            &ended,
-            "run_ended attempts=1",
-            "run_started",
-            "run_ended attempts=0",
-        ]
-    );
+    let mut lines = checked_then(&["draft attempt=1", "attempt_ended attempt=1 outcome=draft"]);
+    lines.extend(["run_started".to_owned(), "run_ended attempts=0".to_owned()]);
+    assert_eq!(world.lines()?, lines);
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert!(comment.starts_with("osti found the worktree"), "{comment}");
     assert!(
@@ -1360,6 +1434,27 @@ fn ended(code: &str, outcome: &str, stopped: Option<&str>) -> Vec<String> {
     ]
 }
 
+/// The lines of attempt 1 once its builder, reviewer and QA finished, then
+/// `events` for all three sessions, then the run's end.
+fn checked_then(events: &[&str]) -> Vec<String> {
+    let all = all_sessions();
+    let mut lines = vec!["run_started".to_owned(), "picked attempt=1".to_owned()];
+    lines.extend(stages("1"));
+    lines.extend(
+        events
+            .iter()
+            .map(|event| format!("{event} sessions=[{all}]")),
+    );
+    lines.push("run_ended attempts=1".to_owned());
+    lines
+}
+
+/// [`checked_then`], parked with `code`.
+fn checked_park(code: &str) -> Vec<String> {
+    let parked = format!("parked attempt=1 reason={code}");
+    checked_then(&[&parked, "attempt_ended attempt=1 outcome=parked"])
+}
+
 fn as_strs(lines: &[String]) -> Vec<&str> {
     lines.iter().map(String::as_str).collect()
 }
@@ -1870,8 +1965,10 @@ fn loop_issue_finishes_a_session_blocked_after_its_turn_ended() -> TestResult {
 #[test]
 fn loop_issue_finishes_a_done_session_without_reading_its_writes() -> TestResult {
     let world = world("unreadable-writes", &session(&["issue-8"]), TOML)?;
-    std::fs::create_dir_all(world.dir.join("claude"))?;
-    std::fs::write(world.dir.join("claude/projects"), "not a folder")?;
+    // The builder's subagents folder is a file, which a read of its writes would refuse.
+    let builder = project_dir(&world).join(SESSION);
+    std::fs::create_dir_all(&builder)?;
+    std::fs::write(builder.join("subagents"), "not a folder")?;
     script(
         &world.dir.join("bin/claude.sh"),
         &std::fs::read_to_string(world.dir.join("bin/claude.sh"))?
@@ -1954,17 +2051,14 @@ fn ci_parks(
     let run = run_in(&world, env)?;
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert!(run.calls.contains("gh pr create"), "{}", run.calls);
-    let sessions = format!(" sessions=[{SESSION}]");
+    let parked = format!("parked attempt=1 reason={}", code.as_str());
     assert_eq!(
         world.lines()?,
-        [
-            "run_started".to_owned(),
-            "picked attempt=1".to_owned(),
-            format!("draft attempt=1{sessions}"),
-            format!("parked attempt=1 reason={}{sessions}", code.as_str()),
-            format!("attempt_ended attempt=1 outcome=parked{sessions}"),
-            "run_ended attempts=1".to_owned(),
-        ]
+        checked_then(&[
+            "draft attempt=1",
+            &parked,
+            "attempt_ended attempt=1 outcome=parked"
+        ])
     );
     let asked = format!("osti opened the draft pull request #12. {asked}");
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
@@ -2034,11 +2128,23 @@ fn loop_issue_parks_after_the_draft_when_ci_does_not_finish_in_time() -> TestRes
     )
 }
 
-/// Checks the run parked with `no_draft` before any draft, asking `asked`.
+/// Checks the run parked with `no_draft` after the reviewer and QA but
+/// before any draft, asking `asked`.
 fn no_draft(world: &World, run: &Run, asked: &str) -> TestResult {
+    parked_with(world, run, asked, &checked_park("no_draft"))
+}
+
+/// Checks the run parked with `no_draft` on the builder's note, before
+/// the reviewer started, asking `asked`.
+fn note_parks(world: &World, run: &Run, asked: &str) -> TestResult {
+    assert!(!run.calls.contains("claude --bg reviewer"), "{}", run.calls);
+    parked_with(world, run, asked, &ended("no_draft", "parked", None))
+}
+
+fn parked_with(world: &World, run: &Run, asked: &str, lines: &[String]) -> TestResult {
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert!(!run.calls.contains("gh pr create"), "{}", run.calls);
-    assert_eq!(world.lines()?, ended("no_draft", "parked", None));
+    assert_eq!(world.lines()?, lines);
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert!(comment.contains(asked), "{comment}");
     no_token(world, run)
@@ -2091,7 +2197,7 @@ fn noted(lines: &str) -> Fakes {
 #[test]
 fn loop_issue_parks_a_note_with_no_checks_line() -> TestResult {
     let (world, run) = run("note-no-checks", &noted("'Built it.' 'Lessons: none'"))?;
-    no_draft(
+    note_parks(
         &world,
         &run,
         "The builder's hand-over note has no \"Checks:\" line saying what the checks command \
@@ -2106,7 +2212,7 @@ fn loop_issue_parks_a_note_with_no_checks_line() -> TestResult {
 fn loop_issue_parks_a_note_whose_last_line_is_not_lessons() -> TestResult {
     let fakes = noted("'Built it.' 'Lessons: none' 'Checks: test result: ok'");
     let (world, run) = run("note-no-lessons", &fakes)?;
-    no_draft(
+    note_parks(
         &world,
         &run,
         "The builder's hand-over note has no last line starting with \"Lessons:\", so osti",
@@ -2120,7 +2226,7 @@ fn loop_issue_parks_a_note_whose_last_line_is_not_lessons() -> TestResult {
 fn loop_issue_parks_a_stop_note_with_the_builder_s_words() -> TestResult {
     let fakes = noted("'Stopped: the plan needs a sign-in key only the owner has.'");
     let (world, run) = run("note-stop", &fakes)?;
-    no_draft(
+    note_parks(
         &world,
         &run,
         "The note said:\n\n```\nStopped: the plan needs a sign-in key only the owner has.\n```",
@@ -2133,7 +2239,7 @@ fn loop_issue_parks_a_note_whose_checks_were_skipped() -> TestResult {
         "note-skipped",
         &noted("'Built it.' 'Checks: skipped' 'Lessons: none'"),
     )?;
-    no_draft(
+    note_parks(
         &world,
         &run,
         "The builder's hand-over note has a \"Checks:\" line saying the checks did not run",
@@ -2341,17 +2447,13 @@ fn loop_issue_reads_closing_keywords_past_a_planted_remote_main() -> TestResult 
 fn draft_parks(world: &World, run: &Run, asked: &str, read_ci: bool) -> TestResult {
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert_eq!(run.calls.contains("check-runs"), read_ci, "{}", run.calls);
-    let sessions = format!(" sessions=[{SESSION}]");
     assert_eq!(
         world.lines()?,
-        [
-            "run_started".to_owned(),
-            "picked attempt=1".to_owned(),
-            format!("draft attempt=1{sessions}"),
-            format!("parked attempt=1 reason=needs_decision{sessions}"),
-            format!("attempt_ended attempt=1 outcome=parked{sessions}"),
-            "run_ended attempts=1".to_owned(),
-        ]
+        checked_then(&[
+            "draft attempt=1",
+            "parked attempt=1 reason=needs_decision",
+            "attempt_ended attempt=1 outcome=parked"
+        ])
     );
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert!(comment.starts_with(asked), "{comment}");
@@ -2470,7 +2572,7 @@ fn loop_issue_says_a_draft_may_be_open_when_gh_answers_without_a_link() -> TestR
     };
     let (world, run) = run("no-link", &fakes)?;
     assert_eq!(run.code, Some(1), "{}", run.stderr);
-    assert_eq!(world.lines()?, ended("no_draft", "parked", None));
+    assert_eq!(world.lines()?, checked_park("no_draft"));
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert!(
         comment.starts_with("osti asked GitHub to open the draft pull request for this issue"),
@@ -2500,16 +2602,12 @@ fn loop_issue_tells_the_issue_about_the_draft_when_stopped_during_ci() -> TestRe
     };
     let (world, run) = run("stopped-ci", &fakes)?;
     assert_eq!(run.code, Some(1), "{}", run.stderr);
-    let sessions = format!(" sessions=[{SESSION}]");
     assert_eq!(
         world.lines()?,
-        [
-            "run_started".to_owned(),
-            "picked attempt=1".to_owned(),
-            format!("draft attempt=1{sessions}"),
-            format!("attempt_ended attempt=1 outcome=cancelled{sessions}"),
-            "run_ended attempts=1".to_owned(),
-        ]
+        checked_then(&[
+            "draft attempt=1",
+            "attempt_ended attempt=1 outcome=cancelled"
+        ])
     );
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert!(
@@ -2553,22 +2651,18 @@ fn idle_world(name: &str, start: String) -> Result<World, Box<dyn Error>> {
     };
     let world = world(name, &fakes, TOML)?;
     let listed = std::fs::read_to_string(world.dir.join("agents-1.json"))?;
-    let stateless = listed
-        .replace(",\"state\":\"working\"", "")
-        .replace("\"status\":\"busy\"", "\"status\":\"idle\"");
-    if stateless.contains("state\"") {
-        return Err(format!("a state is still listed: {stateless}").into());
-    }
+    let mut listed: Vec<serde_json::Value> = serde_json::from_str(&listed)?;
+    let builder = listed
+        .first_mut()
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("no builder listed")?;
+    builder.remove("state");
+    builder.insert("status".into(), "idle".into());
+    let stateless = serde_json::to_string(&listed)?;
     for file in ["agents-1.json", "agents-last.json"] {
         std::fs::write(world.dir.join(file), &stateless)?;
     }
-    let folder: String = world
-        .worktree()
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let project = world.dir.join("claude/projects").join(folder);
+    let project = project_dir(&world);
     std::fs::create_dir_all(&project)?;
     std::fs::write(
         project.join(format!("{SESSION}.jsonl")),

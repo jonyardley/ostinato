@@ -101,9 +101,74 @@ pub fn unfinished_question(missing: &[NoteLine], note: &str) -> String {
     )
 }
 
+/// What QA is told to run when the note has no "How to run it" part.
+pub const NO_RUN: &str = "The hand-over note does not say how to run it.";
+
+/// The note's "How to run it" part: the lines under a heading of that name
+/// up to the next heading, or the rest of a line labelled with it and the
+/// lines after it up to a blank one, stopping at a "Checks:" or
+/// "Lessons:" line; `None` when the note has no such part or it is empty.
+#[must_use]
+pub fn run_part(note: &str) -> Option<String> {
+    let mut lines = note.lines();
+    let (heading, first) = lines.by_ref().find_map(run_label)?;
+    let mut part = vec![first];
+    for line in lines {
+        let ends = if heading {
+            line.trim_start().starts_with('#')
+        } else {
+            line.trim().is_empty()
+        };
+        if ends || said(line, "Checks").is_some() || said(line, "Lessons").is_some() {
+            break;
+        }
+        part.push(line);
+    }
+    let part = part.join("\n").trim().to_owned();
+    (!part.is_empty()).then_some(part)
+}
+
+/// Whether `line` is a heading, and what follows its "How to run it"
+/// label, written plain, as a heading, after a list marker or in bold.
+fn run_label(line: &str) -> Option<(bool, &str)> {
+    const LABEL: &str = "how to run it";
+    let line = line.trim();
+    let text = line.trim_start_matches(['#', '-', '*', ' ']);
+    let head = text.get(..LABEL.len())?;
+    if !head.eq_ignore_ascii_case(LABEL) {
+        return None;
+    }
+    let rest = text.get(LABEL.len()..)?.trim_start_matches([':', '*']);
+    Some((line.starts_with('#'), rest.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_run_part_is_read_under_its_heading_or_after_its_label() {
+        let headed = "Built it.\n\n## How to run it\n\n```\njust run\n```\n\nThen open it.\n\
+                      ## Riskiest spot\nThe parser.\nChecks: ok\nLessons: none";
+        assert_eq!(
+            run_part(headed).as_deref(),
+            Some("```\njust run\n```\n\nThen open it.")
+        );
+        let labelled = "- **How to run it:** `just run`\n  then open it\n\nChecks: ok";
+        assert_eq!(
+            run_part(labelled).as_deref(),
+            Some("`just run`\n  then open it")
+        );
+        let last = "### how to run it\njust run\nChecks: ok\nLessons: none";
+        assert_eq!(run_part(last).as_deref(), Some("just run"));
+        for none in [
+            "Built it.\nChecks: ok",
+            "## How to run it\n\n## Next",
+            "How to run:",
+        ] {
+            assert_eq!(run_part(none), None, "{none}");
+        }
+    }
 
     const FULL: &str = "Built it.\n\nChecks: test result: ok. 3 passed\nLessons: none\n";
 

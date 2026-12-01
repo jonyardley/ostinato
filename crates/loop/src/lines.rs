@@ -105,6 +105,21 @@ pub fn parked(
     )
 }
 
+/// A `stage` line: `name` finished, by the sessions in `attempt`.
+#[must_use]
+pub fn stage(stamp: Stamp<'_>, attempt: AttemptRef<'_>, name: &str) -> Line {
+    line(
+        stamp,
+        Event::Stage {
+            item: attempt.item.to_owned(),
+            url: attempt.url.map(str::to_owned),
+            stage: name.to_owned(),
+            attempt: Some(attempt.attempt),
+            sessions: unique(attempt.sessions),
+        },
+    )
+}
+
 #[must_use]
 pub fn attempt_ended(
     stamp: Stamp<'_>,
@@ -235,6 +250,18 @@ mod tests {
         assert_eq!(report.lines, lines.len());
         assert_eq!(report.skipped, []);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_stage_line_names_its_stage_and_its_sessions_once() {
+        let twice = vec![ONE.to_owned(), ONE.to_owned()];
+        let line = stage(STAMP, attempt(&twice), "reviewed");
+        let value = json(&line);
+        assert_eq!(value["event"], "stage");
+        assert_eq!(value["stage"], "reviewed");
+        assert_eq!(value["attempt"], 1);
+        assert_eq!(value["sessions"], json!([ONE]));
+        reads_back(&[line]);
     }
 
     #[test]
