@@ -213,9 +213,9 @@ fn anchor(sandbox: &mut Json, real: &Path) -> Result<(), GuardError> {
     Ok(())
 }
 
-/// The installed `permissions.deny` rules, each anchored at the worktree
-/// (`Tool(/path)`) written with `real`, the worktree's real path, as an
-/// absolute one (`Tool(//real/path)`), then each of [`WEB_TOOLS`] the list
+/// The installed `permissions.deny` rules, each `Read` or `Edit` rule
+/// anchored at the worktree (`Edit(/path)`) written with `real`, the
+/// worktree's real path, as an absolute one (`Edit(//real/path)`), then each of [`WEB_TOOLS`] the list
 /// lacks. Whether Claude Code merges a flag's deny rules with the local
 /// settings' or drops the local ones, as it drops their sandbox lists
 /// (#53), is not shown, so the flag carries them all.
@@ -230,8 +230,8 @@ fn flag_deny_rules(settings: &Json, real: &Path) -> Result<Json, String> {
     for rule in &mut rules {
         if let Json::String(text) = rule
             && let Some((tool, rest)) = text.split_once("(/")
+            && matches!(tool, "Read" | "Edit")
             && !rest.starts_with('/')
-            && !tool.contains('(')
         {
             *text = format!("{tool}(/{base}/{rest}");
         }
@@ -576,7 +576,7 @@ mod tests {
         let dir = worktree(
             "forces",
             &format!(
-                r#"{{"hooks":{{"PreToolUse":[{HOOK}]}},"other":1,"permissions":{{"deny":["Edit(/.claude/x)","Read(~/.ssh)","Edit(//abs/y)","WebSearch"]}},"sandbox":{{"enabled":false,"network":{{"strictAllowlist":false,"allowedDomains":["example.org","api.github.com"]}},"project":"kept"}}}}"#
+                r#"{{"hooks":{{"PreToolUse":[{HOOK}]}},"other":1,"permissions":{{"deny":["Edit(/.claude/x)","Read(~/.ssh)","Edit(//abs/y)","Bash(/usr/bin/x:*)","WebFetch(domain:example.com)","WebSearch"]}},"sandbox":{{"enabled":false,"network":{{"strictAllowlist":false,"allowedDomains":["example.org","api.github.com"]}},"project":"kept"}}}}"#
             ),
         );
         let text = sandbox_settings(&dir).unwrap();
@@ -592,6 +592,8 @@ mod tests {
                 format!("Edit(/{}/.claude/x)", real.display()),
                 "Read(~/.ssh)",
                 "Edit(//abs/y)",
+                "Bash(/usr/bin/x:*)",
+                "WebFetch(domain:example.com)",
                 "WebSearch",
                 "WebFetch"
             ])
