@@ -115,7 +115,8 @@ says which of them `osti loop` refuses.
 
 ## Stable across versions
 
-The generic brief and the reviewer and QA prompts are compiled into osti.
+The prompts for all four roles, the builder's generic brief and the
+reviewer, QA and retro prompts, are compiled into osti.
 So the project's command and its files stay the same as osti changes.
 
 ## osti project check
