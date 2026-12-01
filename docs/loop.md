@@ -154,17 +154,25 @@ pick rules, with Intrada's own parts taken out (hdn#12, decision 2):
 - A screen issue (its plan names a path in `[plan] screen_paths`) has a
   Design section with the chosen mockup.
 - No open issue blocks it, and it does not carry the needs-owner label.
+- Since the newest ready label, no one but the owner has taken off the
+  needs-owner label or unlinked a blocker. A closed blocker counts as
+  closed whoever closed it.
 
-Today osti checks only the first three before it briefs the builder: the
-issue is open, the latest ready label is the owner's and newer than the
-body's last edit, and everyone who wrote or edited the body is the owner
-or the agent. The sections, Design, blocker and needs-owner rules are lane
-3b's (#65). An issue that fails a check today gets no comment and no
-record line; osti prints the error and stops.
+osti checks every rule before it briefs the builder, and prints every rule
+the issue fails. A heading inside fenced code or an HTML comment is not a
+heading, and a section holding only comments or fence lines is empty. The
+screen paths are read from the Files section only, with Markdown links,
+`:line` and `#anchor` taken off; any http or https link in the Design
+section counts as the mockup. A refused issue gets no record line.
 
-An issue that fails a rule gets one comment listing every rule it failed,
-and no more until the plan or the label changes. Comments, plans and
-answers are read only from trusted logins: the owner and the agent.
+An open issue that carries the ready label and fails a rule gets one
+comment from the agent listing every rule it failed. The comment ends
+with a hidden `osti not-ready` mark holding a fingerprint of the failures,
+the body's last edit and the newest ready label. osti posts again only when
+the agent's newest comment with a mark holds a different fingerprint, so a
+new plan edit, a new label or a new failure brings a new comment. Comments,
+plans and answers are read only from trusted logins: the owner and the
+agent.
 
 Lane 15 (#56) stops a session adding the ready label itself: the guard
 reads the label's name from the session marker written at install.
@@ -180,8 +188,8 @@ For an issue that changes a screen, during planning:
 
 The old loop had a Mockup line with an approval date; the Design section
 replaces it. Lane 12 (#73) builds the check, deferred until the first
-screen issue (Jon, 27 Nov 2026). The Design section ready rule is lane
-3b's (#65).
+screen issue (Jon, 27 Nov 2026). osti checks the Design section ready
+rule.
 
 ## Risk
 
@@ -446,5 +454,15 @@ Starting a session, has both commands and this rule.
   loop's own reads of untrusted commits clear them. `osti loop` refuses to
   start while `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` or
   `GIT_COMMON_DIR` is set; other `GIT_` variables reach the project read.
+- **Ready rules.** Setext headings (a title underlined with `=` or `-`)
+  are not read as headings. Anyone can work out the not-ready fingerprint,
+  so the agent account could post a mark that keeps osti from commenting;
+  the issue is still refused. Screen paths come from the Files section
+  only, and any web link in the Design section counts as the chosen
+  mockup. A change to a blocker link or the needs-owner label by anyone but
+  the owner refuses the issue until the owner adds the ready label again,
+  even if the owner has since put it back. A path in the Files section is
+  cut at `#` or `:`, so a path with `#` in its name (a C# folder) can skip
+  the Design rule.
 - **The Mac must be awake.** The loop keeps it awake while it runs; it does
   not start itself.

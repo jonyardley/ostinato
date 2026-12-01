@@ -160,6 +160,11 @@ fn session(agents: &'static [&'static str]) -> Fakes {
 fn answer(body: &str, editor: &str, edited: &str, labeller: &str) -> serde_json::Value {
     let ready = serde_json::json!({ "name": "ready-to-build" });
     let edited = format!("2026-11-27T{edited}:00Z");
+    let body = if body.trim().is_empty() {
+        body.to_owned()
+    } else {
+        format!("## Done looks like\n\n{body}")
+    };
     serde_json::json!({ "data": { "repository": { "issue": {
         "body": body,
         "state": "OPEN",
@@ -171,18 +176,24 @@ fn answer(body: &str, editor: &str, edited: &str, labeller: &str) -> serde_json:
             "editedAt": edited,
             "editor": { "login": editor },
         }] },
-        "labels": { "nodes": [ready] },
+        "labels": { "totalCount": 1, "nodes": [ready] },
         "timelineItems": { "totalCount": 1, "nodes": [{
             "__typename": "LabeledEvent",
             "createdAt": "2026-11-27T12:00:00Z",
             "actor": { "login": labeller },
             "label": ready,
         }] },
+        "changes": { "totalCount": 0, "nodes": [] },
+        "blockedBy": { "totalCount": 0, "nodes": [] },
+        "comments": { "nodes": [] },
     } } } })
 }
 
 fn printed(answer: &serde_json::Value) -> String {
-    format!("printf '%s' '{answer}'")
+    format!(
+        "printf '%s' '{}'",
+        answer.to_string().replace('\'', "'\\''")
+    )
 }
 
 fn issue(body: &str, editor: &str, edited: &str, labeller: &str) -> String {
@@ -717,7 +728,7 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
     for field in [
         "issue(number: $number) { body state createdAt lastEditedAt author { login } ",
         "userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } }",
-        "labels(first: 100) { nodes { name } }",
+        "labels(first: 100) { totalCount nodes { name } }",
         "timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } }",
     ] {
         assert!(query.contains(field), "{field} missing from {query}");
@@ -1307,6 +1318,163 @@ fn loop_issue_refuses_a_timeline_it_only_half_saw() -> TestResult {
         "unseen-events",
         &unseen,
         "GitHub gave 1 of the issue's 101 label and title events",
+    )?;
+    let mut labels = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    labels["data"]["repository"]["issue"]["labels"]["totalCount"] = 101.into();
+    refused_issue(
+        "unseen-labels",
+        &labels,
+        "GitHub gave 1 of the issue's 101 labels",
+    )
+}
+
+#[test]
+fn loop_issue_refuses_when_the_agent_took_off_the_needs_owner_label() -> TestResult {
+    let mut github = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    github["data"]["repository"]["issue"]["changes"] = serde_json::json!({
+        "totalCount": 1,
+        "nodes": [{ "__typename": "UnlabeledEvent", "createdAt": "2026-11-27T13:00:00Z",
+            "actor": { "login": "ostinato-agent" }, "label": { "name": "needs-owner" } }],
+    });
+    refused_issue(
+        "unparked",
+        &github,
+        "the needs-owner label was removed by ostinato-agent after the ready-to-build label",
+    )
+}
+
+const COMMENTED: &str = "gh issue comment 7 --repo jonyardley/handwritten-daily-notes";
+
+/// Issue 7 as GitHub answers it, blocked by open issue 9.
+fn blocked() -> Result<serde_json::Value, Box<dyn Error>> {
+    let mut blocked = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    *blocked
+        .pointer_mut("/data/repository/issue/blockedBy")
+        .ok_or("no blockers")? = serde_json::json!({
+        "totalCount": 1,
+        "nodes": [{ "number": 9, "state": "OPEN",
+            "repository": { "nameWithOwner": "jonyardley/handwritten-daily-notes" } }],
+    });
+    Ok(blocked)
+}
+
+#[test]
+fn loop_issue_says_once_why_an_issue_is_not_ready_until_the_label_changes() -> TestResult {
+    let mut github = blocked()?;
+    let world = world(
+        "not-ready",
+        &Fakes {
+            plan: printed(&github),
+            ..Fakes::default()
+        },
+        TOML,
+    )?;
+    let first = run_in(&world, &[])?;
+    refused(
+        &first,
+        "#7 is not ready: it is blocked by #9, still open; osti said so on the issue",
+        "osti guard",
+    );
+    assert_eq!(first.calls.matches(COMMENTED).count(), 1, "{}", first.calls);
+    let said = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        said.contains("\n- it is blocked by #9, still open\n"),
+        "{said}"
+    );
+    assert!(!said.contains(PLAN), "{said}");
+
+    github["data"]["repository"]["issue"]["comments"]["nodes"] = serde_json::json!([
+        { "author": { "login": "ostinato-agent" }, "body": said },
+        { "author": { "login": "jonyardley" }, "body": "Soon." },
+    ]);
+    let again = |github: &serde_json::Value| -> Result<Run, Box<dyn Error>> {
+        let fakes = Fakes {
+            plan: printed(github),
+            ..Fakes::default()
+        };
+        stand_ins(&world.dir, &fakes)?;
+        run_in(&world, &[])
+    };
+    let second = again(&github)?;
+    refused(
+        &second,
+        "still open; the issue already says so",
+        "osti guard",
+    );
+    assert!(!second.calls.contains(COMMENTED), "{}", second.calls);
+
+    let issue = &mut github["data"]["repository"]["issue"];
+    issue["timelineItems"]["totalCount"] = 2.into();
+    issue["timelineItems"]["nodes"]
+        .as_array_mut()
+        .ok_or("no label events")?
+        .push(serde_json::json!({
+            "__typename": "LabeledEvent",
+            "createdAt": "2026-11-27T13:00:00Z",
+            "actor": { "login": "jonyardley" },
+            "label": { "name": "ready-to-build" },
+        }));
+    let third = again(&github)?;
+    refused(
+        &third,
+        "still open; osti said so on the issue",
+        "osti guard",
+    );
+    assert_eq!(third.calls.matches(COMMENTED).count(), 1, "{}", third.calls);
+    assert_ne!(std::fs::read_to_string(world.dir.join("comment"))?, said);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_says_nothing_on_a_closed_issue_and_reports_a_failed_comment() -> TestResult {
+    let mut closed = blocked()?;
+    closed["data"]["repository"]["issue"]["state"] = "CLOSED".into();
+    let (_w1, quiet) = run(
+        "closed-blocked",
+        &Fakes {
+            plan: printed(&closed),
+            ..Fakes::default()
+        },
+    )?;
+    refused(
+        &quiet,
+        "it is closed; it is blocked by #9, still open",
+        "osti guard",
+    );
+    assert!(!quiet.calls.contains("issue comment"), "{}", quiet.calls);
+    assert!(!quiet.stderr.contains("on the issue"), "{}", quiet.stderr);
+
+    let (_w2, failed) = run(
+        "comment-fails",
+        &Fakes {
+            plan: printed(&blocked()?),
+            tell: "exit 1",
+            ..Fakes::default()
+        },
+    )?;
+    refused(
+        &failed,
+        "still open; could not say so on the issue: ",
+        "osti guard",
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_refuses_an_issue_whose_blockers_it_cannot_read() -> TestResult {
+    let mut unread = blocked()?;
+    unread["data"]["repository"]["issue"]["blockedBy"] = serde_json::Value::Null;
+    refused_issue(
+        "no-blockers",
+        &unread,
+        "GitHub's answer has no /blockedBy/nodes",
+    )?;
+    let mut partial = blocked()?;
+    partial["data"]["repository"]["issue"]["blockedBy"]["totalCount"] = 101.into();
+    refused_issue(
+        "some-blockers",
+        &partial,
+        "GitHub gave 1 of the issue's 101 blockers",
     )
 }
 
