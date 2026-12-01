@@ -358,6 +358,12 @@ const NOT_CHECKED: &str = "osti could not read the builder's commits, so it star
                            reviewer and opened no draft. Should the loop try again, or does the \
                            plan need a change?";
 
+const HUMAN_BUILD: &str = "The builder's commits change a CLAUDE.md file or a file under \
+                           .claude, which the reviewer and QA would load as their own \
+                           instructions, so osti started no reviewer and opened no draft. An \
+                           issue that changes them needs a human build: should someone take \
+                           this by hand?";
+
 /// What the builder, the reviewer and QA are started with: the sandbox,
 /// the plan, and the project's brief, checks command and QA notes.
 struct Checking<'a> {
@@ -388,6 +394,7 @@ struct Ran {
 enum Changed {
     Moved,
     Uncommitted,
+    ClaudeFiles,
 }
 
 impl Changed {
@@ -395,27 +402,35 @@ impl Changed {
         match self {
             Self::Moved => "left HEAD off the branch's last commit, or moved the branch",
             Self::Uncommitted => "left uncommitted changes in the worktree",
+            Self::ClaudeFiles => {
+                "left a file git does not track that Claude Code loads as instructions or \
+                 settings (a CLAUDE.md, a CLAUDE.local.md or a file under .claude)"
+            }
         }
     }
 
     /// Where the draft stands once it parks, so uncommitted work is kept.
     fn opened(self) -> Opened {
         match self {
-            Self::Moved => Opened::Not,
+            Self::Moved | Self::ClaudeFiles => Opened::Not,
             Self::Uncommitted => Opened::NotUncommitted,
         }
     }
 }
 
 /// How the worktree differs from the commit `head` checked out on its
-/// branch with nothing uncommitted; `None` when it does not.
+/// branch with nothing uncommitted and no stray file Claude Code would
+/// load; `None` when it does not.
 fn changed(worktree: &Worktree, head: &str) -> Option<Changed> {
     let at = |name: &str| sha_of(&worktree.path, name).ok();
     let branch = format!("refs/heads/{}", worktree.branch);
     if at("HEAD").as_deref() != Some(head) || at(&branch).as_deref() != Some(head) {
         return Some(Changed::Moved);
     }
-    uncommitted(&worktree.path, head).then_some(Changed::Uncommitted)
+    if uncommitted(&worktree.path, head) {
+        return Some(Changed::Uncommitted);
+    }
+    stray_claude_files(&worktree.path).then_some(Changed::ClaudeFiles)
 }
 
 fn sha_of(dir: &Path, name: &str) -> Result<String, String> {
@@ -550,7 +565,12 @@ impl ParkIn<'_> {
         };
         let (Some(base), Ok(head)) = (cut, head) else {
             let why = "could not read the builder's first or last commit";
-            return Err(refuse(NOT_CHECKED, Opened::Not, why, spent));
+            let opened = if uncommitted(&worktree.path, cut.unwrap_or("HEAD")) {
+                Opened::NotUncommitted
+            } else {
+                Opened::Not
+            };
+            return Err(refuse(NOT_CHECKED, opened, why, spent));
         };
         if head == base {
             return Ok(());
@@ -558,6 +578,21 @@ impl ParkIn<'_> {
         if let Some(change) = changed(worktree, &head) {
             let asked = changed_question("The builder", change.what());
             return Err(refuse(&asked, change.opened(), change.what(), spent));
+        }
+        match claude_in_diff(&worktree.path, base, &head) {
+            Ok(false) => {}
+            Ok(true) => {
+                let why = "the builder's commits change a file Claude Code loads";
+                return Err(self.park(
+                    ParkCode::NeedsDecision,
+                    Opened::Not,
+                    Some((HUMAN_BUILD, HUMAN_BUILD)),
+                    Some(why),
+                    &spent.sessions,
+                    &spent.priced,
+                ));
+            }
+            Err(why) => return Err(refuse(NOT_CHECKED, Opened::Not, &why, spent)),
         }
         let diff = diff_of(&worktree.path, base, &head)
             .map_err(|why| refuse(NOT_CHECKED, Opened::Not, &why, spent))?;
@@ -821,6 +856,25 @@ fn no_commit(
 /// fsmonitor and no filter the session may have configured, and counts a
 /// failed read as work, so the owner is told to keep it.
 fn uncommitted(dir: &Path, cut: &str) -> bool {
+    let Some(settings) = plain_settings(dir) else {
+        return true;
+    };
+    let reads: [&[&str]; 3] = [
+        &["diff-files", "--name-only"],
+        &["diff-index", "--cached", "--name-only", cut, "--"],
+        &["ls-files", "--others", "--exclude-standard"],
+    ];
+    reads.iter().any(|args| {
+        plain(dir, args, &settings).output().map_or(true, |out| {
+            !out.status.success() || !out.stdout.trim_ascii().is_empty()
+        })
+    })
+}
+
+/// The settings that keep a git read in `dir` from running a fsmonitor,
+/// untracked cache or filter the session may have configured; `None` when
+/// its filters cannot be read.
+fn plain_settings(dir: &Path) -> Option<Vec<(String, &'static str)>> {
     let mut settings = vec![
         ("core.fsmonitor".to_owned(), "false"),
         ("core.untrackedCache".to_owned(), "false"),
@@ -828,10 +882,8 @@ fn uncommitted(dir: &Path, cut: &str) -> bool {
     let filters = git_untrusted(
         dir,
         &["config", "--name-only", "--get-regexp", r"^filter\."],
-    );
-    let Ok(filters) = filters else {
-        return true;
-    };
+    )
+    .ok()?;
     let names: BTreeSet<String> = String::from_utf8_lossy(&filters.stdout)
         .lines()
         .filter_map(|key| Some(key.strip_prefix("filter.")?.rsplit_once('.')?.0.to_owned()))
@@ -841,23 +893,92 @@ fn uncommitted(dir: &Path, cut: &str) -> bool {
             settings.push((format!("filter.{name}.{key}"), value));
         }
     }
-    let reads: [&[&str]; 3] = [
-        &["diff-files", "--name-only"],
-        &["diff-index", "--cached", "--name-only", cut, "--"],
-        &["ls-files", "--others", "--exclude-standard"],
+    Some(settings)
+}
+
+fn plain(dir: &Path, args: &[&str], settings: &[(String, &'static str)]) -> Command {
+    let mut command = untrusted(dir, args);
+    command.env("GIT_CONFIG_COUNT", settings.len().to_string());
+    for (at, (key, value)) in settings.iter().enumerate() {
+        command
+            .env(format!("GIT_CONFIG_KEY_{at}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{at}"), value);
+    }
+    command
+}
+
+// The guard's install writes these two into every worktree (crates/guard/src/install.rs).
+const GUARD_FILES: [&str; 2] = [".claude/settings.local.json", ostinato_guard::MARKER];
+
+/// Whether Claude Code loads `path`, relative to the worktree, as its own
+/// instructions or settings: a `CLAUDE*.md` file at any depth, or anything
+/// in a `.claude` folder. Case is ignored, as macOS opens files.
+fn claude_loaded(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let Some((name, folders)) = parts.split_last() else {
+        return false;
+    };
+    let claude_md = name
+        .get(..6)
+        .is_some_and(|head| head.eq_ignore_ascii_case("claude"))
+        && Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+    claude_md
+        || folders
+            .iter()
+            .any(|part| part.eq_ignore_ascii_case(".claude"))
+}
+
+/// Whether the worktree at `dir` holds an untracked file, ignored or not,
+/// that Claude Code would load, other than the guard's own; a failed read
+/// counts as one.
+fn stray_claude_files(dir: &Path) -> bool {
+    let Some(settings) = plain_settings(dir) else {
+        return true;
+    };
+    let args = [
+        "ls-files",
+        "--others",
+        "-z",
+        "--",
+        ":(glob,icase)**/claude*.md",
+        ":(glob,icase)**/.claude/**",
     ];
-    reads.iter().any(|args| {
-        let mut command = untrusted(dir, args);
-        command.env("GIT_CONFIG_COUNT", settings.len().to_string());
-        for (at, (key, value)) in settings.iter().enumerate() {
-            command
-                .env(format!("GIT_CONFIG_KEY_{at}"), key)
-                .env(format!("GIT_CONFIG_VALUE_{at}"), value);
-        }
-        command.output().map_or(true, |out| {
-            !out.status.success() || !out.stdout.trim_ascii().is_empty()
-        })
+    plain(dir, &args, &settings).output().map_or(true, |out| {
+        !out.status.success()
+            || out
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(String::from_utf8_lossy)
+                .any(|path| !GUARD_FILES.contains(&path.as_ref()) && claude_loaded(&path))
     })
+}
+
+/// Whether the commits from `base` to `head` add, change or remove a file
+/// Claude Code would load.
+fn claude_in_diff(dir: &Path, base: &str, head: &str) -> Result<bool, String> {
+    let range = format!("{base}..{head}");
+    let args = [
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        &range,
+        "--",
+    ];
+    let out = git_untrusted(dir, &args).map_err(|err| format!("could not run git diff: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("git diff {range} failed ({})", out.status));
+    }
+    Ok(out
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .any(|path| claude_loaded(&String::from_utf8_lossy(path))))
 }
 
 /// osti's question for a park, as the issue is told it and as the run
@@ -2236,6 +2357,32 @@ fn checked(output: std::io::Result<Output>, what: &str) -> Result<String, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_files_are_found_at_any_depth_and_in_any_case() {
+        for loaded in [
+            "CLAUDE.md",
+            "a/b/CLAUDE.local.md",
+            "claude.md",
+            "docs/CLAUDE-x.md",
+            "docs/Claude.MD",
+            ".claude/agents/x.md",
+            ".Claude/settings.json",
+            "sub/.claude/skills/a/SKILL.md",
+            ".claude/worktrees/x/",
+        ] {
+            assert!(claude_loaded(loaded), "{loaded}");
+        }
+        for plain in [
+            "src/claude.rs",
+            "CLAUDE",
+            "notes.md",
+            ".claude",
+            "my.claude/x",
+        ] {
+            assert!(!claude_loaded(plain), "{plain}");
+        }
+    }
 
     #[test]
     fn a_login_is_letters_digits_and_single_inner_hyphens() {

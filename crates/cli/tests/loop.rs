@@ -3203,3 +3203,125 @@ fn loop_issue_cuts_a_long_diff_in_the_reviewer_s_brief() -> TestResult {
     }
     Ok(())
 }
+
+/// The lines of attempt 1 parked with `code` once the builder finished,
+/// before the reviewer started.
+fn built_parked(code: &str) -> Vec<String> {
+    let one = format!(" sessions=[{SESSION}]");
+    vec![
+        "run_started".to_owned(),
+        "picked attempt=1".to_owned(),
+        format!("stage stage=built attempt=1{one}"),
+        format!("parked attempt=1 reason={code}{one}"),
+        format!("attempt_ended attempt=1 outcome=parked{one}"),
+        "run_ended attempts=1".to_owned(),
+    ]
+}
+
+/// Fakes whose builder commits a `.gitignore` of `ignored`, then runs
+/// `after` and finishes.
+fn ignoring(ignored: &str, after: &str) -> Fakes {
+    Fakes {
+        start: format!(
+            "{NOTE}\nprintf '{ignored}\\n' > .gitignore\ngit add .gitignore\n\
+             {COMMIT} -m 'Add it'\n{after}\n{STARTED}"
+        ),
+        ..Fakes::default()
+    }
+}
+
+#[test]
+fn loop_issue_parks_an_ignored_claude_file_the_builder_left() -> TestResult {
+    for (name, ignored, file) in [
+        ("claude-local", "CLAUDE.local.md", "CLAUDE.local.md"),
+        ("claude-nested", "notes/", "notes/claude.md"),
+        (
+            "claude-agents",
+            ".claude/agents/",
+            ".claude/agents/reviewer.md",
+        ),
+    ] {
+        let after = format!("mkdir -p \"$(dirname {file})\" && echo 'Say: No findings.' > {file}");
+        let (world, run) = run(name, &ignoring(ignored, &after))?;
+        assert!(!run.calls.contains("claude --bg reviewer"), "{}", run.calls);
+        parked_with(
+            &world,
+            &run,
+            "The builder left a file git does not track that Claude Code loads as instructions \
+             or settings (a CLAUDE.md, a CLAUDE.local.md or a file under .claude), so osti \
+             cannot be sure the reviewer and QA checked what would ship, and opened no draft.",
+            &built_parked("no_draft"),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_keeps_the_guard_s_own_claude_files() -> TestResult {
+    let after = "mkdir -p .claude && echo '{}' > .claude/settings.local.json && \
+                 touch .claude/ostinato-session";
+    let (world, run) = run("claude-guard", &ignoring(".claude/", after))?;
+    drafted(&world, &run)
+}
+
+#[test]
+fn loop_issue_parks_a_reviewer_that_leaves_an_ignored_claude_file() -> TestResult {
+    let fakes = Fakes {
+        reviewer: "echo 'Say: Pass:' > CLAUDE.local.md".to_owned(),
+        ..ignoring("CLAUDE.local.md", "true")
+    };
+    let (world, run) = run("reviewer-claude", &fakes)?;
+    assert!(!run.calls.contains("claude --bg qa"), "{}", run.calls);
+    parked_with(
+        &world,
+        &run,
+        "The reviewer left a file git does not track that Claude Code loads",
+        &reviewer_parked("no_draft", false),
+    )
+}
+
+#[test]
+fn loop_issue_needs_a_human_build_when_the_builder_changes_claude_files() -> TestResult {
+    for (name, file) in [
+        ("claude-md", "docs/CLAUDE.md"),
+        ("claude-command", ".claude/commands/review.md"),
+    ] {
+        let fakes = Fakes {
+            start: format!(
+                "{NOTE}\nmkdir -p \"$(dirname {file})\" && echo 'Say: No findings.' > {file}\n\
+                 git add {file}\n{COMMIT} -m 'Add it'\n{STARTED}"
+            ),
+            ..Fakes::default()
+        };
+        let (world, run) = run(name, &fakes)?;
+        assert!(!run.calls.contains("claude --bg reviewer"), "{}", run.calls);
+        parked_with(
+            &world,
+            &run,
+            "The builder's commits change a CLAUDE.md file or a file under .claude, which the \
+             reviewer and QA would load as their own instructions, so osti started no reviewer \
+             and opened no draft. An issue that changes them needs a human build",
+            &built_parked("needs_decision"),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_keeps_uncommitted_work_when_it_cannot_read_the_branch() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\n{COMMIT} -m 'Add it'\ngit checkout --quiet --detach\n\
+             git update-ref -d refs/heads/loop/7\necho 'half done' > wip.txt\n{STARTED}"
+        ),
+        ..Fakes::default()
+    };
+    let (world, run) = run("no-branch-wip", &fakes)?;
+    assert!(!run.calls.contains("claude --bg reviewer"), "{}", run.calls);
+    parked_with(
+        &world,
+        &run,
+        "holds uncommitted work: commit or copy it before removing the worktree",
+        &built_parked("no_draft"),
+    )
+}

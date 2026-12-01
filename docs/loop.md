@@ -472,6 +472,16 @@ Starting a session, has both commands and this rule.
   used to reach the draft. QA that leaves anything behind parks the same
   way, so build output from running the thing, in a folder the project
   does not ignore, is the likeliest false park.
+- **Claude's own files.** The reviewer and QA run in the builder's
+  worktree and load its CLAUDE.md files and `.claude` folder as their own
+  instructions. A builder or reviewer that leaves one git does not track,
+  ignored or not, parks with `no_draft`; only the guard's
+  `.claude/settings.local.json` and `.claude/ostinato-session` are allowed.
+  Commits that add, change or remove a `CLAUDE*.md` file or anything under
+  `.claude` park with `needs_decision`, so an issue that changes them needs
+  a human build. A builder that uses Claude Code's own worktrees under
+  `.claude/worktrees` parks too. A file a tracked CLAUDE.md imports with
+  `@` is not checked.
 - **The diff on Linux.** The brief goes to `claude` as one argument, and
   Linux refuses one over 128 KB, so a diff near the 200 KB cap would fail
   to start there. osti runs on macOS today.
