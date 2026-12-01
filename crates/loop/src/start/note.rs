@@ -1,12 +1,16 @@
 //! Checking the builder's hand-over note has the lines the builder's brief
 //! asks for, before osti opens a draft from it.
 
-/// A line the hand-over note must have.
+use crate::park::quoted;
+
+/// A line the hand-over note must have, or must not say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NoteLine {
     /// A line starting "Checks:" that says what the checks command printed.
     Checks,
+    /// A "Checks:" line saying the checks did not run.
+    ChecksNotRun,
     /// A last line starting "Lessons:".
     Lessons,
 }
@@ -17,41 +21,83 @@ impl NoteLine {
     pub const fn missing(self) -> &'static str {
         match self {
             Self::Checks => "no \"Checks:\" line saying what the checks command printed",
+            Self::ChecksNotRun => "a \"Checks:\" line saying the checks did not run",
             Self::Lessons => "no last line starting with \"Lessons:\"",
         }
     }
 }
 
-fn says(line: &str, label: &str) -> bool {
-    line.trim()
-        .strip_prefix(label)
-        .is_some_and(|rest| !rest.trim().is_empty())
+/// What `line` says after `name`, written plain, after a list marker, or
+/// in bold as `**Name:**` or `**Name**:`; `None` when it is not that line
+/// or says nothing.
+fn said<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let line = line.trim();
+    let line = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .unwrap_or(line)
+        .trim_start();
+    let rest = [
+        format!("{name}:"),
+        format!("**{name}:**"),
+        format!("**{name}**:"),
+    ]
+    .iter()
+    .find_map(|label| line.strip_prefix(label.as_str()))?
+    .trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+const NOT_RUN: [&str; 4] = ["skipped", "not run", "none", "n/a"];
+
+/// Whether a Checks value says the checks did not run: one of [`NOT_RUN`]
+/// alone, or a value that starts with "skipped" or "not run" as words.
+fn did_not_run(value: &str) -> bool {
+    let value = value.trim_end_matches(['.', '!']).trim().to_lowercase();
+    NOT_RUN.contains(&value.as_str())
+        || ["skipped", "not run"].iter().any(|word| {
+            value
+                .strip_prefix(word)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|next| !next.is_alphanumeric())
+        })
 }
 
 /// The lines `note` lacks: a "Checks:" line with something after the
-/// label, and a last non-blank line starting "Lessons:" with something
-/// after it.
+/// label that does not say the checks did not run, and a last non-blank
+/// line starting "Lessons:" with something after it.
 #[must_use]
 pub fn missing_lines(note: &str) -> Vec<NoteLine> {
     let mut missing = Vec::new();
-    if !note.lines().any(|line| says(line, "Checks:")) {
+    let checks: Vec<&str> = note
+        .lines()
+        .filter_map(|line| said(line, "Checks"))
+        .collect();
+    if checks.is_empty() {
         missing.push(NoteLine::Checks);
+    } else if checks.iter().all(|value| did_not_run(value)) {
+        missing.push(NoteLine::ChecksNotRun);
     }
     let last = note.lines().rev().find(|line| !line.trim().is_empty());
-    if !last.is_some_and(|line| says(line, "Lessons:")) {
+    if last.and_then(|line| said(line, "Lessons")).is_none() {
         missing.push(NoteLine::Lessons);
     }
     missing
 }
 
-/// The question the owner is asked when the note lacks `missing`.
+/// The question the owner is asked when `note` lacks `missing`, with the
+/// note's own words fenced so the owner sees what the builder said.
 #[must_use]
-pub fn unfinished_question(missing: &[NoteLine]) -> String {
-    let said: Vec<&str> = missing.iter().map(|line| line.missing()).collect();
+pub fn unfinished_question(missing: &[NoteLine], note: &str) -> String {
+    let lacks: Vec<&str> = missing.iter().map(|line| line.missing()).collect();
+    let words = quoted(note).map_or_else(
+        || " ".to_owned(),
+        |quote| format!(" The note said:\n\n{quote}\n\n"),
+    );
     format!(
         "The builder's hand-over note has {}, so osti treats the build as unfinished and \
-         opened no draft. Should the loop try again, or does the plan need a change?",
-        said.join(" and ")
+         opened no draft.{words}Should the loop try again, or does the plan need a change?",
+        lacks.join(" and ")
     )
 }
 
@@ -103,12 +149,89 @@ mod tests {
     }
 
     #[test]
+    fn list_markers_and_bold_labels_count() {
+        for note in [
+            "- Checks: ok\n- Lessons: none",
+            "* Checks: ok\n* Lessons: none",
+            "**Checks:** ok\n**Lessons:** none",
+            "**Checks**: ok\n**Lessons**: none",
+            "- **Checks:** ok\n* **Lessons**: none",
+        ] {
+            assert_eq!(missing_lines(note), [], "{note}");
+        }
+        assert_eq!(
+            missing_lines("- **Checks:**\nLessons: none"),
+            [NoteLine::Checks]
+        );
+        assert_eq!(
+            missing_lines("Checks: ok\n**Lessons:**  "),
+            [NoteLine::Lessons]
+        );
+        assert_eq!(
+            missing_lines("+ Checks: ok\nLessons: none"),
+            [NoteLine::Checks]
+        );
+    }
+
+    #[test]
+    fn a_checks_line_saying_they_did_not_run_is_refused() {
+        for value in [
+            "skipped",
+            "Skipped.",
+            "NOT RUN",
+            "none",
+            "N/A",
+            "skipped, no time",
+            "not run: the build broke",
+        ] {
+            let note = format!("Checks: {value}\nLessons: none");
+            assert_eq!(missing_lines(&note), [NoteLine::ChecksNotRun], "{note}");
+        }
+        for value in ["none failed, 12 passed", "skippedness ok", "ok, 3 skipped"] {
+            let note = format!("Checks: {value}\nLessons: none");
+            assert_eq!(missing_lines(&note), [], "{note}");
+        }
+        assert_eq!(
+            missing_lines("Checks: skipped\nChecks: test result: ok\nLessons: none"),
+            []
+        );
+        assert_eq!(
+            missing_lines("- **Checks:** n/a"),
+            [NoteLine::ChecksNotRun, NoteLine::Lessons]
+        );
+    }
+
+    #[test]
     fn the_question_names_each_missing_line() {
-        let both = unfinished_question(&[NoteLine::Checks, NoteLine::Lessons]);
+        let both = unfinished_question(&[NoteLine::Checks, NoteLine::Lessons], "");
         assert!(both.contains(NoteLine::Checks.missing()), "{both}");
         assert!(both.contains(NoteLine::Lessons.missing()), "{both}");
         assert!(both.ends_with('?'), "{both}");
-        let one = unfinished_question(&[NoteLine::Lessons]);
+        assert!(!both.contains("The note said"), "{both}");
+        let one = unfinished_question(&[NoteLine::Lessons], "");
         assert!(!one.contains("Checks:"), "{one}");
+        let not_run = unfinished_question(&[NoteLine::ChecksNotRun], "Checks: skipped");
+        assert!(
+            not_run.contains("saying the checks did not run"),
+            "{not_run}"
+        );
+    }
+
+    #[test]
+    fn the_question_quotes_the_note() {
+        let note = "I need a sign-in key for @someone's store.\nLessons: none";
+        let asked = unfinished_question(&[NoteLine::Checks], note);
+        assert!(
+            asked.contains(&format!("The note said:\n\n```\n{note}\n```\n\nShould")),
+            "{asked}"
+        );
+        assert!(asked.ends_with('?'), "{asked}");
+        let long = "é".repeat(9_000);
+        let asked = unfinished_question(&[NoteLine::Checks], &long);
+        assert!(
+            asked.contains("That is the first 4,000 characters"),
+            "{asked}"
+        );
+        assert!(asked.chars().count() < 5_000, "{}", asked.chars().count());
     }
 }

@@ -127,7 +127,11 @@ lines the checks command printed, and the last line starts "Lessons:".
 That line is the one place lessons go; the builder reads a project's
 lessons docs but never writes to them. A builder that ends with no
 hand-over note, or one missing its Checks or Lessons line, parks with
-`no_draft` and a question naming what is missing.
+`no_draft` and a question naming what is missing and quoting the note.
+A list marker or bold on either line still counts, and a Checks line that
+only says the checks were skipped, not run, none or n/a parks the same
+way. The Checks line is the builder's own word, so it shows the checks
+were reported, not that they passed; CI on the draft is the real check.
 The reviewer reads that note in place of the builder's chat, so it judges
 the code as written.
 QA never sees the diff, so it tests what the thing does. Until #93's second

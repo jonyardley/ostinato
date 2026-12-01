@@ -2117,6 +2117,37 @@ fn loop_issue_parks_a_note_whose_last_line_is_not_lessons() -> TestResult {
 }
 
 #[test]
+fn loop_issue_parks_a_stop_note_with_the_builder_s_words() -> TestResult {
+    let fakes = noted("'Stopped: the plan needs a sign-in key only the owner has.'");
+    let (world, run) = run("note-stop", &fakes)?;
+    no_draft(
+        &world,
+        &run,
+        "The note said:\n\n```\nStopped: the plan needs a sign-in key only the owner has.\n```",
+    )
+}
+
+#[test]
+fn loop_issue_parks_a_note_whose_checks_were_skipped() -> TestResult {
+    let (world, run) = run(
+        "note-skipped",
+        &noted("'Built it.' 'Checks: skipped' 'Lessons: none'"),
+    )?;
+    no_draft(
+        &world,
+        &run,
+        "The builder's hand-over note has a \"Checks:\" line saying the checks did not run",
+    )
+}
+
+#[test]
+fn loop_issue_drafts_from_a_note_in_markdown_forms() -> TestResult {
+    let fakes = noted("'Built it.' '- **Checks:** test result: ok' '' '* **Lessons**: none'");
+    let (world, run) = run("note-markdown", &fakes)?;
+    drafted(&world, &run)
+}
+
+#[test]
 fn loop_issue_drafts_from_a_note_with_every_line() -> TestResult {
     let fakes = noted(
         "'## Built' 'Built it.' 'Checks: test result: ok. 4 passed' '' 'Lessons: keep it small'",

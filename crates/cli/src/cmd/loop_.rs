@@ -304,16 +304,13 @@ fn builder(
     let said = match outcome {
         Watched::Finished => match read_handover(&worktree.path) {
             Ok(handover) if stopped.is_empty() => {
-                if let Some(said) = unfinished(park_in, &handover, &sessions, &priced) {
-                    return Err(said.into());
-                }
                 let built = Built {
                     title,
                     note: &handover,
                     sessions: &sessions,
                     priced: &priced,
                 };
-                return park_in.draft(&built, watch.interrupt);
+                return hand_over(park_in, &built, watch.interrupt);
             }
             Ok(_) => log.ended(
                 Outcome::Failed,
@@ -351,6 +348,20 @@ fn builder(
     Err(said.into())
 }
 
+/// Opens the draft from a finished builder's note, unless the run was
+/// stopped or the note is unfinished.
+fn hand_over(park_in: &ParkIn<'_>, built: &Built<'_>, interrupt: &Interrupt) -> CmdResult {
+    if interrupt.raised() {
+        let why = "stopped before osti read the hand-over note";
+        let parked = (ParkCode::NoDraft, NOT_OPENED, why);
+        return park_in.stop_or_park(built, interrupt, Opened::Not, parked);
+    }
+    if let Some(said) = unfinished(park_in, built.note, built.sessions, built.priced) {
+        return Err(said.into());
+    }
+    park_in.draft(built, interrupt)
+}
+
 /// Parks with `no_draft` when the hand-over note lacks a line the builder's
 /// brief asks for, saying what it parked with.
 fn unfinished(
@@ -363,7 +374,7 @@ fn unfinished(
     if missing.is_empty() {
         return None;
     }
-    let asked = unfinished_question(&missing);
+    let asked = unfinished_question(&missing, note);
     Some(park_in.park(
         ParkCode::NoDraft,
         Opened::Not,

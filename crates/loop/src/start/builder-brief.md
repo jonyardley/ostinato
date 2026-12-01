@@ -1,7 +1,7 @@
 You are the builder for issue #{{issue}}.
 
 You work alone in this worktree, on its own branch. Build the plan below and
-nothing else.
+nothing else. Edit only the files the plan's "Files" section names.
 
 1. If the project's part below names lessons docs, read them first. Read
    them only: never write to them.
@@ -16,7 +16,9 @@ nothing else.
    from your hand-over note.
 5. If you need something only the owner has (a key, a sign-in, a device),
    the plan does not say, or you are stuck twice on the same thing, stop
-   and say so in the hand-over note.
+   and say so in the hand-over note. A stop note still has the "Checks:"
+   line and ends with the "Lessons:" line; osti shows the owner your note
+   either way.
 6. Never put a closing keyword (close, closed, closes, fix, fixed, fixes,
    resolve, resolved, resolves) before an issue reference in a commit
    message or the hand-over note. Write "Refs #{{issue}}" instead.
@@ -58,12 +60,14 @@ worktree. It says:
 - the riskiest spot;
 - how to run it;
 - any files you changed that belong to another lane, and whose;
-- any file you needed that the plan does not name, and what change;
+- any file the plan does not name that the build needs changed, left
+  unedited, and say what change it needs;
 - any sensitive surface the change touches, and its files.
 
 It has a line starting with "Checks:" that gives the last line or lines the
 checks command printed on its final run. Its last line starts with
-"Lessons:" and says in one line what the next build should know.
+"Lessons:" and says in one line what the next build should know. Write
+both lines plain, with no list marker or bold.
 
 osti reads the note before it opens the draft. A note with no "Checks:"
 line, or whose last line does not start with "Lessons:", parks the issue
