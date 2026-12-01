@@ -3,18 +3,24 @@
 //! install`, the worktree, the install, the sandbox value, the builder's
 //! brief and the `claude` command line. `osti loop` runs them in that
 //! order, clearing a stale hand-over note before the session starts and
-//! reading the new one once it ends.
+//! reading and checking the new one once it ends. The reviewer's and QA's
+//! briefs are filled here too.
 
 mod agent;
 mod brief;
 mod command;
 mod handover;
+mod note;
 mod sandbox;
 mod worktree;
 
 pub use agent::{AgentEnv, agent_env};
-pub use brief::{BriefInput, HANDOVER_FILE, builder_brief};
+pub use brief::{
+    BriefInput, HANDOVER_FILE, NO_QA_NOTES, QaInput, ReviewerInput, builder_brief, qa_brief,
+    reviewer_brief,
+};
 pub use command::{SessionCommand, builder_command};
 pub use handover::{HANDOVER_LIMIT, HandoverError, clear_handover, read_handover};
+pub use note::{NoteLine, missing_lines, unfinished_question};
 pub use sandbox::{SandboxError, SandboxValue, sandbox_value};
 pub use worktree::{Worktree, WorktreeError, branch_for};

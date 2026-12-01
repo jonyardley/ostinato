@@ -120,11 +120,23 @@ note's full fields, and lane 10 the fix round's fresh session (#71).
 | Retro | The plan, every round's findings, how the attempt ended | |
 
 The builder ends with a hand-over note: what it built, what it skipped and
-why, where the logic lives, the riskiest spot, how to run it, and a lessons
-line. A builder that ends with no hand-over note parks with `no_draft`.
+why, where the logic lives, the riskiest spot, how to run it, any other
+lane's files it touched, any file it needed that the plan does not name,
+and any sensitive surface it touched. A "Checks:" line gives the last
+lines the checks command printed, and the last line starts "Lessons:".
+That line is the one place lessons go; the builder reads a project's
+lessons docs but never writes to them. A builder that ends with no
+hand-over note, or one missing its Checks or Lessons line, parks with
+`no_draft` and a question naming what is missing and quoting the note.
+A list marker or bold on either line still counts, and a Checks line that
+only says the checks were skipped, not run, none or n/a parks the same
+way. The Checks line is the builder's own word, so it shows the checks
+were reported, not that they passed; CI on the draft is the real check.
 The reviewer reads that note in place of the builder's chat, so it judges
 the code as written.
-QA never sees the diff, so it tests what the thing does.
+QA never sees the diff, so it tests what the thing does. Until #93's second
+part starts these sessions, osti fills the reviewer and QA briefs but does
+not run them; QA is given the plan whole, and how to run the build.
 
 ## Ready
 
