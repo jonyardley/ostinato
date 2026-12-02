@@ -1,6 +1,6 @@
 # Ostinato: the project's brief
 
-Ostinato is a small Rust kit, the `osti` command, that records and runs unattended Claude Code loops. Read `CLAUDE.md` first: it holds the rules below in full and the table of who owns which files.
+Ostinato is a small Rust kit, the `osti` command, that records and runs unattended Claude Code loops. Read `CLAUDE.md` first: it holds the rules below in full. The table of who owns which files is in `docs/plan.md`, "Who owns which files".
 
 ## Checks
 
@@ -18,7 +18,7 @@ When every line is done, end with the hand-over note.
 
 ## Your files
 
-Edit only the files your plan's "Files" section names. If any of them belong to another lane in the ownership table in `CLAUDE.md`, say in the hand-over note which files and whose lane. If you need a change to a file the plan does not name, do not make it: stop, and say in the hand-over note which file and what change.
+Edit only the files your plan's "Files" section names. If the table in `docs/plan.md` gives any of them to an open issue or lane, say in the hand-over note which files and whose. If you need a change to a file the plan does not name, do not make it: stop, and say in the hand-over note which file and what change.
 
 ## Rules
 

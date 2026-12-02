@@ -89,8 +89,8 @@ review and lane size". Local to Ostinato:
   (`git commit -F`, `--body-file`). Detail: docs/repo-hooks.md.
 - Loop mode: a session started by `osti loop` stops at the draft, which
   osti opens, never marks ready, and edits only the files its plan's
-  "Files" section names; its hand-over note names any other lane's files
-  among them. ostinato/brief.md is its brief.
+  "Files" section names; its hand-over note names any of them that the
+  map in docs/plan.md gives to an open issue or lane. ostinato/brief.md is its brief.
 
 ## Commands
 
