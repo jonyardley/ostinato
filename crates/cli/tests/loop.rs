@@ -257,10 +257,16 @@ impl World {
             .join(".claude/worktrees/handwritten-daily-notes-7")
     }
 
-    /// The fresh checkout of the builder's last commit the checkers run in.
-    fn copy(&self) -> PathBuf {
+    /// The fresh checkout of the builder's last commit the reviewer runs in.
+    fn review_copy(&self) -> PathBuf {
         self.checkout()
-            .join(".claude/worktrees/handwritten-daily-notes-7-check")
+            .join(".claude/worktrees/handwritten-daily-notes-7-check-review")
+    }
+
+    /// QA's own fresh checkout of the builder's last commit.
+    fn qa_copy(&self) -> PathBuf {
+        self.checkout()
+            .join(".claude/worktrees/handwritten-daily-notes-7-check-qa")
     }
 
     fn record(&self) -> PathBuf {
@@ -375,8 +381,11 @@ fn agents(dir: &Path, names: &[&str]) -> TestResult {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/session/agents.json");
     let all: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(fixture)?)?;
     let worktree = dir.join("checkout/.claude/worktrees/handwritten-daily-notes-7");
-    let mut copy = worktree.clone().into_os_string();
-    copy.push("-check");
+    let copy = |which: &str| {
+        let mut copy = worktree.clone().into_os_string();
+        copy.push(which);
+        PathBuf::from(copy)
+    };
     let listed =
         |name: &str, cwd: &Path| -> Result<serde_json::Map<String, serde_json::Value>, String> {
             let mut entry = all
@@ -388,8 +397,10 @@ fn agents(dir: &Path, names: &[&str]) -> TestResult {
             entry.insert("cwd".into(), cwd.to_string_lossy().into_owned().into());
             Ok(entry)
         };
-    let copy = Path::new(&copy);
-    let checkers = [listed("issue-8", copy)?, listed("issue-9", copy)?];
+    let checkers = [
+        listed("issue-8", &copy("-check-review"))?,
+        listed("issue-9", &copy("-check-qa"))?,
+    ];
     for (n, name) in names.iter().enumerate() {
         let mut entry = listed(name, &worktree)?;
         entry.insert("id".into(), "0a1b2c3d".into());
@@ -519,9 +530,14 @@ fn project_dir(world: &World) -> PathBuf {
     sessions_in(world, &world.worktree())
 }
 
-/// Claude Code's folder for the checkers' sessions, run in the fresh checkout.
-fn checker_dir(world: &World) -> PathBuf {
-    sessions_in(world, &world.copy())
+/// Claude Code's folder for a checker's session, run in its fresh checkout.
+fn checker_dir(world: &World, session: &str) -> PathBuf {
+    let copy = if session == QA {
+        world.qa_copy()
+    } else {
+        world.review_copy()
+    };
+    sessions_in(world, &copy)
 }
 
 fn sessions_in(world: &World, cwd: &Path) -> PathBuf {
@@ -549,7 +565,7 @@ fn said_by(world: &World, session: &str, text: &str) -> TestResult {
         },
     });
     let project = if [REVIEWER, QA].contains(&session) {
-        checker_dir(world)
+        checker_dir(world, session)
     } else {
         project_dir(world)
     };
@@ -707,9 +723,10 @@ fn drafted(world: &World, run: &Run) -> TestResult {
     Ok(())
 }
 
-/// The checkers' fresh checkout is removed, folder and git's record of it.
+/// The checkers' fresh checkouts are removed, folders and git's record of them.
 fn copy_gone(world: &World) -> TestResult {
-    assert!(!world.copy().exists());
+    assert!(!world.review_copy().exists());
+    assert!(!world.qa_copy().exists());
     let mut command = Command::new("git");
     command
         .args(["worktree", "list", "--porcelain"])
@@ -844,8 +861,8 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
     assert!(!run.stderr.contains("sandbox"), "{}", run.stderr);
 
     let w = run.worktree.display();
-    let copy = world.copy();
-    let c = copy.display();
+    let (review, qa) = (world.review_copy(), world.qa_copy());
+    let (r, q) = (review.display(), qa.display());
     let head = branch_head(&world)?;
     let calls: Vec<&str> = run.calls.lines().collect();
     assert_eq!(calls.len(), 33, "{}", run.calls);
@@ -878,15 +895,15 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
              claude agents --json --all\n\
              claude agents --json --all\n\
              claude stop 0a1b2c3d\n\
-             osti guard install --worktree {c} --ready-label ready-to-build\n\
-             osti guard probe --worktree {c}\n\
-             osti guard sandbox-settings --worktree {c}\n\
+             osti guard install --worktree {r} --ready-label ready-to-build\n\
+             osti guard probe --worktree {r}\n\
+             osti guard sandbox-settings --worktree {r}\n\
              claude --bg reviewer\n\
              claude agents --json --all\n\
              claude stop 1b2c3d4e\n\
-             osti guard install --worktree {c} --ready-label ready-to-build\n\
-             osti guard probe --worktree {c}\n\
-             osti guard sandbox-settings --worktree {c}\n\
+             osti guard install --worktree {q} --ready-label ready-to-build\n\
+             osti guard probe --worktree {q}\n\
+             osti guard sandbox-settings --worktree {q}\n\
              claude --bg qa\n\
              claude agents --json --all\n\
              claude stop 2c3d4e5f\n\
@@ -3224,7 +3241,7 @@ fn loop_issue_parks_qa_that_passes_fewer_lines_than_the_plan_has() -> TestResult
 fn loop_issue_reads_the_verdict_from_the_last_entry_only() -> TestResult {
     let world = world("qa-last-entry", &Fakes::default(), TOML)?;
     transcript(&world)?;
-    let path = checker_dir(&world).join(format!("{QA}.jsonl"));
+    let path = checker_dir(&world, QA).join(format!("{QA}.jsonl"));
     let pass = std::fs::read_to_string(&path)?;
     let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#;
     std::fs::write(&path, format!("{pass}{tool}\n"))?;
@@ -3239,7 +3256,7 @@ fn loop_issue_reads_the_verdict_from_the_last_entry_only() -> TestResult {
 #[test]
 fn loop_issue_parks_a_reviewer_whose_transcript_is_missing() -> TestResult {
     let world = world("reviewer-unsaid", &Fakes::default(), TOML)?;
-    std::fs::remove_file(checker_dir(&world).join(format!("{REVIEWER}.jsonl")))?;
+    std::fs::remove_file(checker_dir(&world, REVIEWER).join(format!("{REVIEWER}.jsonl")))?;
     let run = run_in(&world, &[])?;
     assert!(!run.calls.contains("claude --bg qa"), "{}", run.calls);
     parked_with(
@@ -3315,7 +3332,7 @@ fn loop_issue_runs_the_checkers_in_a_fresh_checkout_of_the_last_commit() -> Test
     let (nested, ran) = run("copy-nested", &nested)?;
     drafted(&nested, &ran)?;
     let ran_in = std::fs::read_to_string(nested.dir.join("checker-pwd"))?;
-    assert_eq!(ran_in.trim(), nested.copy().to_string_lossy());
+    assert_eq!(ran_in.trim(), nested.review_copy().to_string_lossy());
     assert!(nested.worktree().join("sub/CLAUDE.md").exists());
 
     let hidden = Fakes {
@@ -3378,6 +3395,31 @@ fn loop_issue_gives_qa_a_clone_the_reviewer_never_touched() -> TestResult {
     drafted(&world, &run)
 }
 
+/// QA's fake plays a process the reviewer left running, writing at the
+/// reviewer's path once the reviewer has stopped, and checks its own
+/// folder never sees the file.
+#[test]
+fn loop_issue_keeps_a_late_write_at_the_reviewers_path_out_of_qas_clone() -> TestResult {
+    let late = Fakes {
+        reviewer: "pwd -P > ../../../../reviewer-pwd".to_owned(),
+        qa: "r=\"$(cat ../../../../reviewer-pwd)\"\n\
+             mkdir -p \"$r\" && echo late > \"$r/dropped\"\n\
+             test ! -e dropped || exit 7\n\
+             pwd -P > ../../../../qa-pwd\n\
+             rm -rf \"$r\""
+            .to_owned(),
+        ..Fakes::default()
+    };
+    let (world, run) = run("clone-late-write", &late)?;
+    drafted(&world, &run)?;
+    let reviewer = std::fs::read_to_string(world.dir.join("reviewer-pwd"))?;
+    let qa = std::fs::read_to_string(world.dir.join("qa-pwd"))?;
+    assert_eq!(reviewer.trim(), world.review_copy().to_string_lossy());
+    assert_eq!(qa.trim(), world.qa_copy().to_string_lossy());
+    assert_ne!(reviewer, qa);
+    Ok(())
+}
+
 #[test]
 fn loop_issue_parks_when_the_builder_forges_an_object() -> TestResult {
     let forge = "p=$(echo $o | cut -c1-2)/$(echo $o | cut -c3-)\n\
@@ -3402,8 +3444,10 @@ fn loop_issue_parks_when_the_builder_forges_an_object() -> TestResult {
 #[test]
 fn loop_issue_parks_when_the_checkers_checkout_cannot_be_made() -> TestResult {
     let left = world("copy-left", &Fakes::default(), TOML)?;
-    std::fs::create_dir_all(left.copy().join(".git"))?;
-    std::fs::write(left.copy().join(".git/ostinato-checker"), "")?;
+    for copy in [left.review_copy(), left.qa_copy()] {
+        std::fs::create_dir_all(copy.join(".git"))?;
+        std::fs::write(copy.join(".git/ostinato-checker"), "")?;
+    }
     let left_run = run_in(&left, &[])?;
     drafted(&left, &left_run)?;
     copy_gone(&left)?;
@@ -3412,18 +3456,18 @@ fn loop_issue_parks_when_the_checkers_checkout_cannot_be_made() -> TestResult {
     let elsewhere = linked.dir.join("elsewhere");
     std::fs::create_dir_all(elsewhere.join(".git"))?;
     std::fs::write(elsewhere.join(".git/ostinato-checker"), "")?;
-    let copy = linked.copy();
+    let copy = linked.review_copy();
     std::fs::create_dir_all(copy.parent().ok_or("the checkers' folder has no parent")?)?;
-    std::os::unix::fs::symlink(&elsewhere, linked.copy())?;
+    std::os::unix::fs::symlink(&elsewhere, &copy)?;
     let linked_run = run_in(&linked, &[])?;
     assert!(elsewhere.join(".git/ostinato-checker").exists());
 
     let there = world("copy-there", &Fakes::default(), TOML)?;
-    std::fs::create_dir_all(there.copy().join("kept"))?;
+    std::fs::create_dir_all(there.qa_copy().join("kept"))?;
     let there_run = run_in(&there, &[])?;
-    assert!(there.copy().join("kept").exists());
+    assert!(there.qa_copy().join("kept").exists());
     let failing = Fakes {
-        install: "case \"$4\" in *-check) exit 1;; esac",
+        install: "case \"$4\" in *-check-review) exit 1;; esac",
         ..Fakes::default()
     };
     let (failed, failed_run) = run("copy-unguarded", &failing)?;

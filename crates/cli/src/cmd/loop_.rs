@@ -634,10 +634,14 @@ impl ParkIn<'_> {
             qa: checking.qa,
             run: run.as_deref().unwrap_or(NO_RUN),
         });
-        let copy = worktree.check_path();
-        clear_leftover(&copy).map_err(|why| refuse(NO_COPY, Opened::Not, &why, spent))?;
+        let checkers = [(Checker::Reviewer, &reviewer), (Checker::Qa, &qa)];
+        for (checker, _) in checkers {
+            clear_leftover(&worktree.check_path(checker))
+                .map_err(|why| refuse(NO_COPY, Opened::Not, &why, spent))?;
+        }
         let done = ready::done_lines(checking.plan);
-        for (checker, brief) in [(Checker::Reviewer, &reviewer), (Checker::Qa, &qa)] {
+        for (checker, brief) in checkers {
+            let copy = worktree.check_path(checker);
             if let Err(err) = std::fs::create_dir(&copy) {
                 let why = format!("could not make the folder {}: {err}", copy.display());
                 return Err(refuse(NO_COPY, Opened::Not, &why, spent));
@@ -713,7 +717,7 @@ impl ParkIn<'_> {
         spent: &mut Spent,
     ) -> Result<(), String> {
         let (log, worktree, issue) = (self.log, self.worktree, self.log.issue);
-        let copy = worktree.check_path();
+        let copy = worktree.check_path(checker);
         let command = builder_command(sandbox, brief, &copy, &log.run);
         let watch = Watch {
             note: false,
@@ -758,7 +762,7 @@ impl ParkIn<'_> {
         spent: &Spent,
     ) -> Result<(), String> {
         let (sessions, priced) = (&spent.sessions, &spent.priced);
-        let copy = self.worktree.check_path();
+        let copy = self.worktree.check_path(checker);
         let change = changed(self.worktree, head)
             .map(|change| (change.opened(), change.what()))
             .or_else(|| {

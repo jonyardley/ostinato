@@ -72,17 +72,21 @@ One build at a time. For each issue:
    same commit, each a fresh session osti starts. Neither starts before the
    builder's hand-over note exists. The builder's worktree must have its
    last commit checked out with nothing uncommitted. The reviewer, then
-   QA, each run in a fresh clone of that commit beside it
-   (`.claude/worktrees/<repo>-<N>-check`), made for that checker alone and
-   removed when its session ends, so nothing one leaves reaches the next.
+   QA, each run in a fresh clone of that commit beside it, at a path of
+   its own (`.claude/worktrees/<repo>-<N>-check-review` and
+   `.claude/worktrees/<repo>-<N>-check-qa`), made for that checker alone
+   and removed when its session ends, so nothing one leaves reaches the
+   next, not even a process the reviewer left running that still writes
+   to the reviewer's path.
    osti clones over `file://`, which hashes every object, so a replace ref
    or forged object in the builder's git folder never reaches a checker,
    and clones and checks out with no replace refs, grafts, hooks, filters,
    or global and system config. It checks the clone holds the commit,
-   then installs and probes the guard as in the builder's worktree. A
-   clone osti left from an earlier attempt is removed first; a folder
-   killed before osti marked it as its own stays until the owner removes
-   it by hand. Anything else at that path, a link included, or a clone
+   then installs and probes the guard as in the builder's worktree. Before
+   the reviewer starts, a clone osti left at either path from an earlier
+   attempt is removed; a folder killed before osti marked it as its own
+   stays until the owner removes it by hand, from either path. Anything
+   else at either path, a link included, or a clone
    that fails or does not hold the commit, parks with `no_draft`.
    The reviewer's brief holds the diff from the commit the builder started
    on, cut at a line end past 200 KB with a pointer to `git diff` for the

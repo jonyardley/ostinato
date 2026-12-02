@@ -38,6 +38,15 @@ impl Checker {
             Self::Qa => "qa",
         }
     }
+
+    /// The end of its clone's folder name, so each checker has its own.
+    #[must_use]
+    pub const fn folder(self) -> &'static str {
+        match self {
+            Self::Reviewer => "review",
+            Self::Qa => "qa",
+        }
+    }
 }
 
 /// What a checker's last message says.

@@ -5,6 +5,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
+use crate::verdict::Checker;
+
 /// Why the worktree could not be made; `osti loop` parks with
 /// `no_worktree`.
 #[derive(Debug, thiserror::Error)]
@@ -67,12 +69,13 @@ impl Worktree {
         }
     }
 
-    /// The folder beside the worktree where the reviewer, then QA, each
-    /// run in a fresh clone of the builder's last commit.
+    /// The folder beside the worktree where `checker` runs in a fresh
+    /// clone of the builder's last commit, a different one for each.
     #[must_use]
-    pub fn check_path(&self) -> PathBuf {
+    pub fn check_path(&self, checker: Checker) -> PathBuf {
         let mut path = self.path.clone().into_os_string();
-        path.push("-check");
+        path.push("-check-");
+        path.push(checker.folder());
         PathBuf::from(path)
     }
 
@@ -211,8 +214,12 @@ mod tests {
             }
         );
         assert_eq!(
-            worktree.check_path(),
-            PathBuf::from("/src/hdn/.claude/worktrees/hdn-app-42-check")
+            worktree.check_path(Checker::Reviewer),
+            PathBuf::from("/src/hdn/.claude/worktrees/hdn-app-42-check-review")
+        );
+        assert_eq!(
+            worktree.check_path(Checker::Qa),
+            PathBuf::from("/src/hdn/.claude/worktrees/hdn-app-42-check-qa")
         );
     }
 
