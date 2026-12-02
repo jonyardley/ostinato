@@ -189,8 +189,9 @@ One build at a time. For each issue:
 12. **Next.** After a draft, or a park caused by the builder's own work,
     the loop takes the next ready issue, inside the caps. Anything that
     would hit every later issue too ends the whole run instead: a park at
-    a limit (`silence`, `time_cap`); a `no_worktree`, `needs_decision`,
-    `session_failed` or `no_process` park; a `no_draft` park because osti
+    a limit (`silence`, `time_cap`); a `permission_prompt`,
+    `sandbox_request`, `no_worktree`, `needs_decision`, `session_failed`
+    or `no_process` park; a `no_draft` park because osti
     could not act as the agent, push the branch or open the draft; a
     failure to set up a session (the guard install, the claude program)
     or to write the record; and a signal. A run that made attempts, none
@@ -457,7 +458,11 @@ question as a comment, and the loop takes the next ready issue. The owner
 answers and adds the ready label again, and the loop picks it back up. A
 session parks when it needs something only the owner has (a real key, a
 sign-in, a device), when the plan does not say, when it is stuck twice, or
-on a permission prompt.
+when it waits on its own chat, a dialog or a worker's request
+(`input_needed`, `dialog_open`, `worker_request`). A permission prompt or
+a sandbox request (`permission_prompt`, `sandbox_request`) parks the issue
+and ends the run instead, since every later issue would meet it too; step
+12 under One issue's path lists every park that ends the run.
 
 **A limit.** These are the limits:
 
