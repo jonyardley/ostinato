@@ -1,8 +1,9 @@
 # The loop
 
 How Ostinato's loop builds a project's ready issues unattended. This is the
-design; lanes 3a, 3b and 3c build it, in Rust (epic #61). Until they do,
-`osti loop` says it is not built yet.
+design; lanes 3a, 3b and 3c build it, in Rust (epic #61). `osti loop`
+takes each ready issue in turn, and `osti loop --issue N` builds that one
+issue; `osti loop stop` is not built yet.
 
 The behaviour comes from Intrada's crew loop, which left Intrada on 19 Nov
 2026 (jonyardley/intrada#2909). Its spec is `specs/crew-loop.md` in Intrada
@@ -56,9 +57,16 @@ One build at a time. For each issue:
 2. **Design.** An issue that changes a screen goes through the design step
    first (below).
 3. **Ready.** The owner adds the ready label (below).
-4. **Pick.** The loop picks the first qualifying issue from the ready
-   queue. Picking back up a worktree left by a stopped attempt is planned
-   (#94); until then the owner adds the ready label again.
+4. **Pick.** The loop lists the open issues carrying the ready label,
+   oldest first, once at the start of the run, and checks each against
+   the ready rules just before it would build it. One that fails gets the
+   not-ready comment and is skipped. If osti cannot read an issue from
+   GitHub, the run ends, since every later issue would fail the same way.
+   An issue with a worktree or branch left from an earlier attempt, such
+   as one whose draft waits for review, is skipped with a line on
+   standard error and no comment; `osti loop --issue N` comments on it
+   instead. Picking back up a worktree left by a stopped attempt is
+   planned (#94); until then the owner adds the ready label again.
 5. **Worktree and guard.** The loop makes the worktree, runs `osti guard
    install` with the agent's identity, and starts the builder's session
    in it with the builder's brief. No session handles two issues. Every
@@ -124,7 +132,15 @@ One build at a time. For each issue:
     those figures; release builds ignore both.
 11. **Merge.** Today nothing merges: the owner merges every pull request
     until the risk check (#75) exists. See Risk.
-12. **Next.** The loop takes the next ready issue, inside the caps.
+12. **Next.** After a draft, or a park caused by the builder's own work,
+    the loop takes the next ready issue, inside the caps. Anything that
+    would hit every later issue too ends the whole run instead: a park at
+    a limit (`silence`, `time_cap`); a `no_worktree`, `needs_decision`,
+    `session_failed` or `no_process` park; a `no_draft` park because osti
+    could not act as the agent, push the branch or open the draft; a
+    failure to set up a session (the guard install, the claude program)
+    or to write the record; and a signal. A run that made attempts, none
+    of them ending in a draft that passed CI, exits 1.
 
 Each step posts its note on the issue through `osti write`.
 
@@ -186,6 +202,11 @@ pick rules, with Intrada's own parts taken out (hdn#12, decision 2):
 - Since the newest ready label, no one but the owner has taken off the
   needs-owner label or unlinked a blocker. A closed blocker counts as
   closed whoever closed it.
+- No loop pull request for it has merged since the owner last reopened it. A
+  loop pull request is one the agent's user account opened from `loop/N`
+  in the same repository into main. Reopening the issue after the merge
+  is how the owner asks for more work on it; a reopen by anyone else
+  does not count.
 
 osti checks every rule before it briefs the builder, and prints every rule
 the issue fails. A heading inside fenced code or an HTML comment is not a
@@ -202,6 +223,18 @@ the agent's newest comment with a mark holds a different fingerprint, so a
 new plan edit, a new label or a new failure brings a new comment. Comments,
 plans and answers are read only from trusted logins: the owner and the
 agent.
+
+Loop pull requests carry no closing keyword, so their issues stay open
+when they merge. At the start of every run, after the environment checks
+and before any pick, osti reads the 100 most recently updated merged pull
+requests into main and the 100 most recently updated open issues. For
+each open issue with a loop pull request merged since the owner last reopened it,
+the agent takes off the ready and in-flight labels it carries, then
+closes it with a comment linking the pull request. A failure is printed,
+the issue stays open for the next run to try again, and this run carries
+on; the rule above keeps such an issue from being built again, and an
+issue outside those 100 is left for the owner. If the issue asked for is
+one osti closed, the run ends there without another comment.
 
 Lane 15 (#56) stops a session adding the ready label itself: the guard
 reads the label's name from the session marker written at install.
@@ -381,12 +414,21 @@ What osti does at each limit today:
   clock or silence limit and parks the issue, with `time_cap` or
   `silence`, posting its question as any park does. That park writes
   `parked`, then `attempt_ended` with the outcome `capped` or `stalled`,
-  then `run_ended` with `stopped` set to the same code.
-- **Spend.** osti checks the spend limit before it starts any session. Past
-  it, osti writes `run_started` and then `run_ended` with
-  `stopped=spend_cap`, and starts nothing.
-- **Issues per run and the usage limit.** Not enforced yet: `osti loop
-  --issue N` builds one issue, and osti does not detect the usage limit.
+  then `run_ended` with `stopped` set to the same code, and the run ends.
+- **Spend.** osti checks the spend limit before each issue's session.
+  Past it, osti writes `run_ended` with `stopped=spend_cap`, after
+  `run_started` when no issue came before, and starts nothing more.
+- **Issues per run.** Before each issue osti counts the attempts the run
+  has made, parks included and skipped issues not. At the limit it writes
+  `run_ended` with `stopped=issues_cap`. `osti loop --issue N` makes one
+  attempt.
+- **The usage limit.** Not detected yet.
+
+A run writes `run_started` once its first issue passes the ready rules,
+and one `run_ended` holding how many attempts it made. A run that finds
+no ready issue, refuses every issue it finds, cannot read its first
+issue or has `issues_per_run = 0` writes neither. A run whose issues all
+have leftover worktrees writes both, with `attempts=0`.
 
 ### Park reason codes
 
@@ -477,6 +519,11 @@ Starting a session, has both commands and this rule.
   No session merges by hand. Lane 14 (#75) builds it once real pull
   requests exist.
 - **One build at a time.** No parallel issues.
+- **The ready list.** It is read once per run, one page of 100 items,
+  from GitHub's issue list filtered by the ready label's name, so a label
+  whose name holds a comma is read as several labels. Pull requests with
+  the label count towards the 100 before osti drops them. An issue
+  labelled ready after the run starts waits for the next run.
 - **Git variables when reading `ostinato/`.** crates/project reads the
   folder from `refs/remotes/origin/main` unless asked for the working
   tree, and its git calls keep any `GIT_` variables set around osti. The

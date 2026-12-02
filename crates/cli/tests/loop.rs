@@ -39,11 +39,6 @@ fn not_built(args: &[&str]) -> TestResult {
 }
 
 #[test]
-fn loop_is_not_built_yet() -> TestResult {
-    not_built(&["loop"])
-}
-
-#[test]
 fn loop_stop_is_not_built_yet() -> TestResult {
     not_built(&["loop", "stop"])
 }
@@ -95,10 +90,11 @@ const REQUIRED: &str =
 /// GitHub would, past any replace ref.
 const PR_COMMITS: &str = "printf '['; git -C \"$D/checkout\" --no-replace-objects log --reverse \
                           --format='{\"sha\":\"%H\",\"commit\":{\"message\":\"%s\"}}' \
-                          refs/heads/main..refs/heads/loop/7 | paste -sd, -; printf ']'";
+                          refs/heads/main..refs/heads/$b | paste -sd, -; printf ']'";
 
-/// The draft's head as GitHub has it; `$n` counts the reads of the draft.
-const PR_HEAD: &str = "$(git -C \"$D/checkout\" rev-parse refs/heads/loop/7)";
+/// The draft's head as GitHub has it; `$n` counts the reads of the draft,
+/// and `$b` is its branch: draft 13 is issue 8's, any other issue 7's.
+const PR_HEAD: &str = "$(git -C \"$D/checkout\" rev-parse refs/heads/$b)";
 
 /// The draft's check runs: one named `check` with `status` and `conclusion`.
 fn runs(status: &str, conclusion: &str) -> String {
@@ -127,6 +123,9 @@ struct Fakes {
     pr_create: &'static str,
     tell: &'static str,
     label: &'static str,
+    list: &'static str,
+    reap: String,
+    close: &'static str,
 }
 
 impl Default for Fakes {
@@ -150,6 +149,9 @@ impl Default for Fakes {
             pr_create: "echo https://github.com/jonyardley/handwritten-daily-notes/pull/12",
             tell: "true",
             label: "true",
+            list: r#"echo '[{"number":7}]'"#,
+            reap: merged(&[]),
+            close: "true",
         }
     }
 }
@@ -173,7 +175,7 @@ fn answer(body: &str, editor: &str, edited: &str, labeller: &str) -> serde_json:
     } else {
         format!("## Done looks like\n\n{body}")
     };
-    serde_json::json!({ "data": { "repository": { "issue": {
+    serde_json::json!({ "data": { "repository": { "merged": { "nodes": [] }, "issue": {
         "body": body,
         "state": "OPEN",
         "createdAt": "2026-11-27T09:00:00Z",
@@ -194,6 +196,7 @@ fn answer(body: &str, editor: &str, edited: &str, labeller: &str) -> serde_json:
         "changes": { "totalCount": 0, "nodes": [] },
         "blockedBy": { "totalCount": 0, "nodes": [] },
         "comments": { "nodes": [] },
+        "reopened": { "nodes": [] },
     } } } })
 }
 
@@ -311,19 +314,22 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
     script(
         &dir.join("bin/gh.sh"),
         &format!(
-            "D='{d}'\necho \"gh $*\" >> '{d}/calls'\ncase \"$1 $2\" in\n\
+            "D='{d}'\necho \"gh $*\" >> '{d}/calls'\nb=loop/7\n\
+             case \"$3\" in */pulls/13*) b=loop/8;; esac\ncase \"$1 $2\" in\n\
              'api users/ostinato-agent') env > '{d}/gh-env'; {};;\n\
              'repo view') env >> '{d}/gh-env'; {};;\n\
-             'api graphql') env >> '{d}/gh-env'; {};;\n\
+             'api graphql') env >> '{d}/gh-env'; case \"$*\" in *mergedLoop*) {reap};; *) {};; esac;;\n\
              'issue edit') env > '{d}/agent-env'; {tell}; {label};;\n\
              'issue comment') cat > '{d}/comment'; {tell};;\n\
+             'issue close') {close};;\n\
              'pr create') cat > '{d}/pr-body'\n{};;\n\
              'api --method=GET') case \"$3\" in\n\
-             */pulls/12/commits*) {};;\n\
-             */pulls/12) n=$(( $(cat \"$D/pulls-count\" 2>/dev/null || echo 0) + 1 ))\n\
+             */issues) {list};;\n\
+             */pulls/1[23]/commits*) {};;\n\
+             */pulls/1[23]) n=$(( $(cat \"$D/pulls-count\" 2>/dev/null || echo 0) + 1 ))\n\
              echo $n > \"$D/pulls-count\"\n\
              printf '{{\"head\":{{\"sha\":\"%s\"}},\"commits\":%s}}' \"{}\" \
-             \"$(git -C \"$D/checkout\" rev-list --count refs/heads/main..refs/heads/loop/7)\";;\n\
+             \"$(git -C \"$D/checkout\" rev-list --count refs/heads/main..refs/heads/$b)\";;\n\
              */rules/branches/main*) echo '[]';;\n*/branches/main) {};;\n\
              */check-runs*) {};;\n\
              */status*) echo '{{\"total_count\":0,\"statuses\":[]}}';;\n\
@@ -338,7 +344,10 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
             fakes.required,
             fakes.runs,
             tell = fakes.tell,
-            label = fakes.label
+            label = fakes.label,
+            list = fakes.list,
+            reap = fakes.reap,
+            close = fakes.close
         ),
     )?;
     script(
@@ -377,15 +386,11 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
     )
 }
 
+/// Writes one listing per name, in order; a name such as `8:issue-8` is
+/// listed in issue 8's worktree, any other in issue 7's.
 fn agents(dir: &Path, names: &[&str]) -> TestResult {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/session/agents.json");
     let all: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(fixture)?)?;
-    let worktree = dir.join("checkout/.claude/worktrees/handwritten-daily-notes-7");
-    let copy = |which: &str| {
-        let mut copy = worktree.clone().into_os_string();
-        copy.push(which);
-        PathBuf::from(copy)
-    };
     let listed =
         |name: &str, cwd: &Path| -> Result<serde_json::Map<String, serde_json::Value>, String> {
             let mut entry = all
@@ -397,11 +402,20 @@ fn agents(dir: &Path, names: &[&str]) -> TestResult {
             entry.insert("cwd".into(), cwd.to_string_lossy().into_owned().into());
             Ok(entry)
         };
-    let checkers = [
-        listed("issue-8", &copy("-check-review"))?,
-        listed("issue-9", &copy("-check-qa"))?,
-    ];
     for (n, name) in names.iter().enumerate() {
+        let (issue, name) = name.split_once(':').unwrap_or(("7", name));
+        let worktree = dir.join(format!(
+            "checkout/.claude/worktrees/handwritten-daily-notes-{issue}"
+        ));
+        let copy = |which: &str| {
+            let mut copy = worktree.clone().into_os_string();
+            copy.push(which);
+            PathBuf::from(copy)
+        };
+        let checkers = [
+            listed("issue-8", &copy("-check-review"))?,
+            listed("issue-9", &copy("-check-qa"))?,
+        ];
         let mut entry = listed(name, &worktree)?;
         entry.insert("id".into(), "0a1b2c3d".into());
         entry.insert("sessionId".into(), SESSION.into());
@@ -551,6 +565,16 @@ fn sessions_in(world: &World, cwd: &Path) -> PathBuf {
 
 /// Writes `session`'s transcript, one priced message ending with `text`.
 fn said_by(world: &World, session: &str, text: &str) -> TestResult {
+    let project = if [REVIEWER, QA].contains(&session) {
+        checker_dir(world, session)
+    } else {
+        project_dir(world)
+    };
+    said_in(&project, session, text)
+}
+
+/// Writes `session`'s transcript into Claude Code's folder `project`.
+fn said_in(project: &Path, session: &str, text: &str) -> TestResult {
     let line = serde_json::json!({
         "type": "assistant",
         "timestamp": "2026-11-01T09:00:05.000Z",
@@ -564,12 +588,7 @@ fn said_by(world: &World, session: &str, text: &str) -> TestResult {
             "usage": { "input_tokens": 1000, "output_tokens": 100 },
         },
     });
-    let project = if [REVIEWER, QA].contains(&session) {
-        checker_dir(world, session)
-    } else {
-        project_dir(world)
-    };
-    std::fs::create_dir_all(&project)?;
+    std::fs::create_dir_all(project)?;
     std::fs::write(
         project.join(format!("{session}.jsonl")),
         format!("{line}\n"),
@@ -592,6 +611,12 @@ fn run_at(world: &World, cwd: &Path, env: &[(&str, &str)]) -> Result<Run, Box<dy
     finish(world, child)
 }
 
+/// Runs bare `osti loop` in `world`'s checkout, with its stand-ins and `env`.
+fn run_ready(world: &World, env: &[(&str, &str)]) -> Result<Run, Box<dyn Error>> {
+    let child = osti_loop(world, &world.checkout(), env, &["loop"])?.spawn()?;
+    finish(world, child)
+}
+
 fn finish(world: &World, child: std::process::Child) -> Result<Run, Box<dyn Error>> {
     let pid = child.id();
     let out = child.wait_with_output()?;
@@ -610,6 +635,16 @@ fn loop_command(
     cwd: &Path,
     env: &[(&str, &str)],
 ) -> Result<Command, Box<dyn Error>> {
+    osti_loop(world, cwd, env, &["loop", "--issue", "7"])
+}
+
+/// osti with `args` in `cwd` with `world`'s stand-ins and `env`, not yet run.
+fn osti_loop(
+    world: &World,
+    cwd: &Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> Result<Command, Box<dyn Error>> {
     let dir = &world.dir;
     for file in [
         "calls",
@@ -627,7 +662,7 @@ fn loop_command(
     let mut command = Command::new(env!("CARGO_BIN_EXE_osti"));
     clear_git_vars(&mut command);
     command
-        .args(["loop", "--issue", "7"])
+        .args(args)
         .current_dir(cwd)
         .env("OSTINATO_LOOP_GH", dir.join("bin/gh.sh"))
         .env("OSTINATO_LOOP_OSTI", dir.join("bin/osti"))
@@ -850,6 +885,27 @@ fn children_have_only_the_agents_env(world: &World) -> TestResult {
     Ok(())
 }
 
+/// Checks `call` is issue 7's query, reading the fields the ready rules need.
+fn issue_query(call: &str) -> TestResult {
+    let query = call
+        .strip_prefix("gh api graphql -f query=query(")
+        .and_then(|rest| {
+            rest.strip_suffix(
+                " -f owner=jonyardley -f name=handwritten-daily-notes -F number=7 -f head=loop/7 -f base=main",
+            )
+        })
+        .ok_or("the issue query call has another shape")?;
+    for field in [
+        "issue(number: $number) { body state createdAt lastEditedAt author { login } ",
+        "userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } }",
+        "labels(first: 100) { totalCount nodes { name } }",
+        "timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } }",
+    ] {
+        assert!(query.contains(field), "{field} missing from {query}");
+    }
+    Ok(())
+}
+
 #[test]
 fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
     let world = world("happy", &Fakes::default(), TOML)?;
@@ -865,28 +921,17 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
     let (r, q) = (review.display(), qa.display());
     let head = branch_head(&world)?;
     let calls: Vec<&str> = run.calls.lines().collect();
-    assert_eq!(calls.len(), 33, "{}", run.calls);
+    assert_eq!(calls.len(), 34, "{}", run.calls);
     assert_eq!(calls[0], "gh api users/ostinato-agent --jq .id");
     assert_eq!(
         calls[1],
         "gh repo view jonyardley/handwritten-daily-notes --json defaultBranchRef --jq .defaultBranchRef.name"
     );
-    let query = calls[2]
-        .strip_prefix("gh api graphql -f query=query(")
-        .and_then(|rest| {
-            rest.strip_suffix(" -f owner=jonyardley -f name=handwritten-daily-notes -F number=7")
-        })
-        .ok_or("the issue query call has another shape")?;
-    for field in [
-        "issue(number: $number) { body state createdAt lastEditedAt author { login } ",
-        "userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } }",
-        "labels(first: 100) { totalCount nodes { name } }",
-        "timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } }",
-    ] {
-        assert!(query.contains(field), "{field} missing from {query}");
-    }
+    assert!(calls[2].contains("mergedLoop: pullRequests(states: MERGED"));
+    assert!(calls[2].ends_with(" -f base=main"), "{}", calls[2]);
+    issue_query(calls[3])?;
     assert_eq!(
-        calls[3..].join("\n"),
+        calls[4..].join("\n"),
         format!(
             "osti guard install --worktree {w} --ready-label ready-to-build\n\
              osti guard probe --worktree {w}\n\
@@ -3685,4 +3730,774 @@ fn loop_issue_keeps_uncommitted_work_when_it_cannot_read_the_branch() -> TestRes
         "holds uncommitted work: commit or copy it before removing the worktree",
         &built_parked("no_draft"),
     )
+}
+
+// Bare `osti loop`: each ready issue in turn
+
+const TWO_READY: &str = r#"echo '[{"number":7},{"number":8},{"number":9,"pull_request":{}}]'"#;
+
+/// Draft 12 for issue 7's branch, draft 13 for issue 8's.
+const TWO_DRAFTS: &str = "case \"$*\" in *loop/8*) \
+                          echo https://github.com/jonyardley/handwritten-daily-notes/pull/13;; \
+                          *) echo https://github.com/jonyardley/handwritten-daily-notes/pull/12;; esac";
+
+/// Issues 7 and 8 both ready, each building to a draft.
+fn two_ready(agents: &'static [&'static str]) -> Fakes {
+    Fakes {
+        list: TWO_READY,
+        pr_create: TWO_DRAFTS,
+        agents,
+        ..Fakes::default()
+    }
+}
+
+/// Issue 7's builder looks twice, then its reviewer and QA once each.
+const BOTH_DRAFT: &[&str] = &[
+    "7:issue-7",
+    "7:issue-8",
+    "7:issue-8",
+    "7:issue-8",
+    "8:issue-7",
+    "8:issue-8",
+];
+
+fn draft_lines(attempt: &str) -> Vec<String> {
+    let all = all_sessions();
+    let mut lines = vec![format!("picked attempt={attempt}")];
+    lines.extend(stages(attempt));
+    lines.extend([
+        format!("draft attempt={attempt} sessions=[{all}]"),
+        format!("attempt_ended attempt={attempt} outcome=draft sessions=[{all}]"),
+    ]);
+    lines
+}
+
+/// A world for bare `osti loop` whose sessions are priced, and one run in it.
+fn ready_run(name: &str, fakes: &Fakes, toml: &str) -> Result<(World, Run), Box<dyn Error>> {
+    let world = world(name, fakes, toml)?;
+    transcript(&world)?;
+    checkers_pass_eight(&world)?;
+    let run = run_ready(&world, &[])?;
+    Ok((world, run))
+}
+
+/// Writes issue 8's reviewer and QA clean verdicts, as `world` does issue 7's.
+fn checkers_pass_eight(world: &World) -> TestResult {
+    let eight = worktree_of(world, 8).into_os_string();
+    for (session, which, text) in [
+        (REVIEWER, "-check-review", "No findings."),
+        (QA, "-check-qa", "Pass: the thing works."),
+    ] {
+        let mut copy = eight.clone();
+        copy.push(which);
+        said_in(&sessions_in(world, Path::new(&copy)), session, text)?;
+    }
+    Ok(())
+}
+
+fn worktree_of(world: &World, issue: u64) -> PathBuf {
+    world
+        .checkout()
+        .join(format!(".claude/worktrees/handwritten-daily-notes-{issue}"))
+}
+
+#[test]
+fn loop_takes_a_second_ready_issue_after_a_draft() -> TestResult {
+    let (world, run) = ready_run("next-after-draft", &two_ready(BOTH_DRAFT), TOML)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for (issue, pr) in [(7, 12), (8, 13)] {
+        let said = format!("handwritten-daily-notes#{issue}'s draft pull request #{pr} passed CI");
+        assert!(run.stderr.contains(&said), "{}", run.stderr);
+        assert!(worktree_of(&world, issue).exists(), "{}", run.stderr);
+    }
+    assert!(!run.calls.contains("loop/9"), "{}", run.calls);
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=2".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_takes_the_next_ready_issue_after_a_park() -> TestResult {
+    let fakes = two_ready(&["7:issue-12", "8:issue-7", "8:issue-8"]);
+    let (world, run) = ready_run("next-after-park", &fakes, TOML)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let parked = "handwritten-daily-notes#7 parked with permission_prompt";
+    assert!(run.stderr.contains(parked), "{}", run.stderr);
+    let drafted = "handwritten-daily-notes#8's draft pull request #13 passed CI";
+    assert!(run.stderr.contains(drafted), "{}", run.stderr);
+    let mut want = vec![
+        "run_started".to_owned(),
+        "picked attempt=1".to_owned(),
+        format!("parked attempt=1 reason=permission_prompt sessions=[{SESSION}]"),
+        format!("attempt_ended attempt=1 outcome=parked sessions=[{SESSION}]"),
+    ];
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=2".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_skips_an_issue_that_is_not_ready_and_says_why_on_it() -> TestResult {
+    let not_ready = issue(PLAN, "jonyardley", "10:00", "someone-else");
+    let ready = issue(PLAN, "jonyardley", "10:00", "jonyardley");
+    let fakes = Fakes {
+        plan: format!("case \"$*\" in *number=7\\ *) {not_ready};; *) {ready};; esac"),
+        ..two_ready(&["8:issue-7", "8:issue-8"])
+    };
+    let (world, run) = ready_run("skip-not-ready", &fakes, TOML)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("#7 is not trusted to brief the builder")
+            && run.stderr.contains("osti said so on the issue"),
+        "{}",
+        run.stderr
+    );
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(comment.contains("osti not-ready"), "{comment}");
+    assert!(!worktree_of(&world, 7).exists(), "{}", run.stderr);
+    let drafted = "handwritten-daily-notes#8's draft pull request #13 passed CI";
+    assert!(run.stderr.contains(drafted), "{}", run.stderr);
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=1".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_stops_at_its_issues_per_run_limit() -> TestResult {
+    let toml = format!("{TOML}\n[limits]\nissues_per_run = 1\n");
+    let (world, run) = ready_run("issues-cap", &two_ready(BOTH_DRAFT), &toml)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("reached its limit of 1 issues"),
+        "{}",
+        run.stderr
+    );
+    assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=1 stopped=issues_cap".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_stops_at_the_spend_limit_before_the_next_issue() -> TestResult {
+    let toml = format!("{TOML}\n[limits]\nspend_24h_usd = 0.0001\n");
+    let (world, run) = ready_run("spend-cap-next", &two_ready(BOTH_DRAFT), &toml)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("at or past the $0.0001 limit; no session started"),
+        "{}",
+        run.stderr
+    );
+    assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=1 stopped=spend_cap".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_an_issue_fails_to_set_up() -> TestResult {
+    let fakes = Fakes {
+        install: "exit 3",
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("setup-fails", &fakes, TOML)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains("osti guard install"), "{}", run.stderr);
+    assert!(!run.calls.contains("number=8"), "{}", run.calls);
+    assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
+    assert_eq!(
+        world.lines()?,
+        [
+            "run_started",
+            "picked attempt=1",
+            "attempt_ended attempt=1 outcome=failed",
+            "run_ended attempts=1",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_builds_only_that_issue() -> TestResult {
+    let world = world("one-issue-only", &two_ready(BOTH_DRAFT), TOML)?;
+    transcript(&world)?;
+    let run = run_in(&world, &[])?;
+    drafted(&world, &run)?;
+    assert!(!run.calls.contains("state=open"), "{}", run.calls);
+    assert!(!run.calls.contains("number=8"), "{}", run.calls);
+    assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
+    assert_eq!(world.lines()?.len(), 8);
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_at_a_park_every_later_draft_would_meet() -> TestResult {
+    let fakes = Fakes {
+        required: r#"echo '{"protected":false}'"#,
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("needs-decision-ends", &fakes, TOML)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let parked = "handwritten-daily-notes#7 parked with needs_decision";
+    assert!(run.stderr.contains(parked), "{}", run.stderr);
+    assert!(!run.calls.contains("number=8"), "{}", run.calls);
+    assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
+    let lines = world.lines()?;
+    assert_eq!(lines.first().map(String::as_str), Some("run_started"));
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("run_ended attempts=1")
+    );
+    assert_eq!(lines.iter().filter(|l| l.starts_with("picked")).count(), 1);
+    Ok(())
+}
+
+/// Checks a bare run ended at issue 7 with `said`, never reading issue 8.
+fn ended_at_seven(world: &World, run: &Run, said: &str) {
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains(said), "{}", run.stderr);
+    assert!(!run.calls.contains("number=8"), "{}", run.calls);
+    assert!(!worktree_of(world, 8).exists(), "{}", run.stderr);
+}
+
+#[test]
+fn loop_ends_the_run_when_a_session_fails_to_start() -> TestResult {
+    let fakes = Fakes {
+        start: "echo 'it broke' >&2; exit 1".to_owned(),
+        ..two_ready(&["7:issue-7"])
+    };
+    let (world, run) = ready_run("session-failed-ends", &fakes, TOML)?;
+    ended_at_seven(&world, &run, "parked with session_failed");
+    let lines = world.lines()?;
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("run_ended attempts=1")
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_a_session_vanishes() -> TestResult {
+    let world = world("no-process-ends", &two_ready(&["7:issue-7"]), TOML)?;
+    transcript(&world)?;
+    for file in ["agents-1.json", "agents-last.json"] {
+        std::fs::write(world.dir.join(file), "[]")?;
+    }
+    let run = run_ready(&world, &[])?;
+    ended_at_seven(&world, &run, "parked with no_process");
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_it_cannot_act_as_the_agent() -> TestResult {
+    let fakes = Fakes {
+        security: "echo 'no such item' >&2; exit 44",
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("agent-ends", &fakes, TOML)?;
+    ended_at_seven(&world, &run, "could not act as the agent");
+    assert!(
+        run.stderr.contains("parked with no_draft"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_github_will_not_open_the_draft() -> TestResult {
+    let fakes = Fakes {
+        pr_create: "echo 'HTTP 502' >&2; exit 1",
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("create-ends", &fakes, TOML)?;
+    ended_at_seven(&world, &run, "could not open the draft");
+    Ok(())
+}
+
+#[test]
+fn loop_goes_on_after_a_builder_left_no_commits() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "case \"$PWD\" in *-7) {NOTE}\n{STARTED};;\n\
+             *) {NOTE}\n{COMMIT} -m 'Add the thing'\n{STARTED};; esac"
+        ),
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("no-commits-goes-on", &fakes, TOML)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let parked = "handwritten-daily-notes#7 parked with no_draft";
+    assert!(run.stderr.contains(parked), "{}", run.stderr);
+    let drafted = "handwritten-daily-notes#8's draft pull request #13 passed CI";
+    assert!(run.stderr.contains(drafted), "{}", run.stderr);
+    assert!(worktree_of(&world, 8).exists(), "{}", run.stderr);
+    Ok(())
+}
+
+#[test]
+fn loop_skips_a_left_over_worktree_quietly_run_after_run() -> TestResult {
+    let world = world(
+        "left-over-quiet",
+        &two_ready(&["8:issue-7", "8:issue-8"]),
+        TOML,
+    )?;
+    transcript(&world)?;
+    checkers_pass_eight(&world)?;
+    git(&world.checkout(), &["branch", "loop/7"])?;
+    let first = run_ready(&world, &[])?;
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let drafted = "handwritten-daily-notes#8's draft pull request #13 passed CI";
+    assert!(first.stderr.contains(drafted), "{}", first.stderr);
+    let second = run_ready(&world, &[])?;
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    for run in [&first, &second] {
+        assert!(
+            run.stderr.contains("left by an earlier attempt at #7"),
+            "{}",
+            run.stderr
+        );
+        assert!(!run.calls.contains("issue comment"), "{}", run.calls);
+        assert!(!world.dir.join("comment").exists(), "{}", run.stderr);
+    }
+    assert!(
+        second.stderr.contains("left by an earlier attempt at #8"),
+        "{}",
+        second.stderr
+    );
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.extend(
+        [
+            "run_ended attempts=1",
+            "run_started",
+            "run_ended attempts=0",
+        ]
+        .map(str::to_owned),
+    );
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_an_issue_cannot_be_read() -> TestResult {
+    let ready = issue(PLAN, "jonyardley", "10:00", "jonyardley");
+    let fakes = Fakes {
+        list: r#"echo '[{"number":8},{"number":7}]'"#,
+        plan: format!(
+            "case \"$*\" in *number=8\\ *) echo 'HTTP 502' >&2; exit 1;; *) {ready};; esac"
+        ),
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("read-fails-ends", &fakes, TOML)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        error_line(&run).contains("could not read the issue's plan text"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("number=7"), "{}", run.calls);
+    assert!(!worktree_of(&world, 7).exists(), "{}", run.stderr);
+    assert_eq!(world.lines()?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A bare run whose record turns read-only while issue 7's CI is read.
+fn record_locked(name: &str, conclusion: &str) -> Result<(World, Run), Box<dyn Error>> {
+    let fakes = Fakes {
+        runs: format!(
+            "chmod a-w \"$D\"/records/*.jsonl\n{}",
+            runs("completed", conclusion)
+        ),
+        ..two_ready(BOTH_DRAFT)
+    };
+    ready_run(name, &fakes, TOML)
+}
+
+#[test]
+fn loop_ends_the_run_when_it_cannot_record_a_pass() -> TestResult {
+    let (world, run) = record_locked("pass-unwritten", "success")?;
+    ended_at_seven(&world, &run, "could not write to the record");
+    let mut want = vec!["run_started".to_owned(), "picked attempt=1".to_owned()];
+    want.extend(stages("1"));
+    want.push(format!("draft attempt=1 sessions=[{}]", all_sessions()));
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_when_it_cannot_record_a_park() -> TestResult {
+    let (world, run) = record_locked("park-unwritten", "failure")?;
+    ended_at_seven(&world, &run, "could not write to the record");
+    assert!(
+        run.stderr.contains("parked with failed_rounds"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_fails_a_run_whose_attempts_all_parked() -> TestResult {
+    let fakes = Fakes {
+        agents: &["issue-12"],
+        ..Fakes::default()
+    };
+    let (world, run) = ready_run("all-parked", &fakes, TOML)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        error_line(&run).contains("the run made 1 attempts and none ended in a draft"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        world.lines()?.last().map(String::as_str),
+        Some("run_ended attempts=1")
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_at_a_signal_between_issues() -> TestResult {
+    let fakes = Fakes {
+        runs: format!("kill -TERM $PPID\n{}", runs("completed", "success")),
+        ..two_ready(BOTH_DRAFT)
+    };
+    let (world, run) = ready_run("signal-between", &fakes, TOML)?;
+    ended_at_seven(&world, &run, "osti loop was stopped between issues");
+    let mut want = vec!["run_started".to_owned()];
+    want.extend(draft_lines("1"));
+    want.push("run_ended attempts=1".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_with_no_ready_issue_writes_nothing() -> TestResult {
+    let fakes = Fakes {
+        list: "echo '[]'",
+        ..Fakes::default()
+    };
+    let (world, run) = ready_run("none-ready", &fakes, TOML)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("no open issue carries the ready-to-build label"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("-F number="), "{}", run.calls);
+    assert_eq!(world.lines()?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A merged pull request node by number, head branch and author, merged
+/// at noon on 28 November.
+fn merged_pr(number: u64, head: &str, by: &str) -> serde_json::Value {
+    serde_json::json!({
+        "number": number,
+        "url": format!("https://github.com/jonyardley/handwritten-daily-notes/pull/{number}"),
+        "headRefName": head,
+        "isCrossRepository": false,
+        "mergedAt": "2026-11-28T12:00:00Z",
+        "author": { "__typename": "User", "login": by },
+    })
+}
+
+/// Reopen events at each of `at`, oldest first, by the owner unless an
+/// entry reads `login@time`.
+fn reopens(at: &[&str]) -> serde_json::Value {
+    let nodes: Vec<serde_json::Value> = at
+        .iter()
+        .map(|at| {
+            let (by, at) = at.split_once('@').unwrap_or(("jonyardley", at));
+            serde_json::json!({ "createdAt": at, "actor": { "login": by } })
+        })
+        .collect();
+    serde_json::json!({ "nodes": nodes })
+}
+
+/// GitHub's answer to the merged loop pull request read: open issue
+/// `open`, labelled ready, in flight and bug and reopened at each of
+/// `reopened`, and `prs` as merged pull requests by number, head branch
+/// and author.
+fn merged_open(open: u64, reopened: &[&str], prs: &[(u64, &str, &str)]) -> String {
+    let nodes: Vec<serde_json::Value> = prs
+        .iter()
+        .map(|(number, head, by)| merged_pr(*number, head, by))
+        .collect();
+    let labels =
+        ["ready-to-build", "in-flight", "bug"].map(|name| serde_json::json!({ "name": name }));
+    printed(&serde_json::json!({ "data": { "repository": {
+        "mergedLoop": { "nodes": nodes },
+        "openIssues": { "nodes": [{
+            "number": open,
+            "labels": { "nodes": labels },
+            "reopened": reopens(reopened),
+        }] },
+    } } }))
+}
+
+/// As [`merged_open`] for issue 18, never reopened.
+fn merged(prs: &[(u64, &str, &str)]) -> String {
+    merged_open(18, &[], prs)
+}
+
+const CLOSE_18: &str = "gh issue close 18 --repo jonyardley/handwritten-daily-notes --comment \
+                        osti closed this issue because its loop pull request \
+                        https://github.com/jonyardley/handwritten-daily-notes/pull/20 merged into main.";
+
+#[test]
+fn loop_closes_an_issue_whose_agent_loop_pull_request_merged() -> TestResult {
+    let (_world, run) = run(
+        "reap",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "ostinato-agent")]),
+            ..Fakes::default()
+        },
+    )?;
+    let calls: Vec<&str> = run.calls.lines().collect();
+    let close = calls
+        .iter()
+        .position(|call| *call == CLOSE_18)
+        .ok_or_else(|| run.calls.clone())?;
+    let edit = "gh issue edit 18 --repo jonyardley/handwritten-daily-notes --remove-label=";
+    assert_eq!(
+        calls[close - 2..close],
+        [format!("{edit}ready-to-build"), format!("{edit}in-flight")],
+        "{}",
+        run.calls
+    );
+    assert!(!run.calls.contains("--remove-label=bug"), "{}", run.calls);
+    assert!(
+        run.stderr
+            .contains("closed #18, whose loop pull request #20 merged"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_closes_an_issue_reopened_before_its_loop_pull_request_merged() -> TestResult {
+    let (_world, run) = run(
+        "reap-reopened-before",
+        &Fakes {
+            reap: merged_open(
+                18,
+                &["2026-11-27T12:00:00Z"],
+                &[(20, "loop/18", "ostinato-agent")],
+            ),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(run.calls.contains(CLOSE_18), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_leaves_open_an_issue_reopened_after_its_loop_pull_request_merged() -> TestResult {
+    let (_world, run) = run(
+        "reap-reopened-after",
+        &Fakes {
+            reap: merged_open(
+                18,
+                &["2026-11-27T12:00:00Z", "2026-11-29T12:00:00Z"],
+                &[(20, "loop/18", "ostinato-agent")],
+            ),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(!run.calls.contains("issue close"), "{}", run.calls);
+    assert!(!run.calls.contains("issue edit 18"), "{}", run.calls);
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ignores_a_merged_loop_branch_from_anyone_but_the_agent() -> TestResult {
+    let (_world, run) = run(
+        "reap-other",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "jonyardley")]),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(!run.calls.contains("issue close"), "{}", run.calls);
+    assert!(!run.calls.contains("issue edit 18"), "{}", run.calls);
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_carries_on_when_closing_a_merged_issue_fails() -> TestResult {
+    let (_world, run) = run(
+        "reap-fails",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "ostinato-agent")]),
+            close: "echo 'HTTP 403: Resource not accessible by integration' >&2; exit 1",
+            ..Fakes::default()
+        },
+    )?;
+    assert!(run.calls.contains(CLOSE_18), "{}", run.calls);
+    assert!(
+        run.stderr
+            .contains("could not close #18, whose loop pull request #20 merged"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.calls.contains("claude --bg"), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_leaves_a_merged_issue_open_when_a_label_will_not_come_off() -> TestResult {
+    let (_world, run) = run(
+        "reap-label-fails",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "ostinato-agent")]),
+            label: "echo 'HTTP 502' >&2; exit 1",
+            ..Fakes::default()
+        },
+    )?;
+    assert!(
+        run.calls
+            .contains("gh issue edit 18 --repo jonyardley/handwritten-daily-notes --remove-label=ready-to-build"),
+        "{}",
+        run.calls
+    );
+    assert!(!run.calls.contains("issue close"), "{}", run.calls);
+    assert!(
+        run.stderr
+            .contains("could not take the ready-to-build label off #18, so it stays open"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ends_without_a_comment_when_it_closed_the_issue_asked_for() -> TestResult {
+    let mut github = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    github["data"]["repository"]["merged"]["nodes"] =
+        serde_json::json!([merged_pr(12, "loop/7", "ostinato-agent")]);
+    let (_world, run) = run(
+        "reap-asked",
+        &Fakes {
+            reap: merged_open(7, &[], &[(12, "loop/7", "ostinato-agent")]),
+            plan: printed(&github),
+            ..Fakes::default()
+        },
+    )?;
+    refused(
+        &run,
+        "#7 is not ready: its loop pull request merged, so osti closed it",
+        "issue comment",
+    );
+    assert!(run.calls.contains("gh issue close 7"), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_refuses_an_open_issue_whose_loop_pull_request_merged() -> TestResult {
+    let mut github = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    github["data"]["repository"]["merged"]["nodes"] =
+        serde_json::json!([merged_pr(12, "loop/7", "ostinato-agent")]);
+    github["data"]["repository"]["issue"]["reopened"] = reopens(&["2026-11-27T12:00:00Z"]);
+    let (_world, run) = run(
+        "merged-not-ready",
+        &Fakes {
+            plan: printed(&github),
+            ..Fakes::default()
+        },
+    )?;
+    refused(
+        &run,
+        "#7 is not ready: its loop pull request #12 already merged, so its work is done",
+        "osti guard",
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_builds_an_issue_reopened_after_its_loop_pull_request_merged() -> TestResult {
+    let mut github = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    github["data"]["repository"]["merged"]["nodes"] = serde_json::json!([
+        merged_pr(12, "loop/7", "ostinato-agent"),
+        merged_pr(13, "loop/7", "jonyardley"),
+    ]);
+    github["data"]["repository"]["issue"]["reopened"] = reopens(&["2026-11-29T12:00:00Z"]);
+    let (_world, run) = run(
+        "merged-reopened",
+        &Fakes {
+            plan: printed(&github),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_refuses_a_loop_pull_request_from_a_bot_named_as_the_agent() -> TestResult {
+    let (_world, run) = run(
+        "reap-bot",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "ostinato-agent")])
+                .replace("\"__typename\":\"User\"", "\"__typename\":\"Bot\""),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(!run.calls.contains("issue close"), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_closes_an_issue_reopened_after_the_merge_by_someone_but_the_owner() -> TestResult {
+    let (_world, run) = run(
+        "reap-reopened-by-other",
+        &Fakes {
+            reap: merged_open(
+                18,
+                &["someone@2026-11-29T12:00:00Z"],
+                &[(20, "loop/18", "ostinato-agent")],
+            ),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(run.calls.contains(CLOSE_18), "{}", run.calls);
+    Ok(())
 }

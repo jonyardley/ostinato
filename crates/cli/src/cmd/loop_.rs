@@ -2,8 +2,11 @@
 //! docs/loop.md is the design. `osti loop --issue N` prepares one issue's
 //! guarded builder session with `ostinato_loop::start`, refusing at the
 //! first step that fails, then runs the session until it finishes or
-//! parks, then opens the draft as the agent and waits for its CI. Bare `osti loop` and `osti loop stop` are not built yet.
+//! parks, then opens the draft as the agent and waits for its CI. Bare
+//! `osti loop` does the same for each open issue with the ready label,
+//! oldest first, inside the run's limits. `osti loop stop` is not built yet.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -13,8 +16,8 @@ use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ostinato_github::{
-    AgentGh, Branches, IssueRef, Pinned, add_label_with, comment_with, commit_checks,
-    create_draft_pr, pr_commits_with, pr_head_with,
+    AgentGh, Branches, IssueRef, Pinned, add_label_with, close_with, comment_with, commit_checks,
+    create_draft_pr, pr_commits_with, pr_head_with, remove_label_with,
 };
 use ostinato_loop::finish::{
     CiResult, Clock, Commit, POLL_ERRORS_TOLERATED, agent_gh, closing_commits, draft_body,
@@ -29,11 +32,12 @@ use ostinato_loop::lines::{
 use ostinato_loop::park::{ParkCode, no_commit_question, no_commit_record};
 use ostinato_loop::price::price_sessions;
 use ostinato_loop::ready::{self, Rules, Tell};
+use ostinato_loop::reap::{self, REAP_QUERY};
 use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId};
 use ostinato_loop::spend::spend_gate;
 use ostinato_loop::start::{
     AgentEnv, BriefInput, DIFF_CAP, HANDOVER_FILE, NO_RUN, QaInput, ReviewerInput, SandboxValue,
-    SessionCommand, Worktree, WorktreeError, agent_env, builder_brief, builder_command,
+    SessionCommand, Worktree, WorktreeError, agent_env, branch_for, builder_brief, builder_command,
     capped_diff, clear_handover, missing_lines, qa_brief, read_handover, reviewer_brief, run_part,
     sandbox_value, unfinished_question,
 };
@@ -81,19 +85,18 @@ const REPO_VARS: [&str; 4] = [
 ];
 
 // One answer, so the text checked is the text briefed.
-const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { totalCount nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } changes: timelineItems(itemTypes: [UNLABELED_EVENT, BLOCKED_BY_REMOVED_EVENT], last: 100) { totalCount nodes { __typename ... on UnlabeledEvent { createdAt actor { login } label { name } } ... on BlockedByRemovedEvent { createdAt actor { login } blockingIssue { number repository { nameWithOwner } } } } } blockedBy(first: 100) { totalCount nodes { number state repository { nameWithOwner } } } comments(last: 100) { nodes { author { login } body } } } } }";
+const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $head: String!, $base: String!) { repository(owner: $owner, name: $name) { merged: pullRequests(headRefName: $head, states: MERGED, baseRefName: $base, first: 100) { nodes { number url headRefName isCrossRepository mergedAt author { __typename login } } } issue(number: $number) { body state createdAt lastEditedAt author { login } title userContentEdits(last: 100) { totalCount nodes { editedAt editor { login } } } labels(first: 100) { totalCount nodes { name } } timelineItems(itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT], last: 100) { totalCount nodes { __typename ... on LabeledEvent { createdAt actor { login } label { name } } ... on RenamedTitleEvent { createdAt actor { login } currentTitle } } } changes: timelineItems(itemTypes: [UNLABELED_EVENT, BLOCKED_BY_REMOVED_EVENT], last: 100) { totalCount nodes { __typename ... on UnlabeledEvent { createdAt actor { login } label { name } } ... on BlockedByRemovedEvent { createdAt actor { login } blockingIssue { number repository { nameWithOwner } } } } } blockedBy(first: 100) { totalCount nodes { number state repository { nameWithOwner } } } comments(last: 100) { nodes { author { login } body } } reopened: timelineItems(itemTypes: [REOPENED_EVENT], last: 100) { nodes { ... on ReopenedEvent { createdAt actor { login } } } } } } }";
 
 /// Runs `osti loop`.
 pub fn run(args: &LoopArgs) -> CmdResult {
     match (&args.action, args.issue) {
         (Some(LoopAction::Stop), _) => Err("osti loop stop is not built yet".into()),
-        (None, Some(issue)) => start(issue),
-        (None, None) => Err("osti loop is not built yet".into()),
+        (None, only) => start(only),
     }
 }
 
-/// Prepares issue `issue`'s session, in the order docs/loop.md gives.
-fn start(issue: u64) -> CmdResult {
+/// Runs issue `only`, or else each ready issue in turn, in the order docs/loop.md gives.
+fn start(only: Option<u64>) -> CmdResult {
     if let Some(name) = REPO_VARS
         .iter()
         .find(|name| std::env::var_os(name).is_some())
@@ -149,52 +152,259 @@ fn start(issue: u64) -> CmdResult {
         )
         .into());
     }
-    let (plan, title) = trusted_plan(&gh, (&security, &agent_program), settings, issue)?;
+    let reads = (gh.as_os_str(), (security.as_path(), &agent_program));
+    let queue = if let Some(issue) = only {
+        reaped(&gh, (&security, &agent_program), settings, issue)?;
+        vec![(
+            issue,
+            Some(trusted_plan(reads, settings, issue).map_err(Unready::said)?),
+        )]
+    } else {
+        reap_merged(&gh, (&security, &agent_program), settings);
+        ready_issues(&gh, settings)?
+            .into_iter()
+            .map(|issue| (issue, None))
+            .collect()
+    };
     let limits = Limits::from_settings(&settings.limits)?;
     let dirs = ClaudeDirs::for_user()?;
 
     let interrupt = Interrupt::install()
         .map_err(|err| format!("could not catch Ctrl-C and kill signals: {err}"))?;
-    let log = Log::open(&settings.project, issue)?;
-    log.begin(&settings.project, &limits)?;
+    let record = RunLog::open(&settings.project)?;
     let _awake = Awake::start();
 
-    let worktree = Worktree::for_issue(&checkout, &settings.project, issue);
-    let park_in = ParkIn {
-        log: &log,
-        settings,
-        security: &security,
-        gh: &agent_program,
-        git: &agent_git,
-        checkout: &checkout,
-        worktree: &worktree,
-    };
-    make(&park_in)?;
-    let sandbox = match guard(&osti, &env, &worktree.path, &settings.labels.ready) {
-        Ok(sandbox) => sandbox,
-        Err(err) => return Err(log.failed(format!("{err}; {}", unmake(&worktree))).into()),
-    };
-
-    let watch = Watch {
-        claude: &claude,
-        worktree: &worktree.path,
-        dirs: &dirs,
-        limits: &limits,
-        started: 0,
-        interrupt: &interrupt,
-        every: poll_every(),
-        note: true,
-    };
-    let checking = Checking {
+    let setup = Setup {
+        gh: &gh,
         osti: &osti,
         env: &env,
-        sandbox: &sandbox,
-        plan: &plan,
-        brief: &project.brief,
-        checks: &settings.commands.checks,
-        qa: project.qa.as_deref(),
+        claude: &claude,
+        security: &security,
+        agent_program: &agent_program,
+        agent_git: &agent_git,
+        checkout: &checkout,
+        project: &project,
+        limits: &limits,
+        dirs: &dirs,
+        interrupt: &interrupt,
     };
-    builder(&park_in, watch, &title, &checking)
+    setup.each(&record, queue, only.is_some())
+}
+
+impl Setup<'_> {
+    /// Builds each issue in `queue` in turn, checking the limits and each
+    /// unchecked issue's plan first, until the queue or a limit ends the
+    /// run. `one` keeps `--issue N`'s exit: the attempt's own.
+    fn each(&self, record: &RunLog, queue: Vec<(u64, Option<Plan>)>, one: bool) -> CmdResult {
+        let (settings, limits) = (&self.project.settings, self.limits);
+        if queue.is_empty() {
+            eprintln!(
+                "osti loop: no open issue carries the {} label",
+                settings.labels.ready
+            );
+        }
+        let reads = (self.gh, (self.security, self.agent_program));
+        let (mut attempts, mut drafts) = (0, 0);
+        let mut last: CmdResult = Ok(ExitCode::SUCCESS);
+        for (issue, plan) in queue {
+            if self.interrupt.raised() {
+                let said = "osti loop was stopped between issues".to_owned();
+                return record.end(attempts, None, Err(said.into()));
+            }
+            if attempts >= limits.issues_per_run {
+                eprintln!(
+                    "osti loop: the run reached its limit of {} issues",
+                    limits.issues_per_run
+                );
+                let result = if one { last } else { drafted(attempts, drafts) };
+                return record.end(attempts, Some(Stop::IssuesCap), result);
+            }
+            let (plan, title) = match plan.map_or_else(|| trusted_plan(reads, settings, issue), Ok)
+            {
+                Ok(plan) => plan,
+                Err(Unready::Refused(why)) => {
+                    eprintln!("osti loop: {why}");
+                    continue;
+                }
+                Err(Unready::Unread(why)) => return record.end(attempts, None, Err(why.into())),
+            };
+            let log = match Log::open(&settings.project, issue, record) {
+                Ok(log) => log,
+                Err(err) => return record.end(attempts, None, Err(err)),
+            };
+            let spend = spend_gate(
+                &read_spend(&record.path, now(), SPEND_WINDOW_HOURS),
+                limits.spend_24h_usd,
+            );
+            if let Err(why) = spend {
+                let said = format!("{why}; no session started");
+                if let Err(err) = record.begin(&settings.project, limits) {
+                    return Err(format!("{said}; {err}").into());
+                }
+                return record.end(attempts, Some(Stop::SpendCap), Err(said.into()));
+            }
+            record.begin(&settings.project, limits)?;
+            let result = self.attempt(&log, &plan, &title, one);
+            attempts += u32::from(log.picked.get());
+            let ends = match log.end.get() {
+                Some(End::Draft) => {
+                    drafts += 1;
+                    None
+                }
+                Some(End::NoAttempt) => None,
+                Some(End::Parked(code)) if !ends_run(code) => None,
+                Some(End::Parked(code) | End::Halted(code)) => Some(Stop::after_park(code)),
+                Some(End::Failed) | None => Some(None),
+            };
+            if let Some(stop) = ends {
+                return record.end(attempts, stop, result);
+            }
+            if !one && let Err(said) = &result {
+                eprintln!("osti loop: {said}");
+            }
+            last = result;
+        }
+        let result = if one { last } else { drafted(attempts, drafts) };
+        record.end(attempts, None, result)
+    }
+}
+
+/// A bare run's exit: a failure when it made attempts and none ended in a draft.
+fn drafted(attempts: u32, drafts: u32) -> CmdResult {
+    if attempts > 0 && drafts == 0 {
+        return Err(format!("the run made {attempts} attempts and none ended in a draft").into());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// An issue's plan text and title.
+type Plan = (String, String);
+
+/// Why an issue's plan was not taken: GitHub could not be read, which
+/// would meet every later issue too, or the ready rules refused it.
+enum Unready {
+    Unread(String),
+    Refused(String),
+}
+
+impl Unready {
+    fn said(self) -> String {
+        match self {
+            Self::Unread(why) | Self::Refused(why) => why,
+        }
+    }
+}
+
+/// Whether a park ends the whole run rather than going on to the next
+/// issue: a limit, a worktree osti could not make, a session that could
+/// not start or vanished, or a decision that every later draft would need
+/// too.
+fn ends_run(code: ParkCode) -> bool {
+    code.stops_run()
+        || matches!(
+            code,
+            ParkCode::NoWorktree
+                | ParkCode::NeedsDecision
+                | ParkCode::SessionFailed
+                | ParkCode::NoProcess
+        )
+}
+
+/// What every attempt in one run shares.
+struct Setup<'a> {
+    gh: &'a OsStr,
+    osti: &'a OsStr,
+    env: &'a AgentEnv,
+    claude: &'a Path,
+    security: &'a Path,
+    agent_program: &'a Pinned,
+    agent_git: &'a Pinned,
+    checkout: &'a Path,
+    project: &'a ostinato_project::Project,
+    limits: &'a Limits,
+    dirs: &'a ClaudeDirs,
+    interrupt: &'a Interrupt,
+}
+
+impl Setup<'_> {
+    /// Builds one ready issue, from its worktree to its draft or park,
+    /// leaving what ended it in `log`.
+    fn attempt(&self, log: &Log, plan: &str, title: &str, one: bool) -> CmdResult {
+        let (settings, issue) = (&self.project.settings, log.issue);
+        let worktree = Worktree::for_issue(self.checkout, &settings.project, issue);
+        let park_in = ParkIn {
+            log,
+            settings,
+            security: self.security,
+            gh: self.agent_program,
+            git: self.agent_git,
+            checkout: self.checkout,
+            worktree: &worktree,
+            one,
+        };
+        make(&park_in)?;
+        let sandbox = match guard(self.osti, self.env, &worktree.path, &settings.labels.ready) {
+            Ok(sandbox) => sandbox,
+            Err(err) => return Err(log.failed(format!("{err}; {}", unmake(&worktree))).into()),
+        };
+
+        let watch = Watch {
+            claude: self.claude,
+            worktree: &worktree.path,
+            dirs: self.dirs,
+            limits: self.limits,
+            started: 0,
+            interrupt: self.interrupt,
+            every: poll_every(),
+            note: true,
+        };
+        let checking = Checking {
+            osti: self.osti,
+            env: self.env,
+            sandbox: &sandbox,
+            plan,
+            brief: &self.project.brief,
+            checks: &settings.commands.checks,
+            qa: self.project.qa.as_deref(),
+        };
+        builder(&park_in, watch, title, &checking)
+    }
+}
+
+/// The open issues carrying the ready label, oldest first and pull
+/// requests left out, as the owner's gh reads them.
+fn ready_issues(gh: &OsStr, settings: &ostinato_project::Settings) -> Result<Vec<u64>, String> {
+    let path = format!("repos/{}/issues", settings.project);
+    let label = format!("labels={}", settings.labels.ready);
+    let read = [
+        "api",
+        "--method=GET",
+        &path,
+        "-f",
+        "state=open",
+        "-f",
+        &label,
+        "-f",
+        "sort=created",
+        "-f",
+        "direction=asc",
+        "-f",
+        "per_page=100",
+    ];
+    let json = answer(gh, &read, "the ready issues")?;
+    let unreadable = |why: &str| format!("could not read the ready issues: {why}");
+    let all: Value = serde_json::from_str(&json).map_err(|err| unreadable(&err.to_string()))?;
+    all.as_array()
+        .ok_or_else(|| unreadable("GitHub's answer is not a list"))?
+        .iter()
+        .filter(|issue| issue.get("pull_request").is_none())
+        .map(|issue| {
+            issue
+                .get("number")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| unreadable("an issue has no number"))
+        })
+        .collect()
 }
 
 /// Makes the worktree and writes `picked`, or says why not: a leftover
@@ -1225,12 +1435,20 @@ impl ParkIn<'_> {
             Ok(agent) => agent,
             Err(err) => {
                 let why = format!("could not act as the agent: {err}");
-                return park(Opened::Not, ParkCode::NoDraft, NOT_OPENED, &why);
+                let parked = park(Opened::Not, ParkCode::NoDraft, NOT_OPENED, &why);
+                log.halt();
+                return parked;
             }
         };
         let head = match self.push_branch(&agent) {
             Ok(head) => head,
-            Err((asked, detail)) => return park(Opened::Not, ParkCode::NoDraft, &asked, &detail),
+            Err((asked, detail, whole_run)) => {
+                let parked = park(Opened::Not, ParkCode::NoDraft, &asked, &detail);
+                if whole_run {
+                    log.halt();
+                }
+                return parked;
+            }
         };
         let branches = Branches {
             base: BASE,
@@ -1246,7 +1464,9 @@ impl ParkIn<'_> {
             Ok(draft) => draft,
             Err(err) => {
                 let why = format!("could not open the draft: {err}");
-                return park(Opened::Unknown, ParkCode::NoDraft, MAY_BE_OPEN, &why);
+                let parked = park(Opened::Unknown, ParkCode::NoDraft, MAY_BE_OPEN, &why);
+                log.halt();
+                return parked;
             }
         };
         let pr = draft.pr.number;
@@ -1352,10 +1572,13 @@ impl ParkIn<'_> {
     /// Checks the builder's local branch past main, pushes its head to
     /// GitHub as the agent and returns it once origin holds it, or says why
     /// not. Nothing is pushed for an empty branch, a commit that would close
-    /// an issue, or a branch GitHub already holds at another commit.
-    fn push_branch(&self, agent: &AgentGh) -> Result<String, (String, String)> {
+    /// an issue, or a branch GitHub already holds at another commit. The
+    /// flag says the failure would meet every later issue too: git or
+    /// GitHub, not the builder's branch.
+    fn push_branch(&self, agent: &AgentGh) -> Result<String, (String, String, bool)> {
         let (checkout, branch) = (self.checkout, &self.worktree.branch);
-        let unreadable = |why: String| (NOT_OPENED.to_owned(), why);
+        let unreadable = |why: String| (NOT_OPENED.to_owned(), why, true);
+        let builders = |why: String| (NOT_OPENED.to_owned(), why, false);
         let git = |args: &[&str], what: &str| checked(git_untrusted(checkout, args), what);
         let shallow =
             git(&["rev-parse", "--is-shallow-repository"], "git rev-parse").map_err(unreadable)?;
@@ -1371,7 +1594,7 @@ impl ParkIn<'_> {
             )
             .map_err(unreadable)
         };
-        let local = sha(&format!("refs/heads/{branch}"))?;
+        let local = sha(&format!("refs/heads/{branch}")).map_err(|(_, why, _)| builders(why))?;
         // The session can write this repo's refs, so main is fetched afresh by full name.
         let base_ref = format!("refs/remotes/origin/{BASE}");
         git(
@@ -1389,14 +1612,14 @@ impl ParkIn<'_> {
         let range = format!("{base}..{local}");
         let log =
             git(&["log", "-z", "--format=%H%x00%B", &range], "git log").map_err(unreadable)?;
-        let commits = commits(&log).map_err(unreadable)?;
+        let commits = commits(&log).map_err(builders)?;
         if commits.is_empty() {
             let asked = format!(
                 "The builder finished with a hand-over note but made no commits on `{branch}`, \
                  so osti opened no draft. Should the loop try again, or does the plan need a \
                  change?"
             );
-            return Err((asked, format!("{range} holds no commits")));
+            return Err((asked, format!("{range} holds no commits"), false));
         }
         let closing = short_shas(&closing_commits(&commits));
         if !closing.is_empty() {
@@ -1405,10 +1628,14 @@ impl ParkIn<'_> {
                  issue reference, which would close that issue on merge, so osti opened no \
                  draft. Should the loop try again, or will you reword them by hand?"
             );
-            return Err((asked, format!("commits {closing} would close an issue")));
+            return Err((
+                asked,
+                format!("commits {closing} would close an issue"),
+                false,
+            ));
         }
         let wanted = format!("refs/heads/{branch}");
-        let on_github = || -> Result<Option<String>, (String, String)> {
+        let on_github = || -> Result<Option<String>, (String, String, bool)> {
             let remote =
                 git(&["ls-remote", "origin", &wanted], "git ls-remote").map_err(unreadable)?;
             Ok(remote
@@ -1428,25 +1655,10 @@ impl ParkIn<'_> {
                 return Err((
                     asked,
                     format!("origin's {branch} is at {found}, not {local}"),
+                    false,
                 ));
             }
-            None => {
-                let url = format!("https://github.com/{}.git", self.settings.project);
-                let objects = objects_of(checkout).map_err(unreadable)?;
-                let failed = match agent.push(self.git, &objects, &url, (&local, branch)) {
-                    Ok(ran) => ran
-                        .failure
-                        .map(|status| format!("git push failed ({status}): {}", ran.stderr.trim())),
-                    Err(err) => Some(format!("could not run git push: {err}")),
-                };
-                if let Some(why) = failed {
-                    let asked = format!(
-                        "osti could not push the builder's last commit to `{branch}` on \
-                         GitHub, so it opened no draft. Should the loop try again?"
-                    );
-                    return Err((asked, why));
-                }
-            }
+            None => self.push(agent, &local)?,
         }
         match on_github()? {
             Some(found) if found == local => Ok(local),
@@ -1455,6 +1667,29 @@ impl ParkIn<'_> {
                 found.as_deref().unwrap_or("nothing")
             ))),
         }
+    }
+
+    /// Pushes `local` to the builder's branch on GitHub as the agent; any
+    /// failure would meet every later issue too.
+    fn push(&self, agent: &AgentGh, local: &str) -> Result<(), (String, String, bool)> {
+        let branch = &self.worktree.branch;
+        let url = format!("https://github.com/{}.git", self.settings.project);
+        let objects =
+            objects_of(self.checkout).map_err(|why| (NOT_OPENED.to_owned(), why, true))?;
+        let failed = match agent.push(self.git, &objects, &url, (local, branch)) {
+            Ok(ran) => ran
+                .failure
+                .map(|status| format!("git push failed ({status}): {}", ran.stderr.trim())),
+            Err(err) => Some(format!("could not run git push: {err}")),
+        };
+        if let Some(why) = failed {
+            let asked = format!(
+                "osti could not push the builder's last commit to `{branch}` on GitHub, so it \
+                 opened no draft. Should the loop try again?"
+            );
+            return Err((asked, why, true));
+        }
+        Ok(())
     }
 
     /// Reads the draft's own commits from GitHub as the agent: the head
@@ -1519,15 +1754,17 @@ impl ParkIn<'_> {
 
     fn passed(&self, built: &Built<'_>, pr: u64) -> CmdResult {
         let log = self.log;
-        log.write(&[
-            attempt_ended(
-                log.stamp(),
-                log.attempt(built.sessions),
-                Outcome::Draft,
-                built.priced,
-            ),
-            run_ended(log.stamp(), 1, None),
-        ])?;
+        let written = log.write(&[attempt_ended(
+            log.stamp(),
+            log.attempt(built.sessions),
+            Outcome::Draft,
+            built.priced,
+        )]);
+        if let Err(err) = written {
+            log.end.set(Some(End::Failed));
+            return Err(err.into());
+        }
+        log.end.set(Some(End::Draft));
         eprintln!(
             "osti loop: {}'s draft pull request #{pr} passed CI; the worktree {} and the branch \
              {} stay for the owner",
@@ -1593,6 +1830,79 @@ impl Clock for Stoppable<'_> {
     }
 }
 
+/// The run's record: one file per project, this run's name in it, and
+/// whether `run_started` is written, which waits for the first issue that
+/// gets as far as the spend limit.
+struct RunLog {
+    path: PathBuf,
+    run: String,
+    started: Cell<bool>,
+}
+
+impl RunLog {
+    fn open(project: &str) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            path: record_path(&records_dir()?, project)?,
+            run: format!("r-{}-{}", now(), std::process::id()),
+            started: Cell::new(false),
+        })
+    }
+
+    fn begin(&self, project: &str, limits: &Limits) -> Result<(), String> {
+        if !self.started.get() {
+            self.write(&[run_started(self.stamp(), project, limits)])?;
+            self.started.set(true);
+        }
+        Ok(())
+    }
+
+    fn stamp(&self) -> Stamp<'_> {
+        Stamp {
+            at: now(),
+            run: &self.run,
+        }
+    }
+
+    fn write(&self, lines: &[Line]) -> Result<(), String> {
+        for line in lines {
+            append(&self.path, line).map_err(|err| {
+                format!(
+                    "could not write to the record {}: {err}",
+                    self.path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Writes `run_ended` once the run has started, and returns `result`
+    /// with any write failure added.
+    fn end(&self, attempts: u32, stop: Option<Stop>, result: CmdResult) -> CmdResult {
+        if !self.started.get() {
+            return result;
+        }
+        let Err(err) = self.write(&[run_ended(self.stamp(), attempts, stop)]) else {
+            return result;
+        };
+        match result {
+            Ok(_) => Err(err.into()),
+            Err(said) => Err(format!("{said}; {err}").into()),
+        }
+    }
+}
+
+/// How an attempt ended, for the run to go on or stop: a draft, a park,
+/// a park whose cause would meet every later issue too, no attempt at all
+/// (a leftover worktree), or a failure or a signal.
+#[derive(Clone, Copy)]
+enum End {
+    Draft,
+    Parked(ParkCode),
+    Halted(ParkCode),
+    NoAttempt,
+    Failed,
+}
+
 struct Log {
     path: PathBuf,
     run: String,
@@ -1600,11 +1910,13 @@ struct Log {
     item: String,
     url: String,
     attempt: u32,
+    picked: Cell<bool>,
+    end: Cell<Option<End>>,
 }
 
 impl Log {
-    fn open(project: &str, issue: u64) -> Result<Self, Box<dyn Error>> {
-        let path = record_path(&records_dir()?, project)?;
+    fn open(project: &str, issue: u64, record: &RunLog) -> Result<Self, Box<dyn Error>> {
+        let path = record.path.clone();
         let name = project.split_once('/').map_or(project, |(_, name)| name);
         let item = format!("{name}#{issue}");
         let attempt = match ostinato_record::read(&path) {
@@ -1631,34 +1943,20 @@ impl Log {
         };
         Ok(Self {
             path,
-            run: format!("r-{}-{}", now(), std::process::id()),
+            run: record.run.clone(),
             issue,
             item,
             url: format!("https://github.com/{project}/issues/{issue}"),
             attempt,
+            picked: Cell::new(false),
+            end: Cell::new(None),
         })
     }
 
-    fn begin(&self, project: &str, limits: &Limits) -> Result<(), Box<dyn Error>> {
-        let spend = spend_gate(
-            &read_spend(&self.path, now(), SPEND_WINDOW_HOURS),
-            limits.spend_24h_usd,
-        );
-        if let Err(why) = spend {
-            let wrote = self
-                .write(&[
-                    run_started(self.stamp(), project, limits),
-                    run_ended(self.stamp(), 0, Some(Stop::SpendCap)),
-                ])
-                .err()
-                .map_or_else(String::new, |err| format!("; {err}"));
-            return Err(format!("{why}; no session started{wrote}").into());
-        }
-        Ok(self.write(&[run_started(self.stamp(), project, limits)])?)
-    }
-
     fn pick(&self) -> Result<(), String> {
-        self.write(&[picked(self.stamp(), self.attempt(&[]))])
+        self.write(&[picked(self.stamp(), self.attempt(&[]))])?;
+        self.picked.set(true);
+        Ok(())
     }
 
     fn stamp(&self) -> Stamp<'_> {
@@ -1689,6 +1987,13 @@ impl Log {
         Ok(())
     }
 
+    /// Marks a park as one whose cause would meet every later issue too.
+    fn halt(&self) {
+        if let Some(End::Parked(code)) = self.end.get() {
+            self.end.set(Some(End::Halted(code)));
+        }
+    }
+
     fn failed(&self, why: String) -> String {
         self.ended(Outcome::Failed, &[], &BTreeMap::new(), why)
     }
@@ -1700,10 +2005,13 @@ impl Log {
         priced: &BTreeMap<String, f64>,
         why: String,
     ) -> String {
-        let lines = [
-            attempt_ended(self.stamp(), self.attempt(sessions), outcome, priced),
-            run_ended(self.stamp(), 1, None),
-        ];
+        self.end.set(Some(End::Failed));
+        let lines = [attempt_ended(
+            self.stamp(),
+            self.attempt(sessions),
+            outcome,
+            priced,
+        )];
         match self.write(&lines) {
             Ok(()) => why,
             Err(err) => format!("{why}; {err}"),
@@ -1719,6 +2027,8 @@ struct ParkIn<'a> {
     git: &'a Pinned,
     checkout: &'a Path,
     worktree: &'a Worktree,
+    /// `--issue N`: a leftover worktree is told on the issue, not skipped quietly.
+    one: bool,
 }
 
 impl ParkIn<'_> {
@@ -1736,8 +2046,8 @@ impl ParkIn<'_> {
         priced: &BTreeMap<String, f64>,
     ) -> String {
         let log = self.log;
-        let (mut lines, stop) =
-            park_lines(log.stamp(), log.attempt(sessions), code, detail, priced);
+        log.end.set(Some(End::Parked(code)));
+        let (mut lines, _) = park_lines(log.stamp(), log.attempt(sessions), code, detail, priced);
         if let Some((_, recorded)) = asked {
             for line in &mut lines {
                 if let Event::Parked { question, .. } = &mut line.event {
@@ -1745,7 +2055,6 @@ impl ParkIn<'_> {
                 }
             }
         }
-        lines.push(run_ended(log.stamp(), 1, stop));
         let asked = asked.map_or_else(|| code.question(None), |(told, _)| told.to_owned());
         let question = format!("{asked}\n\n{}", leftovers(self.worktree, opened));
         let untold = self.tell(Some(&self.settings.labels.needs_owner), &question);
@@ -1757,6 +2066,9 @@ impl ParkIn<'_> {
             }
         }
         let problems = log.write(&lines).err();
+        if problems.is_some() {
+            log.end.set(Some(End::Failed));
+        }
         let mut said = if code == ParkCode::NoWorktree {
             format!("{} parked with {}", log.item, code.as_str())
         } else {
@@ -1797,7 +2109,9 @@ impl ParkIn<'_> {
     }
 
     /// A worktree or branch left by an earlier attempt: no attempt starts,
-    /// so the run ends with none, and the issue says what to remove.
+    /// and under `--issue N` the issue says what to remove. A bare run
+    /// skips it quietly, since an open draft awaiting review leaves one
+    /// and every run would say so again.
     fn left_over(&self, err: &WorktreeError) -> String {
         let log = self.log;
         let comment = format!(
@@ -1805,18 +2119,18 @@ impl ParkIn<'_> {
              did not start. {}",
             leftovers(self.worktree, Opened::Not)
         );
-        let mut said = format!(
+        let said = format!(
             "{err}, left by an earlier attempt at #{}; remove the worktree {} and the branch {} \
              before trying again",
             log.issue,
             self.worktree.path.display(),
             self.worktree.branch
         );
-        let untold = self.tell(None, &comment);
-        if let Err(err) = log.write(&[run_ended(log.stamp(), 0, None)]) {
-            said.push_str("; ");
-            said.push_str(&err);
+        log.end.set(Some(End::NoAttempt));
+        if !self.one {
+            return said;
         }
+        let untold = self.tell(None, &comment);
         not_told(&untold, said)
     }
 
@@ -2107,18 +2421,109 @@ fn agent_as(
     .map_err(|err| err.to_string())
 }
 
-/// The issue's plan text and title, once it is ready by every rule; a
-/// refusal is said once on the issue, as the agent.
-fn trusted_plan(
+/// Closes the issues whose loop pull request merged, and refuses `issue`
+/// if it was one of them, without a comment, as its closing said why.
+fn reaped(
+    gh: &OsStr,
+    agent: (&Path, &Pinned),
+    settings: &ostinato_project::Settings,
+    issue: u64,
+) -> Result<(), String> {
+    if reap_merged(gh, agent, settings).contains(&issue) {
+        return Err(format!(
+            "#{issue} is not ready: its loop pull request merged, so osti closed it"
+        ));
+    }
+    Ok(())
+}
+
+/// Closes, as the agent, each open issue whose loop pull request merged,
+/// once its ready and in-flight labels are off, and gives the issues it
+/// closed. A failure is said and the run carries on: the ready check
+/// refuses such an issue anyway, and the next run tries again.
+fn reap_merged(
     gh: &OsStr,
     (security, agent): (&Path, &Pinned),
     settings: &ostinato_project::Settings,
+) -> Vec<u64> {
+    let mut closed = Vec::new();
+    let Some((owner, name)) = settings.project.split_once('/') else {
+        return closed;
+    };
+    let read = [
+        "api".to_owned(),
+        "graphql".to_owned(),
+        "-f".to_owned(),
+        format!("query={REAP_QUERY}"),
+        "-f".to_owned(),
+        format!("owner={owner}"),
+        "-f".to_owned(),
+        format!("name={name}"),
+        "-f".to_owned(),
+        format!("base={BASE}"),
+    ];
+    let read: Vec<&str> = read.iter().map(String::as_str).collect();
+    let found = answer(gh, &read, "the merged loop pull requests")
+        .and_then(|json| reap::merged(&json, &settings.agent, &settings.owner));
+    let found = match found {
+        Ok(found) if found.is_empty() => return closed,
+        Ok(found) => found,
+        Err(why) => {
+            eprintln!("osti loop: could not look for merged loop pull requests: {why}");
+            return closed;
+        }
+    };
+    let agent = match agent_as(security, agent, settings) {
+        Ok(agent) => agent,
+        Err(why) => {
+            eprintln!(
+                "osti loop: could not close the issues whose loop pull request merged: {why}"
+            );
+            return closed;
+        }
+    };
+    let labels = [
+        settings.labels.ready.as_str(),
+        settings.labels.in_flight.as_str(),
+    ];
+    'issues: for merged in &found {
+        let at = IssueRef::new(&settings.project, merged.issue);
+        for label in merged.carried(&labels) {
+            if let Err(err) = remove_label_with(&agent, &at, label) {
+                eprintln!(
+                    "osti loop: could not take the {label} label off #{}, so it stays open: {err}",
+                    merged.issue
+                );
+                continue 'issues;
+            }
+        }
+        if let Err(err) = close_with(&agent, &at, &merged.comment()) {
+            eprintln!(
+                "osti loop: could not close #{}, whose loop pull request #{} merged: {err}",
+                merged.issue, merged.pr
+            );
+            continue;
+        }
+        eprintln!(
+            "osti loop: closed #{}, whose loop pull request #{} merged",
+            merged.issue, merged.pr
+        );
+        closed.push(merged.issue);
+    }
+    closed
+}
+
+/// The issue's plan text and title, once it is ready by every rule; a
+/// refusal is said once on the issue, as the agent.
+fn trusted_plan(
+    (gh, (security, agent)): (&OsStr, (&Path, &Pinned)),
+    settings: &ostinato_project::Settings,
     issue: u64,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), Unready> {
     let (owner, name) = settings
         .project
         .split_once('/')
-        .ok_or_else(|| format!("{:?} is not owner/repo", settings.project))?;
+        .ok_or_else(|| Unready::Unread(format!("{:?} is not owner/repo", settings.project)))?;
     let read = [
         "api".to_owned(),
         "graphql".to_owned(),
@@ -2130,16 +2535,23 @@ fn trusted_plan(
         format!("name={name}"),
         "-F".to_owned(),
         format!("number={issue}"),
+        "-f".to_owned(),
+        format!("head={}", branch_for(issue)),
+        "-f".to_owned(),
+        format!("base={BASE}"),
     ];
     let read: Vec<&str> = read.iter().map(String::as_str).collect();
-    let json = answer(gh, &read, "the issue's plan text")?;
-    let (plan, title, facts) =
-        issue_facts(&json).map_err(|why| format!("could not read the issue's plan text: {why}"))?;
+    let unread = |why| Unready::Unread(format!("could not read the issue's plan text: {why}"));
+    let json = answer(gh, &read, "the issue's plan text").map_err(Unready::Unread)?;
+    let (plan, title, facts) = issue_facts(&json).map_err(unread)?;
     if plan.is_empty() {
-        return Err("GitHub gave nothing for the issue's plan text".into());
+        return Err(Unready::Refused(
+            "GitHub gave nothing for the issue's plan text".into(),
+        ));
     }
-    let extra = ready::extra(&json, &settings.project)
-        .map_err(|why| format!("could not read the issue's plan text: {why}"))?;
+    let mut extra = ready::extra(&json, &settings.project).map_err(unread)?;
+    extra.merged =
+        reap::merged_for(&json, &settings.agent, &settings.owner, issue).map_err(unread)?;
     let rules = Rules::of(settings);
     let failed = ready::check(&facts, &plan, &extra, &rules);
     if !failed.is_empty() {
@@ -2157,7 +2569,7 @@ fn trusted_plan(
                     |()| "; osti said so on the issue".to_owned(),
                 ),
         };
-        return Err(format!("{said}{told}"));
+        return Err(Unready::Refused(format!("{said}{told}")));
     }
     Ok((plan, title))
 }
