@@ -119,24 +119,50 @@ One build at a time. For each issue:
    new commit parks with `no_draft`. The reviewer and QA run again on the
    new commit, each in a fresh clone. If either still finds something
    after the second fix round, the issue parks with `failed_rounds` and
-   one question. CI fix rounds are not built yet: CI failing on the draft
-   parks with `failed_rounds` at once (step 10).
+   one question. CI failing on the draft (step 10) also starts a fix
+   round, from the same two: the reviewer's, QA's and CI's findings all
+   spend from one count per attempt. osti reads the failed checks as the
+   agent, at most 10, each with its details link, title, summary and up
+   to 20 annotations, and says how many it left out; a read that fails
+   gives the fix session a plain "CI failed" finding and never parks.
+   The fix brief puts this output in its own section, headed as
+   untrusted material produced by running the branch's code, each
+   check's text stripped of terminal escapes, cut to its last 32 KB and
+   fenced. The reviewer and QA then run again on the fix commit, with
+   every check above. Before each reviewer starts, a branch whose change
+   from the builder's first commit to the commit about to be checked
+   touches anything under `.github/`, in any case, parks with
+   `needs_decision`, so a fix cannot make CI pass by changing the checks.
+   osti pushes only that checked commit, so the check covers exactly
+   what reaches GitHub, the first push and every fix.
 9. **Retro.** Its own fresh session, after the reviewer and QA and before
    the draft, sorts the lessons by kind, in the same pull request or their
    own.
 10. **Draft.** osti checks the builder's branch past main: no commits, or
     a commit whose message would close an issue, parks it with `no_draft`
-    and pushes nothing. Then osti pushes the branch's head itself, as the
-    agent (see Identity and the sandbox), unless GitHub already holds the
-    branch at that commit; a branch GitHub holds at another commit parks
-    it with `no_draft` and is never overwritten. osti opens a draft pull
-    request as the agent, with the
+    and pushes nothing. Then osti pushes, itself, as the agent (see
+    Identity and the sandbox), exactly the commit the reviewer and QA
+    checked, unless GitHub already holds the branch at that commit. A
+    local branch no longer at that commit, or a branch GitHub holds at
+    another commit, parks it with `no_draft`. osti never overwrites a
+    branch: the only branch it moves is one it pushed itself, by a
+    fast-forward to an exact checked commit after a CI fix round. osti
+    opens a draft pull request as the agent, with the
     builder's hand-over note, and osti, never a session, waits for CI to be
     green on its last commit. osti reads the draft's checks every 60
     seconds for up to 60 minutes. Past that limit, or when osti cannot
-    read CI, the issue parks with `waiting`. CI failing parks it with
-    `failed_rounds`, and a main with no required checks parks it with
-    `needs_decision`. Debug builds read `OSTINATO_LOOP_CI_POLL_SECS`
+    read CI, the issue parks with `waiting`. CI failing with a fix round
+    left starts one (step 8). Before pushing the fix, osti checks the
+    local branch is at the checked commit, GitHub's branch is still at
+    the commit osti pushed, and the commits between are plain
+    descendants of it, with no merge, that close no issue. It then
+    pushes exactly that commit and reads the branch back from GitHub.
+    GitHub may lag after a push, so osti reads the draft's commits a few
+    times, 5 seconds apart, before a wrong head parks it with
+    `needs_decision`. Then CI is waited on again on the new head. CI
+    failing with no round left parks with `failed_rounds`, and a main
+    with no required checks parks it with `needs_decision`. A park after
+    the draft opened leaves the draft open. Debug builds read `OSTINATO_LOOP_CI_POLL_SECS`
     (at least 1 second) and `OSTINATO_LOOP_CI_LIMIT_SECS` in place of
     those figures; release builds ignore both.
 11. **Merge.** Today nothing merges: the owner merges every pull request
@@ -466,8 +492,8 @@ The old loop's codes:
 | Working with no process behind it | `no_process` |
 | A turn that ended with no draft and no park note, a builder that ended with no hand-over note, a reviewer or QA verdict osti cannot read, or a session that changed the builder's last commit or left work uncommitted | `no_draft` |
 | The worktree could not be made | `no_worktree` |
-| A question, or a plan choice the owner has not made; also a main with no required checks | `needs_decision` |
-| Findings from the reviewer or QA after the second fix round; until CI fix rounds exist, CI failing once | `failed_rounds` |
+| A question, or a plan choice the owner has not made; also a main with no required checks, or a change to `.github/` | `needs_decision` |
+| Findings from the reviewer or QA, or CI failing, after the second fix round | `failed_rounds` |
 
 `waiting` and `session_failed` are not yet in docs/record-format.md's list;
 lane 3a (#64) adds them there. The old loop also parked with `silence`,
@@ -534,10 +560,20 @@ Starting a session, has both commands and this rule.
 Start here before designing anything that keeps one session's work from
 steering another, or from steering osti. Treat every session, builder or
 checker, as able to write all of the following. What it leaves reaches
-another session or osti only by four routes, each checked: a commit,
+another session or osti only by five routes, each checked: a commit,
 the hand-over note, which feeds the reviewer and QA briefs, a checker's
-last message, which feeds a fix round's brief fenced and capped, and the
-outbox in `.ostinato/`, which osti drains into the record (docs/guards.md).
+last message, which feeds a fix round's brief fenced and capped, CI's
+output, and the outbox in `.ostinato/`, which osti drains into the
+record (docs/guards.md).
+
+CI's output is text the builder's code wrote: CI runs the branch, so a
+check's summary or annotations can say anything that code chose, and
+osti puts it into the next fix session's brief. It is contained by the
+fence, the caps (10 checks, 20 annotations each, 32 KB per check), the
+heading that calls it untrusted material and never instructions, the
+sandbox the fix session runs in, and the next round's checks, which run
+the reviewer and QA on the fix and park a change to a Claude file or to
+`.github/`. The plan's file list is only an instruction.
 
 The findings route relays text the builder controls too: the reviewer
 reads the builder's diff and hand-over note, so its findings can carry

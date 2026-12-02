@@ -2600,6 +2600,29 @@ fn loop_issue_parks_a_ci_round_whose_branch_moved_after_the_checks() -> TestResu
 }
 
 #[test]
+fn loop_issue_pushes_nothing_when_the_branch_moved_before_the_first_push() -> TestResult {
+    let d = std::env::temp_dir().join(format!(
+        "osti-loop-test-{}-first-push-moved",
+        std::process::id()
+    ));
+    let d = d.display();
+    let moves = format!(
+        "case \"$*\" in *ls-remote*) if [ ! -f '{d}/moved' ]; then touch '{d}/moved'; \
+         \"$REAL\" -C '{d}/checkout' update-ref refs/heads/loop/7 refs/heads/main; fi;; esac"
+    );
+    let world = bare_origin_with("first-push-moved", &Fakes::default(), &moves)?;
+    let run = run_in(&world, &[])?;
+    assert!(world.dir.join("moved").exists(), "{}", run.stderr);
+    no_draft(
+        &world,
+        &run,
+        "`loop/7` moved after the reviewer and QA checked it",
+    )?;
+    assert_eq!(origin_head(&world)?, None);
+    Ok(())
+}
+
+#[test]
 fn loop_issue_pushes_no_ci_fix_that_would_close_an_issue() -> TestResult {
     let fakes = Fakes {
         runs: first_fails(),
@@ -2631,6 +2654,33 @@ fn loop_issue_parks_a_fix_that_changes_the_ci_workflows() -> TestResult {
     assert!(comment.contains("under .github"), "{comment}");
     assert!(
         comment.contains("The draft pull request #12 is left open"),
+        "{comment}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_builder_commit_that_changes_the_ci_workflows() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\nmkdir -p .github && echo x > .github/ci.yml && git add .github\n\
+             {COMMIT} -m 'Add the thing'\n{STARTED}"
+        ),
+        ..Fakes::default()
+    };
+    let (world, run) = run("builder-workflows", &fakes)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(!run.calls.contains("claude --bg reviewer"), "{}", run.calls);
+    assert!(!run.calls.contains("gh pr create"), "{}", run.calls);
+    let staged = [("built", SESSION)];
+    let parked = [
+        "parked attempt=1 reason=needs_decision",
+        "attempt_ended attempt=1 outcome=parked",
+    ];
+    assert_eq!(world.lines()?, rounds_then(&staged, &parked));
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        comment.starts_with("The builder's commits change a file under .github"),
         "{comment}"
     );
     Ok(())

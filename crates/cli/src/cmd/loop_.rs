@@ -757,13 +757,13 @@ fn not_fixed(source: Option<FindingSource>) -> String {
     )
 }
 
-/// The question for fix round `round`'s commits that change the checks CI runs.
-fn workflows_question(round: u32) -> String {
+/// The question for commits by `by` that change the checks CI runs.
+fn workflows_question(by: Builder) -> String {
     format!(
-        "The commits from the fix session in round {round} change a file under .github, where \
-         the checks CI runs live, so a fix could pass CI by changing the checks. osti ran no \
-         reviewer and opened no draft. An issue that changes them needs a human build: should \
-         someone take this by hand?"
+        "{} change a file under .github, where the checks CI runs live, so the change could \
+         pass CI by changing the checks. osti started no reviewer and opened no draft. An issue \
+         that changes them needs a human build: should someone take this by hand?",
+        by.commits()
     )
 }
 
@@ -1119,22 +1119,7 @@ impl ParkIn<'_> {
             return Err(said);
         }
         log.stage("fixed", &ran.own);
-        let now = sha_of(&worktree.path, &branch).ok();
-        if let Some(now) = now.as_deref().filter(|now| *now != head) {
-            let (sessions, priced) = (&spent.sessions, &spent.priced);
-            return match touches_workflows(&worktree.path, &head, now) {
-                Ok(false) => Ok(note),
-                Ok(true) => {
-                    let why = format!("the fix session in round {round} changed .github");
-                    let asked = workflows_question(round);
-                    let asked = Some((asked.as_str(), asked.as_str()));
-                    let code = ParkCode::NeedsDecision;
-                    Err(self.park(code, Opened::Not, asked, Some(&why), sessions, priced))
-                }
-                Err(why) => Err(refuse(NOT_CHECKED, &why, spent)),
-            };
-        }
-        if now.as_deref() == Some(head.as_str()) {
+        if sha_of(&worktree.path, &branch).ok().as_deref() == Some(head.as_str()) {
             let why = "the fix session made no new commit";
             let opened = if uncommitted(&worktree.path, &head) {
                 Opened::NotUncommitted
@@ -1227,22 +1212,7 @@ impl ParkIn<'_> {
             let asked = changed_question(&by.name(), change.what());
             return Err(refuse(&asked, change.opened(), change.what(), spent));
         }
-        match claude_in_diff(&worktree.path, base, &head) {
-            Ok(false) => {}
-            Ok(true) => {
-                let why = format!("{} change a file Claude Code loads", by.commits());
-                let asked = human_build(by);
-                return Err(self.park(
-                    ParkCode::NeedsDecision,
-                    Opened::Not,
-                    Some((asked.as_str(), asked.as_str())),
-                    Some(&why),
-                    &spent.sessions,
-                    &spent.priced,
-                ));
-            }
-            Err(why) => return Err(refuse(NOT_CHECKED, Opened::Not, &why, spent)),
-        }
+        self.human_change((base, &head), by, spent)?;
         let diff = diff_of(&worktree.path, base, &head)
             .map_err(|why| refuse(NOT_CHECKED, Opened::Not, &why, spent))?;
         let (diff, was_cut) = capped_diff(&diff, diff_cap());
@@ -1296,6 +1266,37 @@ impl ParkIn<'_> {
             }
         }
         Ok((head, None))
+    }
+
+    /// Parks with `needs_decision` when the change from `base` to `head`,
+    /// exactly what osti would push, touches a file Claude Code loads or
+    /// anything under `.github/`, either of which needs a human build.
+    fn human_change(
+        &self,
+        (base, head): (&str, &str),
+        by: Builder,
+        spent: &Spent,
+    ) -> Result<(), String> {
+        let dir = &self.worktree.path;
+        let (why, asked) = match (
+            claude_in_diff(dir, base, head),
+            touches_workflows(dir, base, head),
+        ) {
+            (Ok(false), Ok(false)) => return Ok(()),
+            (Ok(true), _) => ("a file Claude Code loads", human_build(by)),
+            (_, Ok(true)) => (".github", workflows_question(by)),
+            (Err(why), _) | (_, Err(why)) => {
+                let asked = Some((NOT_CHECKED, NOT_CHECKED));
+                let (sessions, priced) = (&spent.sessions, &spent.priced);
+                let code = ParkCode::NoDraft;
+                return Err(self.park(code, Opened::Not, asked, Some(&why), sessions, priced));
+            }
+        };
+        let why = format!("{} change {why}", by.commits());
+        let asked = Some((asked.as_str(), asked.as_str()));
+        let (sessions, priced) = (&spent.sessions, &spent.priced);
+        let code = ParkCode::NeedsDecision;
+        Err(self.park(code, Opened::Not, asked, Some(&why), sessions, priced))
     }
 
     /// Fills `copy`, an empty folder, with a clone of the builder's
