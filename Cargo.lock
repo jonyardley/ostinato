@@ -309,7 +309,6 @@ dependencies = [
 name = "ostinato-repo-tools"
 version = "0.1.0"
 dependencies = [
- "ostinato-guard",
  "serde_json",
 ]
 

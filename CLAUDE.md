@@ -70,8 +70,9 @@ review and lane size". Local to Ostinato:
 
 - `just pre-review` runs before review starts. It is an alias of
   `just check`, which already holds every fast check and repo rule.
-- The merge lock is GitHub branch protection on main. The command hook below
-  is a convenience, as docs/plan.md already says of the guard.
+- Main's branch protection lets the owner's admin account through, so for
+  an interactive session the command hook below is the only merge lock.
+  Loops run gh as the agent account under `osti guard`.
 - A pull request opens as a draft with "## Look at" saying what to check by
   hand, and "## Review" records who reviewed, what they found and what
   happened to each finding.
@@ -81,12 +82,14 @@ review and lane size". Local to Ostinato:
   justfile's install-hooks recipe, .claude/settings.json (its hooks, and any
   setting there that turns them off) and CI's PR description job,
   .github/workflows/pr-body.yml.
-- The hook in .claude/settings.json, on Bash and Monitor commands, and CI's
-  PR description job refuse `gh pr ready` while "Look at" or "Review" is
-  empty or a placeholder. In a command that mentions gh and ready or merge,
-  the hook also refuses anything that hides what runs, such as `$(...)`,
-  backticks, subshells, `bash -c` or `eval`. Pass long text by file
-  (`git commit -F`, `--body-file`). Detail: docs/repo-hooks.md.
+- The hook in .claude/settings.json, on Bash and Monitor commands, refuses
+  `gh pr merge` outright, in any repo. It and CI's PR description job
+  refuse `gh pr ready` while "Look at" or "Review" is empty or a
+  placeholder. In a command that mentions ready or merge, the hook also
+  refuses anything that hides what runs: `$(...)`, backticks and a command
+  named by a variable. Pass long text by file (`git commit -F`,
+  `--body-file`), and never write gh, pr and merge together in a command,
+  even in a message. Detail: docs/repo-hooks.md.
 - Loop mode: a session started by `osti loop` stops at the draft, which
   osti opens, never marks ready, and edits only the files its plan's
   "Files" section names; its hand-over note names any of them that the

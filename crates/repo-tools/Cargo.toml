@@ -8,7 +8,6 @@ repository.workspace = true
 description = "The repo's own safety checks: the PR description check, the gh pr ready hook and the lint escape check"
 
 [dependencies]
-ostinato-guard.workspace = true
 serde_json.workspace = true
 
 [lints]

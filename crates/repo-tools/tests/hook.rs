@@ -36,15 +36,6 @@ fn scratch(name: &str) -> Result<PathBuf, Box<dyn Error>> {
 /// global and system config ignored, so a run from inside a git hook, or
 /// under a global `core.hooksPath`, reads the temp repos, not this one.
 fn feed(command: &mut Command, stdin: &str) -> Result<Output, Box<dyn Error>> {
-    feed_with_gh_repo(command, stdin, None)
-}
-
-/// [`feed`], with `GH_REPO` set to `gh_repo` when one is given.
-fn feed_with_gh_repo(
-    command: &mut Command,
-    stdin: &str,
-    gh_repo: Option<&str>,
-) -> Result<Output, Box<dyn Error>> {
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
             command.env_remove(name);
@@ -54,9 +45,6 @@ fn feed_with_gh_repo(
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GH_REPO");
-    if let Some(gh_repo) = gh_repo {
-        command.env("GH_REPO", gh_repo);
-    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -124,59 +112,8 @@ fn a_bad_subcommand_for_the_hook_still_refuses() -> TestResult {
     Ok(())
 }
 
-/// A git repo in `dir`, with `url` as origin when given.
-fn repo(dir: &Path, url: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
-    let path = dir.join("r");
-    std::fs::create_dir_all(&path)?;
-    let init = feed(Command::new("git").arg("init").arg("-q").arg(&path), "")?;
-    if !init.status.success() {
-        return Err("git init failed".into());
-    }
-    if let Some(url) = url {
-        let add = feed(
-            Command::new("git")
-                .arg("-C")
-                .arg(&path)
-                .args(["remote", "add", "origin", url]),
-            "",
-        )?;
-        if !add.status.success() {
-            return Err("git remote add failed".into());
-        }
-    }
-    Ok(path)
-}
-
-#[test]
-fn remotes_are_read_from_real_repos() -> TestResult {
-    let dir = scratch("remotes")?;
-    let intrada = repo(
-        &dir.join("a"),
-        Some("git@github.com:jonyardley/intrada.git"),
-    )?;
-    // Another repo's pull request: no description is fetched, so it passes.
-    let out = hook(&bash("gh pr ready 5", &intrada))?;
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    // No remote, or no repo at all: the hook cannot tell, so it refuses.
-    let bare = repo(&dir.join("b"), None)?;
-    assert_eq!(hook(&bash("gh pr ready 5", &bare))?.status.code(), Some(2));
-    let missing = dir.join("missing");
-    assert_eq!(
-        hook(&bash("gh pr ready 5", &missing))?.status.code(),
-        Some(2)
-    );
-    std::fs::remove_dir_all(&dir)?;
-    Ok(())
-}
-
-/// Runs the hook on `stdin` with `bin` first on the path and `GH_REPO`
-/// set to `gh_repo` when one is given.
-fn hook_with(stdin: &str, bin: &Path, gh_repo: Option<&str>) -> Result<Output, Box<dyn Error>> {
+/// Runs the hook on `stdin` with `bin` first on the path.
+fn hook_with(stdin: &str, bin: &Path) -> Result<Output, Box<dyn Error>> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs = vec![bin.to_path_buf()];
     dirs.extend(std::env::split_paths(&path));
@@ -184,38 +121,44 @@ fn hook_with(stdin: &str, bin: &Path, gh_repo: Option<&str>) -> Result<Output, B
     command
         .arg("ready-hook")
         .env("PATH", std::env::join_paths(dirs)?);
-    feed_with_gh_repo(&mut command, stdin, gh_repo)
+    feed(&mut command, stdin)
 }
 
 #[test]
-fn gh_repo_in_the_hooks_environment_is_read() -> TestResult {
-    let dir = scratch("gh-repo")?;
-    let intrada = repo(
-        &dir.join("a"),
-        Some("git@github.com:jonyardley/intrada.git"),
-    )?;
-    // A stand in gh that hands over a description with no Review section.
+fn a_stand_in_gh_is_asked_for_the_description() -> TestResult {
+    let dir = scratch("stand-in-gh")?;
     let bin = dir.join("bin");
-    script(
-        &bin.join("gh"),
-        "printf '## Look at\\n\\nThe help text.\\n'",
-    )?;
-    let event = bash("gh pr ready 5", &intrada);
-    // In Intrada's folder with no GH_REPO, the call is not Ostinato's.
-    assert_eq!(hook_with(&event, &bin, None)?.status.code(), Some(0));
-    // GH_REPO naming Ostinato makes it Ostinato's, so the description is
-    // read, and refused for its empty Review section.
-    let out = hook_with(&event, &bin, Some("jonyardley/ostinato"))?;
+    let calls = dir.join("calls");
+    let ready = bash("gh pr ready 5", &dir);
+    let gh = |body: &str| {
+        script(
+            &bin.join("gh"),
+            &format!("echo \"$@\" >> '{}'\n{body}", calls.display()),
+        )
+    };
+    // A description with an empty Review section is refused.
+    gh("printf '## Look at\\n\\nThe help text.\\n'")?;
+    let out = hook_with(&ready, &bin)?;
     assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8(out.stderr)?;
-    assert!(stderr.contains("## Review"), "{stderr}");
-    // GH_REPO naming another repo leaves the folder to decide.
+    assert!(String::from_utf8(out.stderr)?.contains("## Review"));
     assert_eq!(
-        hook_with(&event, &bin, Some("jonyardley/intrada"))?
-            .status
-            .code(),
-        Some(0)
+        std::fs::read_to_string(&calls)?,
+        "pr view 5 --json body --jq .body\n"
     );
+    // A filled one passes.
+    gh("printf '## Look at\\n\\nThe help text.\\n\\n## Review\\n\\nNo findings.\\n'")?;
+    let out = hook_with(&ready, &bin)?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // A gh that fails is refused, with what it said.
+    gh("echo 'HTTP 502' >&2; exit 1")?;
+    let out = hook_with(&ready, &bin)?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8(out.stderr)?.contains("HTTP 502"));
+    // A merge is refused without gh being run at all.
+    std::fs::remove_file(&calls)?;
+    let out = hook_with(&bash("gh pr merge 5", &dir), &bin)?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!calls.exists());
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -733,7 +676,8 @@ fn pr_body_reads_the_ci_event() -> TestResult {
 #[test]
 fn check_lints_reads_paths_beyond_ascii() -> TestResult {
     let dir = scratch("lints")?;
-    let root = repo(&dir, None)?;
+    let root = dir.join("r");
+    git(&dir, &["init", "-q", "r"])?;
     // git quotes such paths unless asked for -z, which the check once
     // missed, so a lint escape in one went unseen.
     let escape = format!("#[{}(dead_code)]\nfn f() {{}}\n", "allow");
