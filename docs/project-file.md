@@ -105,8 +105,12 @@ gh attestation verify "osti-$target.tar.gz" --repo jonyardley/ostinato \
   --cert-identity "https://github.com/jonyardley/ostinato/.github/workflows/release.yml@refs/tags/$version" \
   --deny-self-hosted-runners
 tar -xzf "osti-$target.tar.gz" osti
+mkdir -p ~/.local/bin
 install -m 755 osti ~/.local/bin/osti
 ```
+
+On Linux, set `target=x86_64-unknown-linux-gnu`. `~/.local/bin` must be on
+your PATH.
 
 The archive's `.sha256` file only catches a broken download; the
 attestation is the check that the program is ours.
@@ -119,10 +123,11 @@ cargo install --locked --git https://github.com/jonyardley/ostinato --tag vX.Y.Z
 ```
 
 A known limit: the agent account has write access, so it can delete a
-release or race the release workflow with one of its own, which spoils
-that version number for good, since a version number cannot be reused. It cannot get a
-swapped program accepted, because the attestation check refuses anything
-the release workflow did not build from the tag.
+release or race the release workflow with one of its own. That spoils the
+version number for good, since it cannot be reused. It cannot get a
+swapped program accepted: only the owner can create tags, and the
+attestation check refuses anything release.yml did not build from the
+tag.
 
 ## Starting
 

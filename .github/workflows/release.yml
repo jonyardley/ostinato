@@ -18,7 +18,36 @@ concurrency:
 # Actions are pinned to commit SHAs, since a tag can be moved under us. No
 # job uses a cache, so a tag build never restores files another ref wrote.
 jobs:
+  # Before anything is built or attested, so a tag on a branch commit gets
+  # no attestation either.
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag is on main and matches the version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$TAG is not on main"
+            exit 1
+          fi
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p;}' Cargo.toml)
+          if [ -z "$version" ] || [ "$TAG" != "v$version" ]; then
+            echo "::error::$TAG does not match the workspace version, $version"
+            exit 1
+          fi
+
   build:
+    needs: tag
     strategy:
       matrix:
         include:
@@ -72,9 +101,9 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # Runs gh and git only, never cargo or anything else from the repo.
+  # Runs gh only, on the downloaded archives, and never checks out the repo.
   publish:
-    needs: build
+    needs: [tag, build]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -85,23 +114,6 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check the tag is on main and matches the version
-        run: |
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::$TAG is not on main"
-            exit 1
-          fi
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p;}' Cargo.toml)
-          if [ -z "$version" ] || [ "$TAG" != "v$version" ]; then
-            echo "::error::$TAG does not match the workspace version, $version"
-            exit 1
-          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: osti-*
@@ -116,25 +128,35 @@ jobs:
           test -n "$MAC" && test -n "$LINUX"
           printf '%s  %s\n' "$MAC" osti-aarch64-apple-darwin.tar.gz \
             "$LINUX" osti-x86_64-unknown-linux-gnu.tar.gz | sha256sum -c -
-          test "$(ls | wc -l)" -eq 4
+          test "$(find . -type f | wc -l)" -eq 4
       - name: Publish
         run: |
           expected=$(cd dist && sha256sum -- * | awk '{print $2 " sha256:" $1}' | sort)
+          # A digest can be missing for a moment after upload.
           check() {
-            got=$(gh api "$1" --jq '.assets[] | .name + " " + .digest' | sort)
-            if [ "$got" != "$expected" ]; then
-              echo "::error::Release assets differ from the build"
-              exit 1
-            fi
+            for _ in 1 2 3 4 5 6; do
+              got=$(gh api "$1" --jq '.assets[] | .name + " " + (.digest // "")' | sort)
+              if [ "$got" = "$expected" ]; then return 0; fi
+              sleep 5
+            done
+            echo "::error::Release assets differ from the build"
+            return 1
           }
           existing=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == $ENV.TAG) | .id')
           if [ -n "$existing" ]; then
             echo "::error::A release for $TAG already exists"
             exit 1
           fi
+          # Delete the draft on failure, so a rerun is not refused by it.
+          cleanup() {
+            draft=$(gh release view "$TAG" --json isDraft,databaseId --jq 'select(.isDraft) | .databaseId' || true)
+            if [ -n "$draft" ]; then gh api -X DELETE "repos/$GH_REPO/releases/$draft" || true; fi
+          }
+          trap cleanup EXIT
           gh release create "$TAG" dist/* --draft --verify-tag --title "$TAG" \
             --notes "Check an archive with gh attestation verify before use; docs/project-file.md, Pinning, has the command."
           id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
           check "repos/$GH_REPO/releases/$id"
           gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false > /dev/null
+          trap - EXIT
           check "repos/$GH_REPO/releases/tags/$TAG"
