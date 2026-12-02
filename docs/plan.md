@@ -98,7 +98,7 @@ merged, so their areas now belong to the foundation.
 | Path | Owner | Holds |
 | --- | --- | --- |
 | Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github (.github/CODEOWNERS included), .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, ostinato/, docs/plan.md, docs/repo-hooks.md | Foundation | Workspace, rules, checks, hooks, the loop's project folder |
-| crates/repo-tools | Foundation | The repo's own safety checks, in Rust: the PR description check, the `gh pr ready` hook and the lint escape check. Never ships to loops, so it is a crate of its own rather than osti subcommands. Its ready hook reads commands with the guard crate's shell reader, so the two cannot drift |
+| crates/repo-tools | Foundation | The repo's own safety checks, in Rust: the PR description check, the `gh pr ready` hook and the lint escape check. Never ships to loops, so it is a crate of its own rather than osti subcommands. Its ready hook reads commands as plain text and uses nothing from the guard crate. |
 | crates/cli/src/main.rs, crates/cli/src/cmd/mod.rs, crates/cli/Cargo.toml, crates/cli/tests/entry.rs | Foundation | Argument parsing and the list of commands, and their tests; lanes never edit them |
 | docs/loop.md, docs/project-file.md, docs/decisions.md | Foundation | The loop's design, the project's interface and the decisions |
 | crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | Foundation; #160 changes them | The record format, reading and writing lines, checking a record, the issue note |

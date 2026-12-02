@@ -26,32 +26,39 @@ that stops a merge.
   pull request leaves draft. The hook reads the description with `gh pr
   view` in the command's folder, with the same pull request and `-R`. It
   refuses a ready that names no pull request number or URL, one whose
-  command changes folder or sets `GH_REPO` and does not name the repo,
+  command changes folder (`cd`, `pushd`, `popd`, `chdir`, `env -C`) or
+  sets `GH_REPO` and does not name the repo,
   and one whose description gh cannot fetch within 20 seconds. `gh pr
   ready --undo` always passes.
 - A GitHub API call, through gh, curl or anything else, that marks a pull
   request ready or merges one: the GraphQL mutations
   markPullRequestReadyForReview, mergePullRequest,
   enablePullRequestAutoMerge and enqueuePullRequest, `pulls/N/merge`, and
-  `pulls/N` with `draft=`. In a command that mentions ready or merge, also
-  `gh api graphql` reading its query from a file, and a `gh api` call with
-  a variable or substitution in it.
+  `pulls/N` with `draft=`. Also `gh api graphql` reading its query from a
+  file, always, and in a command that mentions ready or merge, a `gh api`
+  call with a variable or substitution in it.
 - A pr subcommand or gh command the shell computes, such as `gh pr $x` or
   `gh pr {mer,}ge`, and gh or `gh pr` run with no command the hook can
   see, as under `xargs` or `find -exec`.
+- zsh's `=gh` counts as gh, and `hash -p` in a command that mentions gh is
+  refused, since it gives gh another name.
 - In a command that mentions ready or merge (or uses `$'...'` or
   `$"..."`), anything that could name a command the hook cannot see:
-  - a variable, backtick or pattern where a command's name goes;
+  - a variable, backtick or pattern where a command's name goes, past
+    any redirects and `time`'s options;
   - a variable or backtick in what a wrapper runs, such as `bash -c`,
     `env`, `xargs`, `timeout` or `find -exec`;
   - `eval`, `$'...'` and `$"..."`;
-  - setting a gh alias;
+  - setting a gh alias, or the word `alias` anywhere;
   - beside gh, `$(...)`, backticks, process substitution and a git alias
     (`alias.`).
 
 The hook reads the command as text, not with a shell parser: quotes and
 backslashes are dropped and case is ignored, so `g"h" pr mer\ge` reads as
-gh. It finds gh's command and subcommand the way gh does, so a flag before
+gh. It also reads the text with every `$name`, `${...}` and brace taken
+out, so pieces the shell joins, as in `mer${z}ge`, still count as a
+mention of ready or merge and as an API path. It finds gh's command and
+subcommand the way gh does, so a flag before
 the subcommand takes the next word as its value. It reads Monitor commands
 as it reads Bash ones. It refuses a mention of gh, pr and merge together
 even in a message or comment, so pass long text by file (`git commit -F`,
@@ -130,7 +137,9 @@ even in a message or comment, so pass long text by file (`git commit -F`,
   script file, a just recipe, a gh alias or git alias set up earlier, or a
   gh extension, nor a copy or link of gh under another name.
 - String building piped into a shell, such as `base64 -d | sh` or
-  `printf 'g%sh' ... | sh`, is not caught.
+  `printf 'g%sh' ... | sh`, is not caught, nor other shell expansion
+  beyond variables and braces, such as `${x:-mer}ge` reading its default
+  or arithmetic building a word.
 - curl, or any HTTP client, given a token saved earlier can call the API
   with nothing the hook recognises, beyond the paths and mutation names
   above.

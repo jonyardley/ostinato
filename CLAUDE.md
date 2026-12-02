@@ -70,8 +70,9 @@ review and lane size". Local to Ostinato:
 
 - `just pre-review` runs before review starts. It is an alias of
   `just check`, which already holds every fast check and repo rule.
-- The merge lock is GitHub branch protection on main. The command hook below
-  is a convenience, as docs/plan.md already says of the guard.
+- Main's branch protection lets the owner's admin account through, so for
+  an interactive session the command hook below is the only merge lock.
+  Loops run gh as the agent account under `osti guard`.
 - A pull request opens as a draft with "## Look at" saying what to check by
   hand, and "## Review" records who reviewed, what they found and what
   happened to each finding.

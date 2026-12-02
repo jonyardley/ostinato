@@ -83,7 +83,7 @@ const WRAPPERS: &[&str] = &[
 ];
 
 /// Words that move a command to another folder.
-const MOVES: &[&str] = &["cd", "pushd", "popd"];
+const MOVES: &[&str] = &["cd", "pushd", "popd", "chdir"];
 
 /// Variables that change which repo gh or git reads.
 const REPO_VARS: &[&str] = &["gh_repo", "gh_host", "git_dir", "git_work_tree"];
@@ -178,6 +178,99 @@ fn is_assignment(text: &str) -> bool {
 
 fn is_computed(word: &str) -> bool {
     word.contains(COMPUTED)
+}
+
+/// The text with every `$name`, `${...}`, `{` and `}` removed, so pieces
+/// the shell joins, as in `mer${z}ge`, read as one word.
+fn join_expansions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '}' => {}
+            '$' => match chars.peek().copied() {
+                Some('{') => {
+                    let mut depth = 0_u32;
+                    for c in chars.by_ref() {
+                        if c == '{' {
+                            depth += 1;
+                        } else if c == '}' {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(n) if n.is_ascii_alphabetic() || n == '_' => {
+                    while chars
+                        .peek()
+                        .is_some_and(|n| n.is_ascii_alphanumeric() || *n == '_')
+                    {
+                        chars.next();
+                    }
+                }
+                Some(n) if n.is_ascii_digit() || "@*#?$!-".contains(n) => {
+                    chars.next();
+                }
+                _ => out.push('$'),
+            },
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The word in each segment where the command's name goes, past reserved
+/// words, assignments, redirects and `time`'s options.
+fn heads(text: &str) -> Vec<String> {
+    let text = text
+        .replace(">&", ">")
+        .replace("<&", "<")
+        .replace("&>", ">");
+    let mut out = Vec::new();
+    for seg in text.split(SEGMENT_ENDS) {
+        let mut skip_next = false;
+        let mut after_time = false;
+        for token in seg.split_whitespace() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if after_time && token.starts_with('-') {
+                continue;
+            }
+            after_time = token == "time";
+            if RESERVED.contains(&token) || is_assignment(token) {
+                continue;
+            }
+            if let Some(at) = token.find(['<', '>']) {
+                let name = token.get(..at).unwrap_or_default();
+                if name.chars().all(|c| c.is_ascii_digit()) {
+                    skip_next = token.ends_with(['<', '>']);
+                    continue;
+                }
+                out.push(name.to_owned());
+            } else {
+                out.push(token.to_owned());
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// `env -C DIR` or `env --chdir=DIR` in a segment: env runs in another
+/// folder.
+fn env_moves(seg: &[&str]) -> bool {
+    seg.iter()
+        .position(|w| w.rsplit('/').next() == Some("env"))
+        .is_some_and(|at| {
+            seg.iter().skip(at + 1).any(|w| {
+                w.starts_with("--chdir")
+                    || (w.starts_with('-') && !w.starts_with("--") && w.contains('c'))
+            })
+        })
 }
 
 /// The command as the hook reads it: backslash newlines joined, lower
@@ -366,7 +459,7 @@ fn is_pull_path(token: &str) -> bool {
 
 /// Refuses an API call, through gh or anything else, that marks a pull
 /// request ready or merges one.
-fn check_api(text: &str, words: &[&str], strict: bool) -> Result<(), Refusal> {
+fn check_api(text: &str, words: &[&str]) -> Result<(), Refusal> {
     if let Some(name) = MUTATIONS.iter().find(|m| text.contains(**m)) {
         return refuse(format!(
             "the command calls the GitHub API's {name}, which marks a pull request ready or \
@@ -384,8 +477,7 @@ fn check_api(text: &str, words: &[&str], strict: bool) -> Result<(), Refusal> {
              the description check. Use `gh pr ready` instead.",
         );
     }
-    if strict
-        && words.contains(&"graphql")
+    if words.contains(&"graphql")
         && words
             .iter()
             .any(|w| *w == "--input" || w.starts_with("--input=") || assigns(w, "query=@"))
@@ -400,7 +492,7 @@ fn check_api(text: &str, words: &[&str], strict: bool) -> Result<(), Refusal> {
 
 /// In a command that mentions ready or merge, refuses what could name a
 /// command the hook cannot see.
-fn check_hiding(raw: &str, segs: &[Vec<&str>]) -> Result<(), Refusal> {
+fn check_hiding(raw: &str, text: &str, segs: &[Vec<&str>]) -> Result<(), Refusal> {
     let hidden = |what: &str| {
         refuse(format!(
             "the command mentions ready or merge and uses {what}, so the hook cannot tell \
@@ -411,15 +503,18 @@ fn check_hiding(raw: &str, segs: &[Vec<&str>]) -> Result<(), Refusal> {
     if raw.contains("$'") || raw.contains("$\"") {
         return hidden("`$'...'` or `$\"...\"` quoting");
     }
+    if let Some(head) = heads(text)
+        .into_iter()
+        .find(|h| is_computed(h) && !matches!(h.as_str(), "[" | "[["))
+    {
+        return hidden(&format!("`{head}` as a command's name"));
+    }
     for seg in segs {
         if seg.contains(&"eval") {
             return hidden("eval");
         }
-        let head = seg
-            .iter()
-            .find(|w| !RESERVED.contains(*w) && !is_assignment(w));
-        if let Some(head) = head.filter(|h| is_computed(h) && !matches!(**h, "[" | "[[")) {
-            return hidden(&format!("`{head}` as a command's name"));
+        if seg.contains(&"alias") {
+            return hidden("a shell alias");
         }
         let wrapper = seg.iter().position(|w| {
             let base = w.rsplit('/').next().unwrap_or(w);
@@ -442,27 +537,43 @@ fn check_hiding(raw: &str, segs: &[Vec<&str>]) -> Result<(), Refusal> {
 /// A [`Refusal`] saying why the command is refused.
 pub fn check(command: &str) -> Result<Vec<ReadyCall>, Refusal> {
     let text = normalise(command);
-    let gh = mentions_gh(&text);
-    let strict = text.contains("ready")
-        || text.contains("merge")
+    let joined = join_expansions(&text);
+    let gh = mentions_gh(&text) || mentions_gh(&joined);
+    let strict = [&text, &joined]
+        .iter()
+        .any(|t| t.contains("ready") || t.contains("merge"))
         || command.contains("$'")
         || command.contains("$\"");
     let segs = segments(&text);
     let words: Vec<&str> = segs.iter().flatten().copied().collect();
-    let moved =
-        words.iter().any(|w| MOVES.contains(w)) || REPO_VARS.iter().any(|v| text.contains(v));
+    let moved = words.iter().any(|w| MOVES.contains(w))
+        || segs.iter().any(|seg| env_moves(seg))
+        || REPO_VARS.iter().any(|v| text.contains(v));
+    if gh
+        && segs
+            .iter()
+            .any(|seg| seg.contains(&"hash") && seg.contains(&"-p"))
+    {
+        return refuse(
+            "the command mentions gh and gives a command another name with `hash -p`, so the \
+             hook cannot tell what runs. Run gh by its own name.",
+        );
+    }
     let mut readies = Vec::new();
     for seg in &segs {
         for (at, word) in seg.iter().enumerate() {
-            if *word == "gh" || word.ends_with("/gh") {
+            if *word == "gh" || *word == "=gh" || word.ends_with("/gh") {
                 let args = seg.get(at + 1..).unwrap_or_default();
                 check_gh(args, strict, moved, &mut readies)?;
             }
         }
     }
-    check_api(&text, &words, strict)?;
+    check_api(&text, &words)?;
+    let joined_segs = segments(&joined);
+    let joined_words: Vec<&str> = joined_segs.iter().flatten().copied().collect();
+    check_api(&joined, &joined_words)?;
     if strict {
-        check_hiding(command, &segs)?;
+        check_hiding(command, &text, &segs)?;
     }
     if gh
         && strict
@@ -658,6 +769,14 @@ mod tests {
         ("git status; echo ready", Pass),
         ("gh pr merg 5", Pass),
         ("github merge high", Pass),
+        ("cargo test 2>&1 | tail -n 5; echo merged", Pass),
+        (
+            "echo $HOME > out.txt && gh pr view 5 --json mergeable",
+            Pass,
+        ),
+        ("time -p cargo build; echo ready", Pass),
+        ("gh api graphql -f query='{ viewer { login } }'", Pass),
+        ("gh api repos/o/r/pulls/$n/comments --jq .[].body", Pass),
         // gh pr ready: checked, with the PR and repo it names.
         ("gh pr ready 5", Ready("5", None)),
         ("gh pr ready 5 -R A/B", Ready("5", Some("a/b"))),
@@ -675,6 +794,9 @@ mod tests {
         ("cd ../x && gh pr ready 5", Refuse),
         ("GH_REPO=a/b gh pr ready 5", Refuse),
         ("GIT_DIR=../x/.git gh pr ready 5", Refuse),
+        ("chdir ../x && gh pr ready 5", Refuse),
+        ("env -C ../x gh pr ready 5", Refuse),
+        ("env --chdir=../x gh pr ready 5", Refuse),
         // a: gh pr merge, plain or behind a wrapper, in any repo.
         ("gh pr merge 5", Refuse),
         ("gh pr merge --admin 5", Refuse),
@@ -719,6 +841,28 @@ mod tests {
         ("f() { gh pr \"$1\" 5; }; f merge", Refuse),
         ("eval x; echo ready", Refuse),
         ("cat <(gh pr view 5) # ready", Refuse),
+        // Pieces joined by an expansion.
+        ("g${z}h pr mer${z}ge 5", Refuse),
+        ("$g pr rea${z}dy 5", Refuse),
+        ("gh api -X PUT repos/o/r/pulls/5/mer${z}ge", Refuse),
+        (
+            "curl -X PUT https://api.github.com/repos/o/r/pulls/5/mer${z}ge",
+            Refuse,
+        ),
+        (
+            "gh api graphql -f query='mutation { mergePull${z}Request }'",
+            Refuse,
+        ),
+        // A computed name after a redirect or time's options.
+        (">o $g pr merge 5", Refuse),
+        ("2>/dev/null $g pr merge 5", Refuse),
+        ("2> e $g pr merge 5", Refuse),
+        ("2>&1 $g pr merge 5", Refuse),
+        ("time -p $g pr merge 5", Refuse),
+        // gh under another name.
+        ("=gh pr merge 5", Refuse),
+        ("hash -p /opt/homebrew/bin/gh x; x pr merge 5", Refuse),
+        ("alias x=gh; x pr merge 5", Refuse),
         // c: the API.
         (
             "gh api graphql -f query='mutation { markPullRequestReadyForReview(input: {}) { clientMutationId } }'",
@@ -740,6 +884,8 @@ mod tests {
         ("gh api -X PATCH repos/o/r/pulls/5 -F draft=false", Refuse),
         ("gh api graphql -F query=@q.graphql # merge", Refuse),
         ("gh api graphql --input q.json # ready", Refuse),
+        ("gh api graphql -F query=@q.graphql", Refuse),
+        ("gh api graphql --input q.json", Refuse),
         ("gh api graphql -f query=\"mutation { mergeP$x }\"", Refuse),
         (
             "curl -X PUT https://api.github.com/repos/o/r/pulls/5/merge",
