@@ -318,9 +318,9 @@ just pre-review      # the same, before a pull request's review
 just install         # puts osti on your PATH
 ```
 
-Work is split into lanes, and each lane edits only the files it owns.
-[CLAUDE.md](CLAUDE.md) has the ownership map and the rules, and
-[docs/plan.md](docs/plan.md) has the lanes.
+Work is split into lanes, and each lane edits only the files its issue or
+plan names. [docs/plan.md](docs/plan.md) has the lanes and the map of who
+owns which files, and [CLAUDE.md](CLAUDE.md) has the rules.
 
 Where the docs live:
 
