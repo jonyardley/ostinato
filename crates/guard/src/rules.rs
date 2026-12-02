@@ -1663,9 +1663,14 @@ impl Walk<'_> {
 /// could build such a command from its input; and a wrapper that sets a
 /// session variable for the command it runs (`env OSTINATO_GUARD_OSTI=...
 /// osti ...`). The hook is the guard; a session that rewrote it would
-/// choose its own. Wrappers (`timeout 60 osti guard install`) are read
-/// through by the walk, so the command they run comes here too.
+/// choose its own. `osti answer` is refused on the same routes, since it
+/// gives a parked issue back to the queue. Wrappers (`timeout 60 osti
+/// guard install`) are read through by the walk, so the command they run
+/// comes here too.
 fn repoints_hook(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
+    if let Some(reason) = answers_parked(name, args, raw_lower) {
+        return Some(reason);
+    }
     if is_wrapper(name)
         && let Some(var) = args
             .iter()
@@ -1798,6 +1803,98 @@ fn runs_guard_launch(given: &[Word]) -> bool {
         .and_then(|at| given.get(..at))
         .is_some_and(|before| before.iter().any(|w| w.dynamic));
     guard_then || computed_then
+}
+
+// osti answer. If it gains an alias, the alias belongs here too.
+const ANSWER: &str = "answer";
+
+fn is_answer(w: &Word) -> bool {
+    !w.dynamic && w.text == ANSWER
+}
+
+fn answer_reason(how: &str) -> String {
+    format!(
+        "{how} gives a parked issue back to the queue. That is the owner's \
+         call, not a session's, which could requeue its own work. Leave \
+         `osti answer` to the owner."
+    )
+}
+
+fn answers_parked(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
+    if is_wrapper(name)
+        && args
+            .iter()
+            .enumerate()
+            .any(|(at, w)| w.dynamic && names_answer(args.get(at + 1..).unwrap_or_default()))
+    {
+        return Some(answer_reason("a computed command running answer"));
+    }
+    // Fails closed: the input, a placeholder or a flag the guard does not
+    // know could make the command osti answer.
+    if matches!(name, "xargs" | "parallel") && has_word(raw_lower, ANSWER) {
+        return Some(answer_reason(&format!(
+            "{name} builds a command from its input, which the guard cannot \
+             see, and this line names answer, so it could run osti answer, \
+             which"
+        )));
+    }
+    if name == "cargo"
+        && let Some(after_run) = osti_args(name, args)
+    {
+        return cargo_runs_answer(after_run).then(|| answer_reason("cargo running answer"));
+    }
+    if name.ends_with("osti") {
+        return runs_answer(args).then(|| answer_reason(&format!("{name} running answer")));
+    }
+    if TEXT_ONLY.contains(&name) {
+        return None;
+    }
+    match args {
+        [first, second, ..] if first.dynamic && first.active() && is_answer(second) => {
+            Some(answer_reason(&format!(
+                "{name} given a computed word before answer (it could be osti \
+                 under another name)"
+            )))
+        }
+        _ => None,
+    }
+}
+
+// osti takes no flags of its own, so its first other word is the subcommand.
+fn runs_answer(given: &[Word]) -> bool {
+    let first = given
+        .iter()
+        .find(|w| w.dynamic || !w.text.starts_with('-'))
+        .is_some_and(|w| w.dynamic || is_answer(w));
+    first || names_answer(given)
+}
+
+fn names_answer(given: &[Word]) -> bool {
+    let first = given
+        .iter()
+        .find(|w| !w.text.starts_with('-'))
+        .is_some_and(is_answer);
+    let computed_then = given
+        .iter()
+        .position(is_answer)
+        .and_then(|at| given.get(..at))
+        .is_some_and(|before| before.iter().any(|w| w.dynamic));
+    first || computed_then
+}
+
+// Cargo's flags are not parsed, since grouped short flags (`-qp x`) hide
+// which word is the program's first argument: any literal or computed
+// `answer` after `run` counts, except the value of `--bin` or `--example`.
+fn cargo_runs_answer(after_run: &[Word]) -> bool {
+    after_run.iter().enumerate().any(|(at, w)| {
+        let names_target = at
+            .checked_sub(1)
+            .and_then(|before| after_run.get(before))
+            .is_some_and(|flag| {
+                !flag.dynamic && matches!(flag.text.as_str(), "--bin" | "--example")
+            });
+        w.dynamic || (is_answer(w) && !names_target)
+    })
 }
 
 fn repoint_reason(how: &str) -> String {

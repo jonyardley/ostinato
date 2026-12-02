@@ -988,6 +988,166 @@ pub fn commit_checks_with(
     sha: &str,
     draft: bool,
 ) -> Result<Checks, GithubError> {
+    match read_checks(runner, repo, base, sha)? {
+        None => Ok(Checks::NoRequiredChecks),
+        Some((required, runs, statuses)) => judge(&required, &runs, &statuses, draft),
+    }
+}
+
+/// Whether a failed check is a check run or a commit status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CheckKind {
+    Run,
+    Status,
+}
+
+/// The most failed checks [`failed_checks_with`] returns.
+pub const MAX_FAILED_CHECKS: usize = 10;
+/// The most annotations kept for one failed check run.
+pub const MAX_ANNOTATIONS: usize = 20;
+/// The most bytes kept of a title, summary or annotation message, the
+/// cut marker included.
+pub const MAX_TEXT_BYTES: usize = 4096;
+/// Stands in for the start of a summary or message cut to its end.
+pub const CUT_BEFORE: &str = "[earlier text cut] ";
+/// Stands in for the end of a title or path cut to its start.
+pub const CUT_AFTER: &str = " [rest cut]";
+
+/// A check that failed on a commit, with what GitHub holds on why. Every
+/// text in it was written by the check, so by the code it ran, and is cut
+/// to [`MAX_TEXT_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FailedCheck {
+    pub name: String,
+    pub kind: CheckKind,
+    /// A check run's details URL, or a status's target URL.
+    pub details_url: Option<String>,
+    /// A check run's output title, keeping its start.
+    pub title: Option<String>,
+    /// A check run's output summary, or a status's description, keeping
+    /// its end.
+    pub summary: Option<String>,
+    /// A check run's annotations as `path:line: message`, at most
+    /// [`MAX_ANNOTATIONS`], empty when they could not be read.
+    pub annotations: Vec<String>,
+    /// How many annotations read were past [`MAX_ANNOTATIONS`] and dropped.
+    pub annotations_left_out: usize,
+}
+
+/// The failed checks on a commit, at most [`MAX_FAILED_CHECKS`], and how
+/// many more there were.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FailedChecks {
+    pub checks: Vec<FailedCheck>,
+    pub left_out: usize,
+}
+
+/// The checks on commit `sha` that made [`commit_checks_with`] say
+/// [`Checks::Fail`]: every failed run or status, and each required check
+/// that was only neutral or skipped, judged as there, each listed once.
+/// Empty when it would not say fail. Only the first [`MAX_FAILED_CHECKS`]
+/// are returned, and only their annotations read, best effort; the rest
+/// are counted.
+///
+/// # Errors
+///
+/// As [`commit_checks_with`]; an annotations read that fails is not one.
+pub fn failed_checks_with(
+    runner: &impl Runner,
+    repo: &str,
+    base: &str,
+    sha: &str,
+    draft: bool,
+) -> Result<FailedChecks, GithubError> {
+    let Some((required, runs, statuses)) = read_checks(runner, repo, base, sha)? else {
+        return Ok(FailedChecks::default());
+    };
+    let runs: Value = serde_json::from_str(&runs).map_err(|_| unreadable("check runs"))?;
+    let statuses: Value =
+        serde_json::from_str(&statuses).map_err(|_| unreadable("commit statuses"))?;
+    let reports = reports(&runs, &statuses)?;
+    let failed = failed_reports(&required, &reports, draft);
+    let left_out = failed.len().saturating_sub(MAX_FAILED_CHECKS);
+    let checks = failed
+        .into_iter()
+        .take(MAX_FAILED_CHECKS)
+        .map(|report| {
+            let (annotations, annotations_left_out) = report
+                .id
+                .map_or_else(|| (Vec::new(), 0), |id| annotations(runner, repo, id));
+            FailedCheck {
+                name: report.name.to_owned(),
+                kind: report.kind,
+                details_url: report.details_url.map(str::to_owned),
+                title: report.title.map(head),
+                summary: report.summary.map(tail),
+                annotations,
+                annotations_left_out,
+            }
+        })
+        .collect();
+    Ok(FailedChecks { checks, left_out })
+}
+
+/// A run's first [`MAX_ANNOTATIONS`] annotations, and how many of those
+/// read were past the cap, dropped and counted.
+fn annotations(runner: &impl Runner, repo: &str, id: u64) -> (Vec<String>, usize) {
+    let path = format!("repos/{repo}/check-runs/{id}/annotations?per_page=50");
+    let Ok(printed) = run_for_output(runner, "gh api", &["api", "--method=GET", &path], "") else {
+        return (Vec::new(), 0);
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&printed) else {
+        return (Vec::new(), 0);
+    };
+    let all: Vec<String> = items
+        .iter()
+        .filter_map(|item| {
+            let message = item.get("message").and_then(Value::as_str)?;
+            let path = item.get("path").and_then(Value::as_str).unwrap_or("?");
+            let line = item.get("start_line").and_then(Value::as_u64).unwrap_or(0);
+            Some(format!("{}:{line}: {}", head(path), tail(message)))
+        })
+        .collect();
+    let left_out = all.len().saturating_sub(MAX_ANNOTATIONS);
+    (all.into_iter().take(MAX_ANNOTATIONS).collect(), left_out)
+}
+
+/// `text` cut to [`MAX_TEXT_BYTES`] on a char boundary, keeping its start.
+fn head(text: &str) -> String {
+    if text.len() <= MAX_TEXT_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_TEXT_BYTES - CUT_AFTER.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{CUT_AFTER}", text.get(..end).unwrap_or_default())
+}
+
+/// `text` cut to [`MAX_TEXT_BYTES`] on a char boundary, keeping its end,
+/// where a failure usually says what went wrong.
+fn tail(text: &str) -> String {
+    if text.len() <= MAX_TEXT_BYTES {
+        return text.to_owned();
+    }
+    let mut start = text.len() - (MAX_TEXT_BYTES - CUT_BEFORE.len());
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{CUT_BEFORE}{}", text.get(start..).unwrap_or_default())
+}
+
+/// The required checks and the commit's check runs and statuses as
+/// printed, or none when no checks are required.
+fn read_checks(
+    runner: &impl Runner,
+    repo: &str,
+    base: &str,
+    sha: &str,
+) -> Result<Option<(Required, String, String)>, GithubError> {
     IssueRef::new(repo, 1).check()?;
     check_branch(base)?;
     if !base
@@ -1015,13 +1175,13 @@ pub fn commit_checks_with(
         &mut required,
     )?;
     if required.is_empty() {
-        return Ok(Checks::NoRequiredChecks);
+        return Ok(None);
     }
     let runs = format!("repos/{repo}/commits/{sha}/check-runs?per_page=100");
     let runs = run_for_output(runner, "gh api", &["api", "--method=GET", &runs], "")?;
     let statuses = format!("repos/{repo}/commits/{sha}/status?per_page=100");
     let statuses = run_for_output(runner, "gh api", &["api", "--method=GET", &statuses], "")?;
-    judge(&required, &runs, &statuses, draft)
+    Ok(Some((required, runs, statuses)))
 }
 
 /// Each required check: its name, and the app it is pinned to, if any. A
@@ -1146,11 +1306,16 @@ enum Seen {
 }
 
 /// One check run or commit status: its name, the app that posted it (a
-/// commit status has none), and what it says.
+/// commit status has none), what it says, and what it says about why.
 struct Report<'a> {
     name: &'a str,
     app: Option<u64>,
     seen: Seen,
+    kind: CheckKind,
+    id: Option<u64>,
+    details_url: Option<&'a str>,
+    title: Option<&'a str>,
+    summary: Option<&'a str>,
 }
 
 fn one_page<'a>(answer: &'a Value, list: &str, what: &str) -> Result<&'a Vec<Value>, GithubError> {
@@ -1171,23 +1336,11 @@ fn one_page<'a>(answer: &'a Value, list: &str, what: &str) -> Result<&'a Vec<Val
     Ok(items)
 }
 
-/// Every check run and status on the commit, judged against the required
-/// checks. Any failure is a fail, required or not. Each required check
-/// then needs a success, from a check run by its pinned app when it has
-/// one, so a same-named run or status from elsewhere never counts; one
-/// only skipped or neutral is a fail. On a `draft`, one only skipped is
-/// set aside instead, and the rest need at least one success.
-fn judge(
-    required: &Required,
-    runs: &str,
-    statuses: &str,
-    draft: bool,
-) -> Result<Checks, GithubError> {
-    let runs: Value = serde_json::from_str(runs).map_err(|_| unreadable("check runs"))?;
-    let statuses: Value =
-        serde_json::from_str(statuses).map_err(|_| unreadable("commit statuses"))?;
+/// Every check run and commit status on the commit, from one page each.
+fn reports<'a>(runs: &'a Value, statuses: &'a Value) -> Result<Vec<Report<'a>>, GithubError> {
+    let text = |item: &'a Value, at: &str| item.pointer(at).and_then(Value::as_str);
     let mut reports: Vec<Report<'_>> = Vec::new();
-    for run in one_page(&runs, "check_runs", "check runs")? {
+    for run in one_page(runs, "check_runs", "check runs")? {
         let name = run
             .get("name")
             .and_then(Value::as_str)
@@ -1204,9 +1357,18 @@ fn judge(
             _ => Seen::Pending,
         };
         let app = run.pointer("/app/id").and_then(Value::as_u64);
-        reports.push(Report { name, app, seen });
+        reports.push(Report {
+            name,
+            app,
+            seen,
+            kind: CheckKind::Run,
+            id: run.get("id").and_then(Value::as_u64),
+            details_url: text(run, "/details_url"),
+            title: text(run, "/output/title"),
+            summary: text(run, "/output/summary"),
+        });
     }
-    for status in one_page(&statuses, "statuses", "commit statuses")? {
+    for status in one_page(statuses, "statuses", "commit statuses")? {
         let name = status
             .get("context")
             .and_then(Value::as_str)
@@ -1220,17 +1382,39 @@ fn judge(
             name,
             app: None,
             seen,
+            kind: CheckKind::Status,
+            id: None,
+            details_url: text(status, "/target_url"),
+            title: None,
+            summary: text(status, "/description"),
         });
     }
+    Ok(reports)
+}
+
+/// Every check run and status on the commit, judged against the required
+/// checks. Any failure is a fail, required or not. Each required check
+/// then needs a success, from a check run by its pinned app when it has
+/// one, so a same-named run or status from elsewhere never counts; one
+/// only skipped or neutral is a fail. On a `draft`, one only skipped is
+/// set aside instead, and the rest need at least one success.
+fn judge(
+    required: &Required,
+    runs: &str,
+    statuses: &str,
+    draft: bool,
+) -> Result<Checks, GithubError> {
+    let runs: Value = serde_json::from_str(runs).map_err(|_| unreadable("check runs"))?;
+    let statuses: Value =
+        serde_json::from_str(statuses).map_err(|_| unreadable("commit statuses"))?;
+    let reports = reports(&runs, &statuses)?;
     if reports.iter().any(|report| report.seen == Seen::Failed) {
         return Ok(Checks::Fail);
     }
     let mut pending = false;
     let mut passed = false;
     for (name, app) in required {
-        let results: Vec<Seen> = reports
-            .iter()
-            .filter(|report| report.name == name && (app.is_none() || report.app == *app))
+        let results: Vec<Seen> = matching(&reports, name, *app)
             .map(|report| report.seen)
             .collect();
         if results.is_empty() || results.contains(&Seen::Pending) {
@@ -1248,6 +1432,61 @@ fn judge(
     } else {
         Checks::Fail
     })
+}
+
+/// The reports for required check `name`, from its pinned `app` when it
+/// has one.
+fn matching<'r, 'a>(
+    reports: &'r [Report<'a>],
+    name: &'r str,
+    app: Option<u64>,
+) -> impl Iterator<Item = &'r Report<'a>> {
+    reports
+        .iter()
+        .filter(move |report| report.name == name && (app.is_none() || report.app == app))
+}
+
+/// The reports that make [`judge`] say fail, by the same rules, or none
+/// when it would not.
+fn failed_reports<'r, 'a>(
+    required: &'r Required,
+    reports: &'r [Report<'a>],
+    draft: bool,
+) -> Vec<&'r Report<'a>> {
+    let mut failed: Vec<&Report<'a>> = reports
+        .iter()
+        .filter(|report| report.seen == Seen::Failed)
+        .collect();
+    let mut set_aside = Vec::new();
+    let (mut pending, mut passed) = (false, false);
+    for (name, app) in required {
+        let found: Vec<&Report<'a>> = matching(reports, name, *app).collect();
+        if found.is_empty() || found.iter().any(|report| report.seen == Seen::Pending) {
+            pending = true;
+        } else if found.iter().any(|report| report.seen == Seen::Passed) {
+            passed = true;
+        } else {
+            let only_skipped = found.iter().all(|report| report.seen == Seen::Skipped);
+            let unfailed = found
+                .into_iter()
+                .filter(|report| report.seen != Seen::Failed);
+            if draft && only_skipped {
+                set_aside.extend(unfailed);
+            } else {
+                failed.extend(unfailed);
+            }
+        }
+    }
+    if failed.is_empty() && draft && !pending && !passed {
+        failed = set_aside;
+    }
+    let mut listed: Vec<&Report<'a>> = Vec::with_capacity(failed.len());
+    for report in failed {
+        if !listed.iter().any(|seen| std::ptr::eq(*seen, report)) {
+            listed.push(report);
+        }
+    }
+    listed
 }
 
 fn run(runner: &impl Runner, command: &str, args: &[&str], stdin: &str) -> Result<(), GithubError> {
@@ -2555,5 +2794,316 @@ exec "$REAL" -c protocol.file.allow=always "$@"
                 commits: 2
             }
         );
+    }
+
+    const RUNS: &str =
+        "repos/o/r/commits/0123456789abcdef0123456789abcdef01234567/check-runs?per_page=100";
+
+    fn detailed_runs(runs: &[(u64, &str, &str)]) -> String {
+        let runs: Vec<Value> = runs
+            .iter()
+            .map(|(id, name, conclusion)| {
+                serde_json::json!({
+                    "id": id, "name": name, "status": "completed", "conclusion": conclusion,
+                    "details_url": format!("https://ci/{id}"),
+                    "output": {"title": format!("{name} title"), "summary": format!("{name} summary")}
+                })
+            })
+            .collect();
+        serde_json::json!({"total_count": runs.len(), "check_runs": runs}).to_string()
+    }
+
+    fn failing_gh(
+        required: &'static [&'static str],
+        runs: String,
+        statuses: String,
+        annotations: Option<&'static str>,
+    ) -> Fake {
+        Fake::answering(move |last| {
+            Ok(if last == RULES {
+                Ran::printed(rules(required))
+            } else if last == CLASSIC {
+                Ran::printed(NOT_PROTECTED)
+            } else if last == RUNS {
+                Ran::printed(runs.clone())
+            } else if last.ends_with("/annotations?per_page=50") {
+                annotations.map_or_else(|| Ran::failed("1", "forbidden"), Ran::printed)
+            } else {
+                Ran::printed(statuses.clone())
+            })
+        })
+    }
+
+    #[test]
+    fn failed_checks_lists_a_failed_run_with_its_output_and_annotations() {
+        let gh = failing_gh(
+            &["check"],
+            detailed_runs(&[(7, "check", "failure"), (8, "lint", "success")]),
+            statuses(&[]),
+            Some(r#"[{"path":"src/a.rs","start_line":3,"message":"boom"}]"#),
+        );
+        let failed = failed_checks_with(&gh, "o/r", "main", SHA, false)
+            .unwrap()
+            .checks;
+        assert_eq!(failed.len(), 1);
+        let check = &failed[0];
+        assert_eq!(check.name, "check");
+        assert_eq!(check.kind, CheckKind::Run);
+        assert_eq!(check.details_url.as_deref(), Some("https://ci/7"));
+        assert_eq!(check.title.as_deref(), Some("check title"));
+        assert_eq!(check.summary.as_deref(), Some("check summary"));
+        assert_eq!(check.annotations, ["src/a.rs:3: boom"]);
+        let annotations = "repos/o/r/check-runs/7/annotations?per_page=50".to_owned();
+        assert!(endpoints(&gh).contains(&annotations));
+    }
+
+    #[test]
+    fn failed_checks_keeps_a_run_whose_annotations_cannot_be_read() {
+        for annotations in [None, Some("not json")] {
+            let gh = failing_gh(
+                &["check"],
+                detailed_runs(&[(7, "check", "timed_out")]),
+                statuses(&[]),
+                annotations,
+            );
+            let failed = failed_checks_with(&gh, "o/r", "main", SHA, false)
+                .unwrap()
+                .checks;
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].name, "check");
+            assert_eq!(failed[0].title.as_deref(), Some("check title"));
+            assert_eq!(failed[0].annotations, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn failed_checks_lists_a_failed_status_with_its_link_and_description() {
+        let statuses = serde_json::json!({"total_count": 1, "statuses": [{
+            "context": "ci/legacy", "state": "error",
+            "target_url": "https://legacy/1", "description": "it broke"
+        }]})
+        .to_string();
+        let runs = detailed_runs(&[(7, "check", "success")]);
+        let gh = failing_gh(&["check"], runs, statuses, None);
+        let failed = failed_checks_with(&gh, "o/r", "main", SHA, false)
+            .unwrap()
+            .checks;
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].name, "ci/legacy");
+        assert_eq!(failed[0].kind, CheckKind::Status);
+        assert_eq!(failed[0].details_url.as_deref(), Some("https://legacy/1"));
+        assert_eq!(failed[0].summary.as_deref(), Some("it broke"));
+        let ends = endpoints(&gh);
+        assert!(
+            ends.iter()
+                .all(|end| !end.ends_with("/annotations?per_page=50"))
+        );
+    }
+
+    #[test]
+    fn failed_checks_lists_a_required_check_that_was_only_neutral_or_skipped() {
+        for (conclusion, draft, listed) in [
+            ("neutral", false, true),
+            ("neutral", true, true),
+            ("skipped", false, true),
+            ("skipped", true, false),
+        ] {
+            let runs = [
+                (7, "check", conclusion),
+                (8, "lint", "success"),
+                (9, "docs", "skipped"),
+            ];
+            let gh = failing_gh(
+                &["check", "lint"],
+                detailed_runs(&runs),
+                statuses(&[]),
+                Some("[]"),
+            );
+            let failed = failed_checks_with(&gh, "o/r", "main", SHA, draft)
+                .unwrap()
+                .checks;
+            let names: Vec<&str> = failed.iter().map(|check| check.name.as_str()).collect();
+            let want: &[&str] = if listed { &["check"] } else { &[] };
+            assert_eq!(names, want, "{conclusion} draft {draft}");
+        }
+    }
+
+    const CONCLUSIONS: [&str; 5] = ["success", "failure", "neutral", "skipped", "pending"];
+
+    /// Check runs as (name, app, conclusion), "pending" meaning still in
+    /// progress.
+    fn app_runs(runs: &[(&str, u64, &str)]) -> String {
+        let runs: Vec<Value> = runs
+            .iter()
+            .map(|(name, app, conclusion)| {
+                if *conclusion == "pending" {
+                    serde_json::json!({"name": name, "app": {"id": app}, "status": "in_progress", "conclusion": null})
+                } else {
+                    serde_json::json!({"name": name, "app": {"id": app}, "status": "completed", "conclusion": conclusion})
+                }
+            })
+            .collect();
+        serde_json::json!({"total_count": runs.len(), "check_runs": runs}).to_string()
+    }
+
+    fn assert_equivalent(required: &Required, runs: &str, statuses: &str, draft: bool) {
+        let judged = judge(required, runs, statuses, draft).unwrap();
+        let runs: Value = serde_json::from_str(runs).unwrap();
+        let statuses: Value = serde_json::from_str(statuses).unwrap();
+        let reports = reports(&runs, &statuses).unwrap();
+        let failed = failed_reports(required, &reports, draft);
+        assert_eq!(
+            judged == Checks::Fail,
+            !failed.is_empty(),
+            "{required:?} {runs} {statuses} draft {draft}"
+        );
+    }
+
+    #[test]
+    fn failed_checks_is_empty_exactly_when_judge_does_not_fail() {
+        let none = statuses(&[]);
+        for draft in [false, true] {
+            for pin in [None, Some(5), Some(9)] {
+                for check in CONCLUSIONS {
+                    let one: Required = [("check".to_owned(), pin)].into();
+                    assert_equivalent(&one, &app_runs(&[("check", 5, check)]), &none, draft);
+                    for lint in CONCLUSIONS {
+                        let two: Required =
+                            [("check".to_owned(), pin), ("lint".to_owned(), None)].into();
+                        let runs = app_runs(&[("check", 5, check), ("lint", 5, lint)]);
+                        assert_equivalent(&two, &runs, &none, draft);
+                    }
+                }
+            }
+            for state in ["success", "failure", "error", "pending"] {
+                let legacy: Required = [("ci/legacy".to_owned(), None)].into();
+                let commit_statuses = statuses(&[("ci/legacy", state)]);
+                for check in CONCLUSIONS {
+                    let runs = app_runs(&[("check", 5, check)]);
+                    assert_equivalent(&legacy, &runs, &commit_statuses, draft);
+                }
+            }
+            let twice: Required =
+                [("check".to_owned(), None), ("check".to_owned(), Some(5))].into();
+            for first in CONCLUSIONS {
+                for second in CONCLUSIONS {
+                    let runs = app_runs(&[("check", 5, first), ("check", 9, second)]);
+                    assert_equivalent(&twice, &runs, &none, draft);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_checks_lists_a_check_required_twice_once() {
+        let rules = r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"check","integration_id":5}]}}]"#;
+        let classic = protected(r#"{"contexts":["check"],"checks":[]}"#);
+        let runs = serde_json::json!({"total_count": 1, "check_runs": [{
+            "id": 7, "name": "check", "app": {"id": 5},
+            "status": "completed", "conclusion": "neutral"
+        }]})
+        .to_string();
+        let gh = Fake::answering(move |last| {
+            Ok(Ran::printed(if last == RULES {
+                rules.to_owned()
+            } else if last == CLASSIC {
+                classic.clone()
+            } else if last == RUNS {
+                runs.clone()
+            } else if last.ends_with("/annotations?per_page=50") {
+                "[]".to_owned()
+            } else {
+                statuses(&[])
+            }))
+        });
+        let failed = failed_checks_with(&gh, "o/r", "main", SHA, false).unwrap();
+        assert_eq!(failed.checks.len(), 1);
+        assert_eq!(failed.checks[0].name, "check");
+        let reads = endpoints(&gh)
+            .into_iter()
+            .filter(|end| end.ends_with("/annotations?per_page=50"))
+            .count();
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn failed_checks_returns_at_most_ten_and_counts_the_rest() {
+        let names: Vec<String> = (1..=12).map(|n| format!("c{n}")).collect();
+        let failing: Vec<(u64, &str, &str)> = names
+            .iter()
+            .zip(1..)
+            .map(|(name, id)| (id, name.as_str(), "failure"))
+            .collect();
+        let gh = failing_gh(&["c1"], detailed_runs(&failing), statuses(&[]), Some("[]"));
+        let failed = failed_checks_with(&gh, "o/r", "main", SHA, false).unwrap();
+        assert_eq!(failed.checks.len(), MAX_FAILED_CHECKS);
+        assert_eq!(failed.left_out, 2);
+        let reads = endpoints(&gh)
+            .into_iter()
+            .filter(|end| end.ends_with("/annotations?per_page=50"))
+            .count();
+        assert_eq!(reads, MAX_FAILED_CHECKS);
+    }
+
+    #[test]
+    fn failed_checks_keeps_twenty_annotations_and_counts_the_rest() {
+        let annotations: Vec<Value> = (1..=25)
+            .map(|line| serde_json::json!({"path": "a.rs", "start_line": line, "message": "bad"}))
+            .collect();
+        let annotations: &'static str =
+            Box::leak(Value::Array(annotations).to_string().into_boxed_str());
+        let gh = failing_gh(
+            &["check"],
+            detailed_runs(&[(7, "check", "failure")]),
+            statuses(&[]),
+            Some(annotations),
+        );
+        let failed = failed_checks_with(&gh, "o/r", "main", SHA, false).unwrap();
+        let check = &failed.checks[0];
+        assert_eq!(check.annotations.len(), MAX_ANNOTATIONS);
+        assert_eq!(check.annotations[19], "a.rs:20: bad");
+        assert_eq!(check.annotations_left_out, 5);
+        assert_eq!(failed.left_out, 0);
+    }
+
+    #[test]
+    fn failed_checks_cuts_long_text_on_a_char_boundary() {
+        let long = format!("starts{}ends", "é".repeat(3000));
+        let runs = serde_json::json!({"total_count": 1, "check_runs": [{
+            "id": 7, "name": "check", "status": "completed", "conclusion": "failure",
+            "output": {"title": long, "summary": long}
+        }]})
+        .to_string();
+        let annotations =
+            serde_json::json!([{"path": "a.rs", "start_line": 1, "message": long}]).to_string();
+        let annotations: &'static str = Box::leak(annotations.into_boxed_str());
+        let gh = failing_gh(&["check"], runs, statuses(&[]), Some(annotations));
+        let failed = failed_checks_with(&gh, "o/r", "main", SHA, false).unwrap();
+        let check = &failed.checks[0];
+        let title = check.title.as_deref().unwrap();
+        assert!(title.len() <= MAX_TEXT_BYTES, "{}", title.len());
+        assert!(title.starts_with("startséé") && title.ends_with(CUT_AFTER));
+        let summary = check.summary.as_deref().unwrap();
+        assert!(summary.len() <= MAX_TEXT_BYTES, "{}", summary.len());
+        assert!(summary.starts_with(CUT_BEFORE) && summary.ends_with("éends"));
+        let message = check.annotations[0].strip_prefix("a.rs:1: ").unwrap();
+        assert!(message.len() <= MAX_TEXT_BYTES, "{}", message.len());
+        assert!(message.starts_with(CUT_BEFORE) && message.ends_with("éends"));
+        assert_eq!(head("short"), "short");
+        assert_eq!(tail("short"), "short");
+    }
+
+    #[test]
+    fn failed_checks_with_no_required_checks_reads_no_further() {
+        let gh = Fake::answering(|last| {
+            Ok(Ran::printed(if last == RULES {
+                "[]"
+            } else {
+                NOT_PROTECTED
+            }))
+        });
+        let failed = failed_checks_with(&gh, "o/r", "main", SHA, false).unwrap();
+        assert_eq!(failed, FailedChecks::default());
+        assert_eq!(endpoints(&gh), [RULES, CLASSIC]);
     }
 }
