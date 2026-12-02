@@ -511,6 +511,39 @@ JSON object (#82). Today a failure in `osti guard install`, the probe or
 removes the worktree. docs/guards.md,
 Starting a session, has both commands and this rule.
 
+## What a session can reach
+
+Start here before designing anything that keeps one session's work from
+steering another, or from steering osti. Treat every session, builder or
+checker, as able to write all of the following, and let nothing it
+leaves reach another session except a commit osti has checked.
+
+- **Its own folder.** Every file, tracked, untracked or ignored, nested
+  repositories, and index flags such as skip-worktree. The checkers never
+  run there: each gets its own clone of the checked commit.
+- **Its commits.** Anything committed, Claude files, `.claude`, links and
+  submodules included. The diff check parks these `needs_decision`.
+- **Git's shared storage.** A worktree shares refs and objects with the
+  main checkout, and the sandbox leaves both writable so commits work; it
+  denies only config, hooks and commondir. A replace ref or a forged
+  object there changes what git shows without changing any hash, so osti
+  reads it with replace refs off and copies from it only by a clone over
+  `file://`, which hashes every object.
+- **Programs it starts.** One may outlive the session and keep writing
+  wherever the sandbox let it. A path one session used is never reused
+  for another, which is why the reviewer and QA have separate clones.
+- **Programs it wrote.** QA runs the builder's code, and that code can
+  write files during QA's session and remove them before osti looks.
+- **Claude's memory.** Claude Code keys its memory folder to the main
+  checkout, so every session would share one file. Loop sessions start
+  with it off.
+
+What a session cannot reach: the GitHub API or any token, the owner's
+main checkout outside its own folder, `ostinato/` on origin/main, and the
+state folders osti does its GitHub work in, as Identity and the sandbox
+says. A new route a review finds goes into this list in the same pull
+request as its fix.
+
 ## Known limits
 
 - **The merge exception.** Jon's global rules allow GitHub to auto-merge a
