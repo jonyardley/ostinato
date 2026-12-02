@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ostinato_github::{
     AgentGh, Branches, IssueRef, Pinned, add_label_with, close_with, comment_with, commit_checks,
-    create_draft_pr, pr_commits_with, pr_head_with, remove_label_with,
+    create_draft_pr, failed_checks_with, pr_commits_with, pr_head_with, remove_label_with,
 };
 use ostinato_loop::finish::{
     CiResult, Clock, Commit, POLL_ERRORS_TOLERATED, agent_gh, closing_commits, draft_body,
@@ -36,10 +36,11 @@ use ostinato_loop::reap::{self, REAP_QUERY};
 use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId};
 use ostinato_loop::spend::spend_gate;
 use ostinato_loop::start::{
-    AgentEnv, BriefInput, DIFF_CAP, Finding, FixInput, HANDOVER_FILE, NO_RUN, QaInput,
-    ReviewerInput, SandboxValue, SessionCommand, Worktree, WorktreeError, agent_env, branch_for,
-    builder_brief, builder_command, capped_diff, clear_handover, fix_brief, missing_lines,
-    qa_brief, read_handover, reviewer_brief, run_part, sandbox_value, unfinished_question,
+    AgentEnv, BriefInput, DIFF_CAP, Finding, FindingSource, FixInput, HANDOVER_FILE, NO_RUN,
+    QaInput, ReviewerInput, SandboxValue, SessionCommand, Worktree, WorktreeError, agent_env,
+    branch_for, builder_brief, builder_command, capped_diff, clear_handover, fix_brief,
+    missing_lines, qa_brief, read_handover, reviewer_brief, run_part, sandbox_value,
+    unfinished_question,
 };
 use ostinato_loop::trust::{Act, IssueFacts, Labelled};
 use ostinato_loop::verdict::{
@@ -344,6 +345,7 @@ impl Setup<'_> {
             checkout: self.checkout,
             worktree: &worktree,
             one,
+            draft: Cell::new(None),
         };
         make(&park_in)?;
         let sandbox = match guard(self.osti, self.env, &worktree.path, &settings.labels.ready) {
@@ -492,9 +494,10 @@ fn builder(
 }
 
 /// Checks a finished builder's note, runs the reviewer and QA on its last
-/// commit, with up to [`FIX_ROUNDS`] fix rounds while either finds
-/// something, and opens the draft once both come back clean, unless the
-/// run was stopped first.
+/// commit, and opens the draft once both come back clean, unless the run
+/// was stopped first, then waits for its CI. Findings and a CI failure
+/// share the attempt's [`FIX_ROUNDS`] fix rounds; a CI fix is checked
+/// again and pushed onto the draft.
 fn hand_over(
     park_in: &ParkIn<'_>,
     built: &Built<'_>,
@@ -506,52 +509,178 @@ fn hand_over(
     if interrupt.raised() {
         let why = "stopped before osti read the hand-over note";
         let parked = (ParkCode::NoDraft, NOT_OPENED, why);
-        return park_in.stop_or_park(built, interrupt, Opened::Not, parked);
+        return Err(park_in.stop_or_park(built, interrupt, Opened::Not, parked));
     }
     if let Some(said) = unfinished(park_in, built.note, built.sessions, built.priced) {
         return Err(said.into());
     }
     park_in.log.stage("built", built.sessions);
-    let mut spent = Spent {
-        sessions: built.sessions.to_vec(),
-        priced: built.priced.clone(),
+    let mut rounds = Rounds {
+        note: built.note.to_owned(),
+        found: Vec::new(),
+        spent: Spent {
+            sessions: built.sessions.to_vec(),
+            priced: built.priced.clone(),
+        },
+        used: 0,
     };
-    let mut note = built.note.to_owned();
-    let mut found = Vec::new();
-    for round in 1..=FIX_ROUNDS + 1 {
-        let by = Builder::of(round - 1);
-        let outcome = park_in.checkers(&note, watch, checking, (cut, by), &mut spent)?;
-        let Some((checker, text)) = outcome else {
-            break;
-        };
-        if round > FIX_ROUNDS {
-            let parked = findings_question(checker, &text);
-            let why = format!(
-                "{} still found something after two fix rounds",
-                checker.name()
-            );
-            let asked = Some((parked.told.as_str(), parked.recorded.as_str()));
-            let (sessions, priced) = (&spent.sessions, &spent.priced);
-            let said = park_in.park(
-                parked.code,
-                Opened::Not,
+    let mut head = park_in.check_rounds(&mut rounds, watch, checking, cut)?;
+    let (agent, pr) = park_in.draft(&rounds.built(built.title), &head, interrupt)?;
+    loop {
+        let waited = park_in.wait(&agent, &head, interrupt);
+        if waited != Ok(CiResult::Failed) || rounds.used >= FIX_ROUNDS || interrupt.raised() {
+            let built = rounds.built(built.title);
+            return park_in.settle(&built, &agent, (pr, &head), waited, interrupt);
+        }
+        let on = (watch, checking, cut);
+        head = park_in.ci_round(&mut rounds, &agent, (pr, &head), on)?;
+    }
+}
+
+/// The attempt across its fix rounds: the last hand-over note, every
+/// finding so far with its check round, the sessions, and the fix rounds
+/// used.
+struct Rounds {
+    note: String,
+    found: Vec<(u32, FindingSource, String)>,
+    spent: Spent,
+    used: u32,
+}
+
+impl Rounds {
+    fn built<'a>(&'a self, title: &'a str) -> Built<'a> {
+        Built {
+            title,
+            note: &self.note,
+            sessions: &self.spent.sessions,
+            priced: &self.spent.priced,
+        }
+    }
+}
+
+impl ParkIn<'_> {
+    /// Runs the reviewer and QA on the branch's last commit, and a fix
+    /// round while either finds something and a round is left, returning
+    /// the commit both came back clean on.
+    fn check_rounds(
+        &self,
+        rounds: &mut Rounds,
+        watch: Watch<'_>,
+        checking: &Checking<'_>,
+        cut: Option<&str>,
+    ) -> Result<String, String> {
+        loop {
+            let by = Builder::of(rounds.used);
+            let spent = &mut rounds.spent;
+            let (head, outcome) = self.checkers(&rounds.note, watch, checking, (cut, by), spent)?;
+            let Some((checker, text)) = outcome else {
+                return Ok(head);
+            };
+            if rounds.used >= FIX_ROUNDS {
+                let parked = findings_question(checker, &text);
+                let why = format!(
+                    "{} still found something after two fix rounds",
+                    checker.name()
+                );
+                let asked = Some((parked.told.as_str(), parked.recorded.as_str()));
+                let (sessions, priced) = (&spent.sessions, &spent.priced);
+                let opened = Opened::Not;
+                return Err(self.park(parked.code, opened, asked, Some(&why), sessions, priced));
+            }
+            rounds.used += 1;
+            rounds.found.push((rounds.used, checker.into(), text));
+            let found = &rounds.found;
+            rounds.note = self.fix(rounds.used, found, watch, checking, cut, spent)?;
+        }
+    }
+
+    /// Runs a fix round for CI failing on `pushed`, the draft's head, then
+    /// the reviewer and QA again, and fast-forwards the draft to the commit
+    /// they checked, which it returns once GitHub shows it.
+    fn ci_round(
+        &self,
+        rounds: &mut Rounds,
+        agent: &AgentGh,
+        (pr, pushed): (u64, &str),
+        (watch, checking, cut): (Watch<'_>, &Checking<'_>, Option<&str>),
+    ) -> Result<String, String> {
+        let round = rounds.used + 1;
+        let failed = self.ci_findings(agent, pushed);
+        let found = failed
+            .into_iter()
+            .map(|text| (round, FindingSource::Ci, text));
+        rounds.found.extend(found);
+        rounds.used = round;
+        let spent = &mut rounds.spent;
+        rounds.note = self.fix(round, &rounds.found, watch, checking, cut, spent)?;
+        let checked = self.check_rounds(rounds, watch, checking, cut)?;
+        let (sessions, priced) = (&rounds.spent.sessions, &rounds.spent.priced);
+        let opened = Opened::Draft(pr);
+        if let Err((asked, why, whole_run)) = self.push_ff(agent, Some(pushed), &checked) {
+            let asked = Some((asked.as_str(), asked.as_str()));
+            let said = self.park(
+                ParkCode::NoDraft,
+                opened,
                 asked,
                 Some(&why),
                 sessions,
                 priced,
             );
-            return Err(said.into());
+            if whole_run {
+                self.log.halt();
+            }
+            return Err(said);
         }
-        found.push((round, checker, text));
-        note = park_in.fix(round, &found, watch, checking, cut, &mut spent)?;
+        if let Err(why) = self.github_caught_up(agent, pr, &checked, watch.interrupt) {
+            let asked = unconfirmed(pr);
+            let asked = Some((asked.as_str(), asked.as_str()));
+            let code = ParkCode::NeedsDecision;
+            return Err(self.park(code, opened, asked, Some(&why), sessions, priced));
+        }
+        Ok(checked)
     }
-    let checked = Built {
-        note: &note,
-        sessions: &spent.sessions,
-        priced: &spent.priced,
-        ..*built
-    };
-    park_in.draft(&checked, interrupt)
+
+    /// Each failed check on `sha` as a finding, read as the agent: its
+    /// name, details, title, summary and annotations, saying how many were
+    /// left out. A failed read gives one plain finding, never a park.
+    fn ci_findings(&self, agent: &AgentGh, sha: &str) -> Vec<String> {
+        let failed = match failed_checks_with(agent, &self.settings.project, BASE, sha, true) {
+            Ok(failed) if !failed.checks.is_empty() => failed,
+            Ok(_) => return vec![format!("CI failed on {sha}; osti found no failed check.")],
+            Err(err) => {
+                eprintln!("osti loop: could not read the failed checks on {sha}: {err}");
+                return vec![format!(
+                    "CI failed on {sha}; osti could not read which checks failed."
+                )];
+            }
+        };
+        let last = failed.checks.len();
+        let checks = failed.checks.iter().enumerate().map(|(at, check)| {
+            let mut lines = vec![format!("Check: {}", check.name)];
+            lines.extend(
+                check
+                    .details_url
+                    .iter()
+                    .map(|url| format!("Details: {url}")),
+            );
+            lines.extend(check.title.iter().map(|title| format!("Title: {title}")));
+            lines.extend(check.summary.iter().map(|text| format!("Summary:\n{text}")));
+            if !check.annotations.is_empty() {
+                lines.push("Annotations:".to_owned());
+                lines.extend(check.annotations.iter().cloned());
+            }
+            if check.annotations_left_out > 0 {
+                let more = check.annotations_left_out;
+                lines.push(format!("osti left out {more} more annotations."));
+            }
+            if at + 1 == last && failed.left_out > 0 {
+                let more = failed.left_out;
+                lines.push(format!("osti left out {more} more failed checks."));
+            }
+            lines.join("\n")
+        });
+        checks.collect()
+    }
 }
 
 // The reviewer and QA
@@ -614,10 +743,29 @@ impl Builder {
 /// The fix rounds an attempt may have, each a fresh builder session.
 const FIX_ROUNDS: u32 = 2;
 
-const NOT_FIXED: &str = "osti could not start a fix round for the reviewer's or QA's \
-                         findings, so it opened no draft. The run record on the machine that \
-                         ran it says why. Should the loop try again, or does the plan need a \
-                         change?";
+/// The question for a fix round osti could not start for `source`'s findings.
+fn not_fixed(source: Option<FindingSource>) -> String {
+    let what = if source == Some(FindingSource::Ci) {
+        "CI failing on the draft"
+    } else {
+        "the reviewer's or QA's findings"
+    };
+    format!(
+        "osti could not start a fix round for {what}, so it opened no draft. The run record \
+         on the machine that ran it says why. Should the loop try again, or does the plan need \
+         a change?"
+    )
+}
+
+/// The question for fix round `round`'s commits that change the checks CI runs.
+fn workflows_question(round: u32) -> String {
+    format!(
+        "The commits from the fix session in round {round} change a file under .github, where \
+         the checks CI runs live, so a fix could pass CI by changing the checks. osti ran no \
+         reviewer and opened no draft. An issue that changes them needs a human build: should \
+         someone take this by hand?"
+    )
+}
 
 const NO_FIX_COMMIT: &str = "The fix session made no new commit, so osti did not run the \
                              reviewer and QA again and opened no draft. Its hand-over note in \
@@ -734,6 +882,31 @@ fn diff_of(dir: &Path, base: &str, head: &str) -> Result<String, String> {
         return Err(format!("git diff {range} failed ({})", out.status));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether the commits from `base` to `head` change anything under
+/// `.github/`, in any case, since a fix could otherwise pass CI by
+/// changing the checks.
+fn touches_workflows(dir: &Path, base: &str, head: &str) -> Result<bool, String> {
+    let range = format!("{base}..{head}");
+    let args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        &range,
+        "--",
+    ];
+    let out = git_untrusted(dir, &args).map_err(|err| format!("could not run git diff: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("git diff {range} failed ({})", out.status));
+    }
+    Ok(out.stdout.split(|byte| *byte == 0).any(|path| {
+        path.get(..8)
+            .is_some_and(|start| start.eq_ignore_ascii_case(b".github/"))
+    }))
 }
 
 impl Log {
@@ -878,7 +1051,7 @@ impl ParkIn<'_> {
     fn fix(
         &self,
         round: u32,
-        found: &[(u32, Checker, String)],
+        found: &[(u32, FindingSource, String)],
         watch: Watch<'_>,
         checking: &Checking<'_>,
         cut: Option<&str>,
@@ -886,6 +1059,8 @@ impl ParkIn<'_> {
     ) -> Result<String, String> {
         let (log, worktree) = (self.log, self.worktree);
         let branch = format!("refs/heads/{}", worktree.branch);
+        let not_fixed = not_fixed(found.last().map(|(_, source, _)| *source));
+        let not_fixed = not_fixed.as_str();
         let refuse = |asked: &str, why: &str, spent: &Spent| {
             let asked = Some((asked, asked));
             let (sessions, priced) = (&spent.sessions, &spent.priced);
@@ -900,16 +1075,16 @@ impl ParkIn<'_> {
         };
         let (Some(base), Ok(head)) = (cut, sha_of(&worktree.path, &branch)) else {
             let why = "could not read the builder's first or last commit";
-            return Err(refuse(NOT_FIXED, why, spent));
+            return Err(refuse(not_fixed, why, spent));
         };
         let diff =
-            diff_of(&worktree.path, base, &head).map_err(|why| refuse(NOT_FIXED, &why, spent))?;
+            diff_of(&worktree.path, base, &head).map_err(|why| refuse(not_fixed, &why, spent))?;
         let (diff, was_cut) = capped_diff(&diff, diff_cap());
         let findings: Vec<Finding<'_>> = found
             .iter()
-            .map(|(round, checker, text)| Finding {
+            .map(|(round, source, text)| Finding {
                 round: *round,
-                checker: *checker,
+                source: *source,
                 text,
             })
             .collect();
@@ -936,7 +1111,7 @@ impl ParkIn<'_> {
         if let Some(said) = self.at_a_limit(round, watch, spent) {
             return Err(said);
         }
-        clear_handover(&worktree.path).map_err(|err| refuse(NOT_FIXED, &err.to_string(), spent))?;
+        clear_handover(&worktree.path).map_err(|err| refuse(not_fixed, &err.to_string(), spent))?;
         let command = builder_command(checking.sandbox, &brief, &worktree.path, &log.run);
         let ran = self.launch(&command, watch, "fix session", spent)?;
         let note = self.finished(&ran, (watch, Some(head.as_str())), "fix session", spent)?;
@@ -944,7 +1119,22 @@ impl ParkIn<'_> {
             return Err(said);
         }
         log.stage("fixed", &ran.own);
-        if sha_of(&worktree.path, &branch).ok().as_deref() == Some(head.as_str()) {
+        let now = sha_of(&worktree.path, &branch).ok();
+        if let Some(now) = now.as_deref().filter(|now| *now != head) {
+            let (sessions, priced) = (&spent.sessions, &spent.priced);
+            return match touches_workflows(&worktree.path, &head, now) {
+                Ok(false) => Ok(note),
+                Ok(true) => {
+                    let why = format!("the fix session in round {round} changed .github");
+                    let asked = workflows_question(round);
+                    let asked = Some((asked.as_str(), asked.as_str()));
+                    let code = ParkCode::NeedsDecision;
+                    Err(self.park(code, Opened::Not, asked, Some(&why), sessions, priced))
+                }
+                Err(why) => Err(refuse(NOT_CHECKED, &why, spent)),
+            };
+        }
+        if now.as_deref() == Some(head.as_str()) {
             let why = "the fix session made no new commit";
             let opened = if uncommitted(&worktree.path, &head) {
                 Opened::NotUncommitted
@@ -997,8 +1187,8 @@ impl ParkIn<'_> {
     /// Runs the reviewer, then QA, on the builder's last commit past `cut`,
     /// ending the attempt unless both leave the work as it was and either
     /// comes back clean or with findings, which it returns with the
-    /// checker that found them. A branch with no commit past `cut` goes on
-    /// to the draft, which refuses it.
+    /// checker that found them, beside the commit it checked. A branch with
+    /// no commit past `cut` goes on to the draft, which refuses it.
     fn checkers(
         &self,
         note: &str,
@@ -1006,7 +1196,7 @@ impl ParkIn<'_> {
         checking: &Checking<'_>,
         (cut, by): (Option<&str>, Builder),
         spent: &mut Spent,
-    ) -> Result<Option<(Checker, String)>, String> {
+    ) -> Result<(String, Option<(Checker, String)>), String> {
         let (log, worktree) = (self.log, self.worktree);
         let branch = format!("refs/heads/{}", worktree.branch);
         let head = sha_of(&worktree.path, &branch);
@@ -1031,7 +1221,7 @@ impl ParkIn<'_> {
             return Err(refuse(NOT_CHECKED, opened, why, spent));
         };
         if head == base {
-            return Ok(None);
+            return Ok((head, None));
         }
         if let Some(change) = changed(worktree, &head) {
             let asked = changed_question(&by.name(), change.what());
@@ -1102,10 +1292,10 @@ impl ParkIn<'_> {
                 (Err(said), Err(why)) => return Err(format!("{said}; {why}")),
             };
             if let Some(text) = found {
-                return Ok(Some((checker, text)));
+                return Ok((head, Some((checker, text))));
             }
         }
-        Ok(None)
+        Ok((head, None))
     }
 
     /// Fills `copy`, an empty folder, with a clone of the builder's
@@ -1366,11 +1556,24 @@ fn leftovers(worktree: &Worktree, opened: Opened) -> String {
              and the branch `{branch}`, there and on GitHub, or the next run cannot start."
         ),
         Opened::NotUncommitted => format!(
-            "The worktree `{folder}` holds uncommitted work: commit or copy it before removing \
-             the worktree. {}",
+            "{} {}",
+            uncommitted_work(worktree),
             leftovers(worktree, Opened::Not)
         ),
     }
+}
+
+/// The fixed words for a worktree left holding uncommitted work.
+fn uncommitted_work(worktree: &Worktree) -> String {
+    let folder = worktree
+        .path
+        .strip_prefix(&worktree.checkout)
+        .unwrap_or(&worktree.path)
+        .display();
+    format!(
+        "The worktree `{folder}` holds uncommitted work: commit or copy it before removing the \
+         worktree."
+    )
 }
 
 /// When a session parked as `waiting` made no commit past `cut`: the
@@ -1622,9 +1825,9 @@ impl ParkIn<'_> {
         interrupt: &Interrupt,
         opened: Opened,
         (code, asked, detail): (ParkCode, &str, &str),
-    ) -> CmdResult {
+    ) -> Box<dyn Error> {
         if !interrupt.raised() {
-            return Err(self
+            return self
                 .park(
                     code,
                     opened,
@@ -1633,7 +1836,7 @@ impl ParkIn<'_> {
                     built.sessions,
                     built.priced,
                 )
-                .into());
+                .into();
         }
         let log = self.log;
         let why = format!(
@@ -1658,11 +1861,18 @@ impl ParkIn<'_> {
             untold = self.tell(Some(&self.settings.labels.needs_owner), &comment);
         }
         let ended = log.ended(Outcome::Cancelled, built.sessions, built.priced, why);
-        Err(not_told(&untold, ended).into())
+        not_told(&untold, ended).into()
     }
 
-    /// Checks the builder's branch, opens the draft as the agent and waits for its CI.
-    fn draft(&self, built: &Built<'_>, interrupt: &Interrupt) -> CmdResult {
+    /// Pushes `checked`, the commit the reviewer and QA checked, opens the
+    /// draft as the agent and confirms its commits on GitHub, returning
+    /// the agent and the draft's number.
+    fn draft(
+        &self,
+        built: &Built<'_>,
+        checked: &str,
+        interrupt: &Interrupt,
+    ) -> Result<(AgentGh, u64), Box<dyn Error>> {
         let (log, settings) = (self.log, self.settings);
         let park = |opened, code, asked: &str, detail: &str| {
             self.stop_or_park(built, interrupt, opened, (code, asked, detail))
@@ -1673,26 +1883,24 @@ impl ParkIn<'_> {
                 let why = format!("could not act as the agent: {err}");
                 let parked = park(Opened::Not, ParkCode::NoDraft, NOT_OPENED, &why);
                 log.halt();
-                return parked;
+                return Err(parked);
             }
         };
-        let head = match self.push_branch(&agent) {
-            Ok(head) => head,
-            Err((asked, detail, whole_run)) => {
-                let parked = park(Opened::Not, ParkCode::NoDraft, &asked, &detail);
-                if whole_run {
-                    log.halt();
-                }
-                return parked;
+        if let Err((asked, detail, whole_run)) = self.push_branch(&agent, checked) {
+            let parked = park(Opened::Not, ParkCode::NoDraft, &asked, &detail);
+            if whole_run {
+                log.halt();
             }
-        };
+            return Err(parked);
+        }
+        let head = checked;
         let branches = Branches {
             base: BASE,
             head: &self.worktree.branch,
         };
         if interrupt.raised() {
             let why = "stopped before the draft opened";
-            return park(Opened::Not, ParkCode::NoDraft, NOT_OPENED, why);
+            return Err(park(Opened::Not, ParkCode::NoDraft, NOT_OPENED, why));
         }
         let title = draft_title(log.issue, built.title);
         let body = draft_body(built.note);
@@ -1702,11 +1910,12 @@ impl ParkIn<'_> {
                 let why = format!("could not open the draft: {err}");
                 let parked = park(Opened::Unknown, ParkCode::NoDraft, MAY_BE_OPEN, &why);
                 log.halt();
-                return parked;
+                return Err(parked);
             }
         };
         let pr = draft.pr.number;
         let opened = Opened::Draft(pr);
+        self.draft.set(Some(pr));
         let event = draft_event(
             &settings.project,
             log.issue,
@@ -1720,19 +1929,28 @@ impl ParkIn<'_> {
                  wait for CI. The draft is left open: review it or close it by hand."
             );
             let why = format!("osti opened the draft #{pr}, but {err}");
-            return park(opened, ParkCode::NeedsDecision, &asked, &why);
+            return Err(park(opened, ParkCode::NeedsDecision, &asked, &why));
         }
         if let Ok(sha) = &draft.head_sha
             && *sha != head
         {
             let why = format!("draft #{pr} is at {sha}, not {head}");
-            return park(opened, ParkCode::NeedsDecision, &unconfirmed(pr), &why);
+            return Err(park(
+                opened,
+                ParkCode::NeedsDecision,
+                &unconfirmed(pr),
+                &why,
+            ));
         }
-        if let Err(why) = self.github_commits(&agent, pr, &head) {
-            return park(opened, ParkCode::NeedsDecision, &unconfirmed(pr), &why);
+        if let Err(why) = self.github_commits(&agent, pr, head) {
+            return Err(park(
+                opened,
+                ParkCode::NeedsDecision,
+                &unconfirmed(pr),
+                &why,
+            ));
         }
-        let waited = self.wait(&agent, &head, interrupt);
-        self.settle(built, &agent, (pr, &head), waited, interrupt)
+        Ok((agent, pr))
     }
 
     /// Ends the attempt on what the CI wait found: passed, stopped or parked.
@@ -1761,16 +1979,12 @@ impl ParkIn<'_> {
                 "CI passed on the draft pull request #{pr}, but {what}, so osti did not record \
                  it as done. The draft is left open: review it or close it by hand."
             );
-            return self.stop_or_park(
-                built,
-                interrupt,
-                opened,
-                (ParkCode::NeedsDecision, &asked, &why),
-            );
+            let parked = (ParkCode::NeedsDecision, asked.as_str(), why.as_str());
+            return Err(self.stop_or_park(built, interrupt, opened, parked));
         }
         let (code, why, detail) = ci_park(waited);
         let asked = format!("osti opened the draft pull request #{pr}. {why}");
-        self.stop_or_park(built, interrupt, opened, (code, &asked, &detail))
+        Err(self.stop_or_park(built, interrupt, opened, (code, &asked, &detail)))
     }
 }
 
@@ -1779,8 +1993,8 @@ fn ci_park(waited: Result<CiResult, String>) -> (ParkCode, &'static str, String)
     match waited {
         Ok(CiResult::Failed) => (
             ParkCode::FailedRounds,
-            "CI failed on its last commit, and CI fix rounds are not built yet. Should the \
-                 plan change, or should someone take this by hand?",
+            "CI failed on its last commit after two fix rounds. Should the plan change, or \
+                 should someone take this by hand?",
             "CI failed".to_owned(),
         ),
         Ok(CiResult::NoRequiredChecks) => (
@@ -1805,13 +2019,14 @@ fn ci_park(waited: Result<CiResult, String>) -> (ParkCode, &'static str, String)
 }
 
 impl ParkIn<'_> {
-    /// Checks the builder's local branch past main, pushes its head to
-    /// GitHub as the agent and returns it once origin holds it, or says why
-    /// not. Nothing is pushed for an empty branch, a commit that would close
-    /// an issue, or a branch GitHub already holds at another commit. The
-    /// flag says the failure would meet every later issue too: git or
-    /// GitHub, not the builder's branch.
-    fn push_branch(&self, agent: &AgentGh) -> Result<String, (String, String, bool)> {
+    /// Checks the builder's local branch past main is still at `checked`,
+    /// the commit the reviewer and QA checked, and pushes exactly that
+    /// commit to GitHub as the agent, or says why not. Nothing is pushed
+    /// for an empty branch, a commit that would close an issue, or a branch
+    /// GitHub already holds at another commit. The flag says the failure
+    /// would meet every later issue too: git or GitHub, not the builder's
+    /// branch.
+    fn push_branch(&self, agent: &AgentGh, head: &str) -> Result<(), (String, String, bool)> {
         let (checkout, branch) = (self.checkout, &self.worktree.branch);
         let unreadable = |why: String| (NOT_OPENED.to_owned(), why, true);
         let builders = |why: String| (NOT_OPENED.to_owned(), why, false);
@@ -1831,6 +2046,9 @@ impl ParkIn<'_> {
             .map_err(unreadable)
         };
         let local = sha(&format!("refs/heads/{branch}")).map_err(|(_, why, _)| builders(why))?;
+        if local != head {
+            return Err(moved(branch, &local, head));
+        }
         // The session can write this repo's refs, so main is fetched afresh by full name.
         let base_ref = format!("refs/remotes/origin/{BASE}");
         git(
@@ -1870,6 +2088,24 @@ impl ParkIn<'_> {
                 false,
             ));
         }
+        self.push_ff(agent, None, head)
+    }
+
+    /// Fast-forwards the branch on GitHub from `expected`, the commit osti
+    /// pushed last or none, to exactly `head`, as the agent, never
+    /// forcing, and only while the local branch is still at `head`, so
+    /// a program left running cannot move what is pushed. The commits past
+    /// `expected` must be its descendants with no merge and close no issue.
+    /// GitHub already at `head` needs no push.
+    fn push_ff(
+        &self,
+        agent: &AgentGh,
+        expected: Option<&str>,
+        head: &str,
+    ) -> Result<(), (String, String, bool)> {
+        let (checkout, branch) = (self.checkout, &self.worktree.branch);
+        let unreadable = |why: String| (NOT_OPENED.to_owned(), why, true);
+        let git = |args: &[&str], what: &str| checked(git_untrusted(checkout, args), what);
         let wanted = format!("refs/heads/{branch}");
         let on_github = || -> Result<Option<String>, (String, String, bool)> {
             let remote =
@@ -1880,28 +2116,98 @@ impl ParkIn<'_> {
                 .find(|(_, name)| name.trim() == wanted)
                 .map(|(sha, _)| sha.trim().to_owned()))
         };
-        match on_github()? {
-            Some(found) if found == local => {}
-            Some(found) => {
-                let asked = format!(
-                    "`{branch}` on GitHub is at another commit than the builder's last one, so \
-                     osti pushed nothing and opened no draft. Should the loop try again, or will \
-                     you look at the branch by hand?"
-                );
-                return Err((
-                    asked,
-                    format!("origin's {branch} is at {found}, not {local}"),
-                    false,
-                ));
-            }
-            None => self.push(agent, &local)?,
+        let remote = on_github()?;
+        let local = git(
+            &["rev-parse", "--verify", &format!("{wanted}^{{commit}}")],
+            "git rev-parse",
+        )
+        .map_err(|why| (NOT_OPENED.to_owned(), why, false))?;
+        if local != head {
+            return Err(moved(branch, &local, head));
+        }
+        let now = remote.as_deref().unwrap_or("nothing");
+        if remote.as_deref() != expected && remote.as_deref() != Some(head) {
+            let asked = format!(
+                "`{branch}` on GitHub is at another commit than the one osti last checked or \
+                 pushed, so osti pushed nothing and opened no draft. Should the loop try again, \
+                 or will you look at the branch by hand?"
+            );
+            return Err((asked, format!("origin's {branch} is at {now}"), false));
+        }
+        if let Some(pushed) = expected {
+            self.fix_commits(pushed, head)?;
+        }
+        if remote.as_deref() != Some(head) {
+            self.push(agent, head)?;
         }
         match on_github()? {
-            Some(found) if found == local => Ok(local),
+            Some(found) if found == head => Ok(()),
             found => Err(unreadable(format!(
-                "origin's {branch} is at {}, not {local}, after the push",
+                "origin's {branch} is at {}, not {head}, after the push",
                 found.as_deref().unwrap_or("nothing")
             ))),
+        }
+    }
+
+    /// Checks the commits from `pushed` to `head` are fix commits made
+    /// on top of it: `head` descends from `pushed`, with no merge
+    /// between, and none would close an issue.
+    fn fix_commits(&self, pushed: &str, head: &str) -> Result<(), (String, String, bool)> {
+        let (checkout, branch) = (self.checkout, &self.worktree.branch);
+        let refused = |why: String| (NOT_OPENED.to_owned(), why, false);
+        let git = |args: &[&str], what: &str| checked(git_untrusted(checkout, args), what);
+        let range = format!("{pushed}..{head}");
+        let ancestor = git_untrusted(checkout, &["merge-base", "--is-ancestor", pushed, head])
+            .map_err(|err| refused(format!("could not run git merge-base: {err}")))?;
+        let merges = git(
+            &["rev-list", "--min-parents=2", &range, "--"],
+            "git rev-list",
+        )
+        .map_err(refused)?;
+        if !ancestor.status.success() || !merges.is_empty() {
+            return Err(refused(format!(
+                "{head} is not a plain descendant of {pushed}"
+            )));
+        }
+        let log = git(&["log", "-z", "--format=%H%x00%B", &range], "git log").map_err(refused)?;
+        let commits = commits(&log).map_err(refused)?;
+        if commits.is_empty() {
+            return Err(refused(format!("{range} holds no commits")));
+        }
+        let closing = short_shas(&closing_commits(&commits));
+        if !closing.is_empty() {
+            let asked = format!(
+                "The fix commits {closing} on `{branch}` hold a closing keyword before an issue \
+                 reference, which would close that issue on merge, so osti pushed nothing and \
+                 opened no draft. Should the loop try again, or will you reword them by hand?"
+            );
+            return Err((
+                asked,
+                format!("commits {closing} would close an issue"),
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads the draft's commits from GitHub until it shows `head`, with a
+    /// few short tries, since GitHub may lag just after a push.
+    fn github_caught_up(
+        &self,
+        agent: &AgentGh,
+        pr: u64,
+        head: &str,
+        interrupt: &Interrupt,
+    ) -> Result<(), String> {
+        let mut tries = 1;
+        loop {
+            match self.github_commits(agent, pr, head) {
+                Err(_) if tries < PUSH_LAG_TRIES && !interrupt.raised() => {
+                    tries += 1;
+                    pause(interrupt, Duration::from_secs(PUSH_LAG_SECS));
+                }
+                done => return done,
+            }
         }
     }
 
@@ -2010,6 +2316,20 @@ impl ParkIn<'_> {
         );
         Ok(ExitCode::SUCCESS)
     }
+}
+
+/// How many times, and how many seconds apart, osti reads a draft's
+/// commits after a fix push before GitHub's answer counts.
+const PUSH_LAG_TRIES: u32 = 4;
+const PUSH_LAG_SECS: u64 = 5;
+
+/// The refusal for a local branch at `local` once osti checked `head`.
+fn moved(branch: &str, local: &str, head: &str) -> (String, String, bool) {
+    let asked = format!(
+        "`{branch}` moved after the reviewer and QA checked it, so osti pushed nothing and \
+         opened no draft. Should the loop try again, or will you look at the branch by hand?"
+    );
+    (asked, format!("{branch} is at {local}, not {head}"), false)
 }
 
 /// The commits' short shas, joined with commas.
@@ -2266,6 +2586,8 @@ struct ParkIn<'a> {
     worktree: &'a Worktree,
     /// `--issue N`: a leftover worktree is told on the issue, not skipped quietly.
     one: bool,
+    /// The draft osti opened, once it has: a later park leaves it open.
+    draft: Cell<Option<u64>>,
 }
 
 impl ParkIn<'_> {
@@ -2285,15 +2607,29 @@ impl ParkIn<'_> {
         let log = self.log;
         log.end.set(Some(End::Parked(code)));
         let (mut lines, _) = park_lines(log.stamp(), log.attempt(sessions), code, detail, priced);
+        let open = self.draft.get();
+        let reworded = |text: &str| match open {
+            Some(_) => text.replace("opened no draft", "left the draft as it was"),
+            None => text.to_owned(),
+        };
         if let Some((_, recorded)) = asked {
             for line in &mut lines {
                 if let Event::Parked { question, .. } = &mut line.event {
-                    recorded.clone_into(question);
+                    *question = reworded(recorded);
                 }
             }
         }
-        let asked = asked.map_or_else(|| code.question(None), |(told, _)| told.to_owned());
-        let question = format!("{asked}\n\n{}", leftovers(self.worktree, opened));
+        let asked = asked.map_or_else(|| code.question(None), |(told, _)| reworded(told));
+        let left = match (open, opened) {
+            (Some(pr), Opened::NotUncommitted) => format!(
+                "{} {}",
+                uncommitted_work(self.worktree),
+                leftovers(self.worktree, Opened::Draft(pr))
+            ),
+            (Some(pr), _) => leftovers(self.worktree, Opened::Draft(pr)),
+            (None, _) => leftovers(self.worktree, opened),
+        };
+        let question = format!("{asked}\n\n{left}");
         let untold = self.tell(Some(&self.settings.labels.needs_owner), &question);
         if !untold.reached {
             for line in &mut lines {
