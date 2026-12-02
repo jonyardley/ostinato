@@ -1829,11 +1829,13 @@ fn answers_parked(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     {
         return Some(answer_reason("a computed command running answer"));
     }
-    if matches!(name, "xargs" | "parallel") && xargs_could_answer(name, args, raw_lower) {
+    // Fails closed: the input, a placeholder or a flag the guard does not
+    // know could make the command osti answer.
+    if matches!(name, "xargs" | "parallel") && has_word(raw_lower, ANSWER) {
         return Some(answer_reason(&format!(
             "{name} builds a command from its input, which the guard cannot \
-             see, and this line names answer with osti, or a command that \
-             could be osti, so it could run osti answer, which"
+             see, and this line names answer, so it could run osti answer, \
+             which"
         )));
     }
     if name == "cargo"
@@ -1856,66 +1858,6 @@ fn answers_parked(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
         }
         _ => None,
     }
-}
-
-// Fails closed: the input could hold osti answer whole, or the command
-// could be built from it, through the placeholder or by parallel running
-// its input as commands.
-fn xargs_could_answer(name: &str, args: &[Word], raw_lower: &str) -> bool {
-    if !has_word(raw_lower, ANSWER) {
-        return false;
-    }
-    if has_word(raw_lower, "osti") {
-        return true;
-    }
-    let Some(command) = xargs_command(args).and_then(|at| args.get(at)) else {
-        return name == "parallel";
-    };
-    let placeholders = xargs_placeholders(name, args);
-    could_be_osti(command)
-        || placeholders
-            .iter()
-            .any(|p| !p.is_empty() && command.text.contains(p.as_str()))
-}
-
-// The replacement strings xargs or parallel puts its input in: the value of
-// -I, -J or --replace, given apart or joined, and `{}` for -i, a bare
-// --replace or parallel, which always knows it.
-fn xargs_placeholders(name: &str, args: &[Word]) -> Vec<String> {
-    let mut found = Vec::new();
-    if name == "parallel" {
-        found.push("{}".to_owned());
-    }
-    for (at, w) in args.iter().enumerate() {
-        let text = w.text.as_str();
-        if matches!(text, "-I" | "-J" | "--replace") {
-            if let Some(value) = args.get(at + 1) {
-                found.push(value.text.clone());
-            }
-            if text == "--replace" {
-                found.push("{}".to_owned());
-            }
-        } else if let Some(value) = text.strip_prefix("--replace=") {
-            found.push(value.to_owned());
-        } else if let Some(value) = text
-            .strip_prefix("-I")
-            .or_else(|| text.strip_prefix("-J"))
-            .or_else(|| text.strip_prefix("-i"))
-        {
-            found.push(if value.is_empty() { "{}" } else { value }.to_owned());
-        }
-    }
-    found
-}
-
-fn could_be_osti(command: &Word) -> bool {
-    let name = command.base();
-    let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    command.dynamic
-        || SHELL_STRINGS.contains(&bare)
-        || name.ends_with("osti")
-        || name == "cargo"
-        || is_wrapper(&name)
 }
 
 // osti takes no flags of its own, so its first other word is the subcommand.

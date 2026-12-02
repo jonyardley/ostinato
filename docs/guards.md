@@ -545,12 +545,10 @@ Keeping the guard in place:
   through a wrapper or `bash -c`, through `cargo run` when any word after
   `run` is `answer` or computed, cargo's own flags included, except the
   value of `--bin` or `--example`, with a computed word before `answer`
-  (`$o answer`, `/tmp/x $v answer`), and through `xargs` or `parallel` on
-  a line naming answer when the line also names osti, when their own
-  command is computed, a shell, a program named or ending in osti, cargo
-  or a wrapper, when that command is the `-I`, `-J` or `--replace`
-  placeholder, or when `parallel` is given no command and so runs its
-  input. Plain words still run (`echo answer`, `git commit -m 'osti
+  (`$o answer`, `/tmp/x $v answer`), and through `xargs` or `parallel`,
+  wrapped or not, on any line naming answer as a word, since their input,
+  placeholders and flags can build a command the guard cannot see. Plain
+  words still run (`echo answer`, `git commit -m 'osti
   answer'`, `cargo test answer`, `cargo run --bin answer`). The limits
   are the ones above: a copy of osti under another name, an alias set on
   another line, a runner the guard does not list, and a script the
@@ -2111,13 +2109,12 @@ project whose sessions run without the loop's flag.
   run no `osti answer`: any `answer` word after `cargo run` other than
   the value of `--bin` or `--example` (`cargo run -p ostinato-cli --
   report --title answer`), and any computed word there; `cargo nextest
-  run answer`, which runs no osti at all; a line naming both osti and
-  answer that runs `xargs` or `parallel` (`osti check r.jsonl | xargs
-  grep answer`); a program ending in osti given a computed first word,
-  whatever that word holds, as is any program not known to take text
-  given a computed word then `answer`; and `xargs` or `parallel` running
-  a shell, cargo, a wrapper or its placeholder on a line that names
-  answer anywhere (`echo answer | xargs -n1 sh -c 'echo $0'`).
+  run answer`, which runs no osti at all; a program ending in osti given
+  a computed first word, whatever that word holds, as is any program not
+  known to take text given a computed word then `answer`; and any line
+  that runs `xargs` or `parallel` and names answer as a word, whatever
+  they run (`osti check r.jsonl | xargs grep answer`, `echo answer |
+  xargs -n1 echo`).
 - git and gh settings already in place when the session starts, in
   `.git/config`, `~/.gitconfig`, gh's own config or the environment Claude
   Code passes on, are the owner's and are not read, except the push

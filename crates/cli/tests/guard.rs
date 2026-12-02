@@ -3835,7 +3835,7 @@ fn a_session_cannot_probe_or_print_launch_settings() -> TestResult {
     Ok(())
 }
 
-const ANSWER_REFUSED: [&str; 30] = [
+const ANSWER_REFUSED: [&str; 33] = [
     "osti answer --issue 44",
     "./target/debug/osti answer",
     "timeout 60 osti answer",
@@ -3866,6 +3866,9 @@ const ANSWER_REFUSED: [&str; 30] = [
     "echo answer | parallel",
     "osti check r.jsonl | xargs grep answer",
     "cargo run -p ostinato-cli -- report --title answer",
+    "echo x | xargs -tI{} sh -c '{} answer'",
+    "echo osti | xargs -I{} env {} answer",
+    "echo osti | parallel -j 2 {} answer ::: x",
 ];
 
 const ANSWER_ALLOWED: [&str; 7] = [
