@@ -18,7 +18,8 @@ hands back draft pull requests that already have:
 - green CI on the last commit.
 
 When it is stuck it parks the issue and asks you one question. Every
-attempt is recorded and priced, and each ends with a retro.
+attempt is recorded and priced, and a retro runs before the draft opens
+or before a park after the second fix round.
 Today you merge every pull request yourself.
 
 ## What is real today
@@ -34,7 +35,7 @@ Today you merge every pull request yourself.
 | The ready rules, and carrying on to the next ready issue | Works, [#65](https://github.com/jonyardley/ostinato/issues/65) |
 | The builder, reviewer and QA briefs, with a test for each "Done looks like" line or QA fails the pull request | Works, [#93](https://github.com/jonyardley/ostinato/issues/93) |
 | Up to two fix rounds, each a fresh session, then a park | Works, [#71](https://github.com/jonyardley/ostinato/issues/71) |
-| The retro after every issue | Works, [#72](https://github.com/jonyardley/ostinato/issues/72) |
+| The retro before the draft, or before a park after the fix rounds | Works, [#72](https://github.com/jonyardley/ostinato/issues/72) |
 | The design step: a chosen mockup for a screen issue | Deferred, [#73](https://github.com/jonyardley/ostinato/issues/73) |
 | The risk check, and auto-merge behind it | Deferred, [#75](https://github.com/jonyardley/ostinato/issues/75) |
 | An agent PM that drafts plans for you to approve | Planned, [#84](https://github.com/jonyardley/ostinato/issues/84) |
@@ -186,7 +187,8 @@ lessons line.
 
 ## How it gets better
 
-Every issue ends with a retro that sorts its lessons by kind:
+A retro before each draft, or each park after the fix rounds, sorts the
+attempt's lessons by kind:
 
 - lessons about your product go into your project's docs, in the same
   pull request as the code;
@@ -251,7 +253,8 @@ The run record is one file per project on your Mac, never in a repo
 cannot write it, so its stage, draft and parked lines wait in an outbox
 in its worktree until the loop adds them as the attempt ends. osti
 comments on the issue, as the agent, when it parks it, stops part way or
-finds it not ready.
+finds it not ready, and closes it with a comment once its loop pull
+request has merged.
 
 ## What it costs
 

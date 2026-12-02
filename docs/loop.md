@@ -198,8 +198,8 @@ One build at a time. For each issue:
 
 osti comments on the issue itself, as the agent, not through `osti
 write`: when the issue fails the ready rules, parks, or is stopped part
-way, and under `--issue N` when an earlier attempt's worktree is in the
-way.
+way, under `--issue N` when an earlier attempt's worktree is in the way,
+and when it closes an issue whose loop pull request has merged.
 
 A fix round never resumes a session. The live proof on 27 Nov 2026 showed
 that `claude --bg --resume` on a session still listed starts a copy whose
@@ -579,7 +579,7 @@ session started with that value holds no GitHub token and cannot reach
 GitHub's API, and that osti, as the agent, could push to the project. The
 loop runs `osti guard install`, the probe and `osti guard sandbox-settings`
 in each attempt's worktree before the builder starts, and again in each
-checker's copy. It does not start the session on a non-zero exit, on
+reviewer's and QA's copy of the branch. It does not start the session on a non-zero exit, on
 empty output, or on output that is not one JSON object (#82). Before the
 builder starts, a failure in `osti guard install`, the probe or `osti
 guard sandbox-settings` ends the attempt `failed`, with no park, and

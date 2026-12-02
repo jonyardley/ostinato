@@ -56,7 +56,7 @@ under 800 added lines.
 | Done | 0, 1, 2. Foundation, GitHub from the sandbox, project file (#62, #60 with #53, #63) | The docs and stubs, `osti guard sandbox-settings` and `osti guard probe`, `osti project check` | 1,350 planned, 3,787 actual | Nothing |
 | Done | Lanes 3a, 3b, 3c, 6, 10, 11 and 15, with the flags (#91, #67, #64, #56, #65, #93, #71, #72) | Flags and stubs, spend, start, watch and finish, the ready label guard, the ready rules and pick, the briefs, reviewer and QA, fix rounds and the retro | About 5,200 planned | Nothing |
 | Done | Runs and fixes (#26, #40, #92, #142, #101, #88, #89) | Ostinato's own folder, the ready hook from outside the worktree, the first-run follow-ups through the loop, the first real run on handwritten-daily-notes, the finished-but-blocked state, no token in a session, and two small docs fixes | Not sized | Nothing |
-| 4 | The project's setup (jonyardley/handwritten-daily-notes#15) | Built there: its `ostinato/` folder, labels, agent access, the Keychain item, ruleset | The project's | Nothing |
+| Next | 4. The project's setup, Jon's part (jonyardley/handwritten-daily-notes#15), still open | Built there: its `ostinato/` folder, labels, agent access, the Keychain item, ruleset | The project's | Nothing |
 | Next | 5. The milestone run (#66) | A reviewed and QA'd draft with its retro, or a park, from one command; then tag v0.1.0. docs/milestone-run.md has the steps | Live check | The items in epic #181, and jonyardley/handwritten-daily-notes#15 |
 | Next | Restart pick (#94) | Pick back up a stopped attempt from its branch | Not sized | Nothing; 3b part 2 (#65) is done |
 | Deferred | 12. QA against the mockup (#73) | QA checks a built screen against the chosen mockup | Not sized | The first screen issue |
