@@ -138,9 +138,27 @@ impl ParkCode {
         }
     }
 
+    /// Whether a park with this code ends the whole run: a limit, or a
+    /// cause every later issue would meet too. A `no_draft` park ends it
+    /// only when its site says so.
     #[must_use]
-    pub fn stops_run(self) -> bool {
-        matches!(self, Self::Silence | Self::TimeCap)
+    pub fn ends_run(self) -> bool {
+        match self {
+            Self::PermissionPrompt
+            | Self::SandboxRequest
+            | Self::SessionFailed
+            | Self::NoProcess
+            | Self::NoWorktree
+            | Self::NeedsDecision
+            | Self::Silence
+            | Self::TimeCap => true,
+            Self::InputNeeded
+            | Self::WorkerRequest
+            | Self::DialogOpen
+            | Self::Waiting
+            | Self::NoDraft
+            | Self::FailedRounds => false,
+        }
     }
 
     #[must_use]
@@ -295,10 +313,26 @@ mod tests {
     }
 
     #[test]
-    fn only_silence_and_time_cap_stop_the_run() {
-        for code in ParkCode::ALL {
-            let limit = matches!(code, ParkCode::Silence | ParkCode::TimeCap);
-            assert_eq!(code.stops_run(), limit, "{}", code.as_str());
+    fn each_code_says_whether_it_ends_the_run() {
+        let expected = [
+            (ParkCode::PermissionPrompt, true),
+            (ParkCode::InputNeeded, false),
+            (ParkCode::SandboxRequest, true),
+            (ParkCode::WorkerRequest, false),
+            (ParkCode::DialogOpen, false),
+            (ParkCode::Waiting, false),
+            (ParkCode::SessionFailed, true),
+            (ParkCode::NoProcess, true),
+            (ParkCode::NoDraft, false),
+            (ParkCode::NoWorktree, true),
+            (ParkCode::NeedsDecision, true),
+            (ParkCode::FailedRounds, false),
+            (ParkCode::Silence, true),
+            (ParkCode::TimeCap, true),
+        ];
+        assert_eq!(expected.map(|(code, _)| code), ParkCode::ALL);
+        for (code, ends) in expected {
+            assert_eq!(code.ends_run(), ends, "{}", code.as_str());
         }
     }
 
@@ -307,7 +341,7 @@ mod tests {
         assert_eq!(ParkCode::Silence.outcome(), Outcome::Stalled);
         assert_eq!(ParkCode::TimeCap.outcome(), Outcome::Capped);
         for code in ParkCode::ALL {
-            if !code.stops_run() {
+            if !matches!(code, ParkCode::Silence | ParkCode::TimeCap) {
                 assert_eq!(code.outcome(), Outcome::Parked, "{}", code.as_str());
             }
         }

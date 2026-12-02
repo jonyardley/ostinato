@@ -195,7 +195,9 @@ is a field the format names, so `osti write` refuses it there.
 osti's loop does both for a session that reaches its silence or wall clock
 limit: it writes `parked` with `silence` or `time_cap`, then
 `attempt_ended` with outcome `stalled` or `capped`, then `run_ended` with
-`stopped=silence` or `stopped=time_cap`. At the spend limit it starts no
+`stopped=silence` or `stopped=time_cap`. Any other park that ends the run,
+because every later issue would meet its cause too, writes its own code
+the same way, such as `stopped=sandbox_request`. At the spend limit it starts no
 session and writes `run_ended` with `stopped=spend_cap` and no `parked`
 line, and at the issues per run limit `run_ended` with
 `stopped=issues_cap`.
