@@ -338,3 +338,7 @@ Where the docs live:
 - [docs/guards.md](docs/guards.md): the guard and the sandbox;
 - [docs/milestone-run.md](docs/milestone-run.md): the first milestone run;
 - [docs/repo-hooks.md](docs/repo-hooks.md): this repo's own hooks.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
