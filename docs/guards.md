@@ -242,8 +242,9 @@ Marking ready, merging and pushing to a default branch:
   auto-merge, the risk check work (#75) turns it on by its own route,
   never with the agent's token.
 - `gh api` writes, except to a short allow list. Reads (GET, the default
-  with no fields) go anywhere. A write (any method but GET, or fields or
-  `--input` with no method) may go only to an issue (create or edit), an
+  with no fields and no header) go anywhere. A write (any method but GET,
+  fields or `--input` with no method, or any `-H`, which could override
+  the method) may go only to an issue (create or edit), an
   issue's comments, labels or reactions, a pull request's review comments
   and replies, or a pull request itself when it sets only `title` or
   `body` with `-f` or `-F`. Everything else is refused: merging
@@ -793,12 +794,51 @@ ready or merge, so `eval`, `bash -c`, substitutions and the rest are
 refused on it. A short label such as `ai` makes most gh commands strict;
 that only refuses more.
 
-Allowed: other labels, `--remove-label NAME`, `gh issue list --label
-NAME`, a body or title holding the name, `gh label create NAME`, and a
-DELETE of `issues/<n>/labels/NAME`. Not covered: `gh issue create
---template`, whose template may carry labels the guard cannot see, and
-an issue form or workflow in the repository that adds the label, which
-runs on GitHub, out of the guard's sight.
+Allowed: other labels, `gh issue list --label NAME`, and a body or title
+holding the name. Not covered: `gh issue create --template`, whose
+template may carry labels the guard cannot see, and an issue form or
+workflow in the repository that adds the label, which runs on GitHub,
+out of the guard's sight.
+
+### Label removals
+
+The ready rules accept a label removal by the owner, and a session whose
+agent identity failed open acts as the owner, so it could requeue a
+parked issue by taking `needs-owner` off it (#167). Loop sessions never
+need to remove labels, so every session refuses these, whichever label
+and whatever the marker says:
+
+- `--remove-label` on any `gh issue` or `gh pr` command, before a
+  written `--`.
+- Every `gh label` subcommand but `list`, so `create` too.
+- A `gh api` write that is not a GET to `issues/<n>/labels/NAME`, a
+  DELETE or PUT to `issues/<n>/labels`, and a write to `issues/<n>`
+  with a `labels` field. POST to `issues/<n>/labels` only adds, so it is
+  left to the ready label rules.
+
+It fails closed. `gh issue edit` and `gh pr edit` refuse any computed
+word or pattern, quoted or not, flag or value: `"$@"`, `"${A[@]}"`,
+zsh's `"$A[@]"`, `"${(@f)B}"`, `$=B` and `$^=B` can each expand to
+several words, one of them a `--remove-label` flag, and each new spelling
+found was another way round a parser. Pass text by file (`--body-file`).
+On the issue endpoints above, a computed method, `--input`, `-H`
+whatever the method, `{}` or a computed field are refused too. Any
+`gh api` call with `-H` or `--header` counts as a write, since a header
+such as `X-HTTP-Method-Override: DELETE` can turn a GET into one, so
+`gh api -H 'X-HTTP-Method-Override: DELETE' repos/o/r/labels/x` meets the
+write allowlist and is refused. The reader takes any run of zsh's `=`,
+`^`, `~` and `+` flags after `$` as computed. gh with any word holding "label" makes a line
+strict, as ready or merge does, so these are refused as well: `timeout 5
+gh issue list --label bug`, `bash -c 'gh issue list --label bug'`, and
+`gh pr create --label bug --body "$(cat f)"`. Run them directly and pass
+long text by file. Over-refusals: `gh label ls` (only `list` is known to
+read), `gh api -H 'Accept: application/json'` on an issue's labels or on
+any path outside the write allowlist, and every computed word in
+`gh issue edit` or `gh pr edit`, `--body "$B"` included.
+Repository label writes and GraphQL label mutations need nothing here:
+the write allowlist and the mutation rule refuse them already. Inherited
+limits: curl and other HTTP clients, scripts, workflows or bots, gh
+copied under another name and GitHub MCP tools.
 
 ## Installing it
 
