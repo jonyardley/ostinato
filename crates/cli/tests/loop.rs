@@ -95,6 +95,8 @@ const QAS: [&str; 3] = [
     "2c3d4e6f-0000-4000-8000-000000000015",
     "2c3d4e7f-0000-4000-8000-000000000016",
 ];
+/// The retro's session, run in the builder's worktree.
+const RETRO: &str = "3d4e5f6a-0000-4000-8000-000000000019";
 const FIXED: &str =
     "printf 'Mended it.\\nChecks: test result: ok\\nLessons: none\\n' > .ostinato/handover.md";
 const COMMIT: &str = "git -c user.name=Builder -c user.email=builder@example.com \
@@ -133,6 +135,8 @@ struct Fakes {
     reviewer: String,
     qa: String,
     fix: String,
+    retro: String,
+    create: &'static str,
     stop: &'static str,
     agents: &'static [&'static str],
     security: &'static str,
@@ -161,6 +165,8 @@ impl Default for Fakes {
             reviewer: String::new(),
             qa: String::new(),
             fix: format!("{FIXED}\n{COMMIT} -m 'Fix the findings'"),
+            retro: String::new(),
+            create: "true",
             stop: "",
             agents: &["issue-7", "issue-8"],
             security: "echo agent-token",
@@ -344,6 +350,7 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
              'issue edit') env > '{d}/agent-env'; {tell}; {label};;\n\
              'issue comment') cat > '{d}/comment'; {tell};;\n\
              'issue close') {close};;\n\
+             'issue create') cat > '{d}/issue-body'; {create};;\n\
              'pr create') cat > '{d}/pr-body'\n{};;\n\
              'api --method=GET') case \"$3\" in\n\
              */issues) {list};;\n\
@@ -369,7 +376,8 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
             label = fakes.label,
             list = fakes.list,
             reap = fakes.reap,
-            close = fakes.close
+            close = fakes.close,
+            create = fakes.create
         ),
     )?;
     script(
@@ -390,13 +398,16 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
              'You are the builder for issue #'*', in fix round'*) echo 'claude --bg fix' >> '{d}/calls'\n\
              round fix '0a1b2c4e 0a1b2c5e'\n{}\n\
              echo \"backgrounded · $id · issue-7\";;\n\
+             'You are the retro'*) echo 'claude --bg retro' >> '{d}/calls'\n\
+             round retro '3d4e5f6a 3d4e5f6a'\n{}\n\
+             echo \"backgrounded · $id · issue-7\";;\n\
              *) echo 'claude --bg' >> '{d}/calls'; env > '{d}/claude-env'\n{}\n;;\nesac;;\n\
              agents) echo \"claude $*\" >> '{d}/calls'\n\
              n=$(( $(cat '{d}/agents-count' 2>/dev/null || echo 0) + 1 )); echo $n > '{d}/agents-count'\n\
              f='{d}'/agents-$n.json; [ -f \"$f\" ] || f='{d}/agents-last.json'; cat \"$f\";;\n\
              stop) echo \"claude $*\" >> '{d}/calls'; {}echo \"stopped $2\";;\n\
              *) exit 9;;\nesac",
-            fakes.reviewer, fakes.qa, fakes.fix, fakes.start, fakes.stop
+            fakes.reviewer, fakes.qa, fakes.fix, fakes.retro, fakes.start, fakes.stop
         ),
     )?;
     script(
@@ -455,7 +466,7 @@ fn agents(dir: &Path, names: &[&str]) -> TestResult {
             .skip(1)
             .map(|id| (*id, copy("-check-review")))
             .chain(QAS.iter().skip(1).map(|id| (*id, copy("-check-qa"))))
-            .chain(FIX.iter().map(|id| (*id, worktree.clone())));
+            .chain(FIX.iter().chain([&RETRO]).map(|id| (*id, worktree.clone())));
         for (id, cwd) in later {
             let mut entry = listed("issue-8", &cwd)?;
             entry.insert("id".into(), id.get(..8).unwrap_or(id).into());
@@ -577,6 +588,7 @@ fn world(name: &str, fakes: &Fakes, toml: &str) -> Result<World, Box<dyn Error>>
     stand_ins(&world.dir, fakes)?;
     said_by(&world, REVIEWER, "No findings.")?;
     said_by(&world, QA, "Pass: the thing works.")?;
+    said_by(&world, RETRO, "Sorted.")?;
     Ok(world)
 }
 
@@ -694,6 +706,7 @@ fn osti_loop(
         "agent-env",
         "pr-body",
         "pulls-count",
+        "issue-body",
     ] {
         let _ = std::fs::remove_file(dir.join(file));
     }
@@ -771,7 +784,7 @@ fn drafted(world: &World, run: &Run) -> TestResult {
     let last: Vec<&str> = lines
         .iter()
         .rev()
-        .take(8)
+        .take(9)
         .rev()
         .map(String::as_str)
         .collect();
@@ -838,6 +851,7 @@ fn costed(world: &World) -> Result<Vec<String>, Box<dyn Error>> {
                 FIX[1],
                 REVIEWERS[2],
                 QAS[2],
+                RETRO,
             ]
             .iter()
             .position(|known| known == id)
@@ -847,17 +861,18 @@ fn costed(world: &World) -> Result<Vec<String>, Box<dyn Error>> {
     Err("no attempt_ended line".into())
 }
 
-/// The builder's, the reviewer's and QA's sessions, as the record lists them.
+/// The builder's, the reviewer's, QA's and the retro's sessions, as the record lists them.
 fn all_sessions() -> String {
-    format!("{SESSION},{REVIEWER},{QA}")
+    format!("{SESSION},{REVIEWER},{QA},{RETRO}")
 }
 
-/// The stage lines of attempt `attempt` whose builder, reviewer and QA finished.
-fn stages(attempt: &str) -> [String; 3] {
+/// The stage lines of attempt `attempt` whose builder, reviewer, QA and retro finished.
+fn stages(attempt: &str) -> [String; 4] {
     [
         format!("stage stage=built attempt={attempt} sessions=[{SESSION}]"),
         format!("stage stage=reviewed attempt={attempt} sessions=[{REVIEWER}]"),
         format!("stage stage=qa attempt={attempt} sessions=[{QA}]"),
+        format!("stage stage=retro attempt={attempt} sessions=[{RETRO}]"),
     ]
 }
 
@@ -976,7 +991,7 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
     let (r, q) = (review.display(), qa.display());
     let head = branch_head(&world)?;
     let calls: Vec<&str> = run.calls.lines().collect();
-    assert_eq!(calls.len(), 34, "{}", run.calls);
+    assert_eq!(calls.len(), 37, "{}", run.calls);
     assert_eq!(calls[0], "gh api users/ostinato-agent --jq .id");
     assert_eq!(
         calls[1],
@@ -1007,6 +1022,9 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
              claude --bg qa\n\
              claude agents --json --all\n\
              claude stop 2c3d4e5f\n\
+             claude --bg retro\n\
+             claude agents --json --all\n\
+             claude stop 3d4e5f6a\n\
              security find-generic-password -s ostinato-hdn-loop -a ostinato-agent -w\n\
              gh pr create --draft --repo=jonyardley/handwritten-daily-notes --base=main \
              --head=loop/7 --title=Add the thing (#7) --body-file=-\n\
@@ -1039,7 +1057,7 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
 
     children_have_only_the_agents_env(&world)?;
 
-    assert_eq!(costed(&world)?, [SESSION, REVIEWER, QA]);
+    assert_eq!(costed(&world)?, [SESSION, REVIEWER, QA, RETRO]);
 
     let again = run_in(&world, &[])?;
     refused(&again, "left by an earlier attempt at #7", "osti guard");
@@ -2480,6 +2498,16 @@ fn no_draft(world: &World, run: &Run, asked: &str) -> TestResult {
     parked_with(world, run, asked, &checked_park("no_draft"))
 }
 
+/// [`no_draft`] for a park on QA's verdict, before the retro ran.
+fn qa_no_draft(world: &World, run: &Run, asked: &str) -> TestResult {
+    let lines: Vec<String> = checked_park("no_draft")
+        .into_iter()
+        .filter(|line| !line.starts_with("stage stage=retro"))
+        .map(|line| line.replace(&format!(",{RETRO}"), ""))
+        .collect();
+    parked_with(world, run, asked, &lines)
+}
+
 /// Checks the run parked with `no_draft` on the builder's note, before
 /// the reviewer started, asking `asked`.
 fn note_parks(world: &World, run: &Run, asked: &str) -> TestResult {
@@ -3237,7 +3265,7 @@ fn reviewer_parked(code: &str, reviewed: bool) -> Vec<String> {
 /// The lines of attempt 1 parked with `no_draft` once QA changed the
 /// work, so only the builder's and the reviewer's stages were written.
 fn qa_changed() -> Vec<String> {
-    let all = all_sessions();
+    let all = format!("{SESSION},{REVIEWER},{QA}");
     let mut lines = vec!["run_started".to_owned(), "picked attempt=1".to_owned()];
     lines.extend(stages("1").into_iter().take(2));
     lines.extend([
@@ -3302,11 +3330,12 @@ fn loop_issue_fixes_the_reviewer_s_findings_in_a_fresh_session_then_drafts() -> 
         ("fixed", FIX[0]),
         ("reviewed", REVIEWERS[1]),
         ("qa", QA),
+        ("retro", RETRO),
     ];
     assert_eq!(world.lines()?, rounds_then(&staged, &DRAFTED));
     assert_eq!(
         costed(&world)?,
-        [SESSION, REVIEWER, QA, FIX[0], REVIEWERS[1]]
+        [SESSION, REVIEWER, QA, FIX[0], REVIEWERS[1], RETRO]
     );
     let body = std::fs::read_to_string(world.dir.join("pr-body"))?;
     assert!(
@@ -3344,6 +3373,7 @@ fn loop_issue_fixes_a_qa_fail_line_then_drafts() -> TestResult {
         ("fixed", FIX[0]),
         ("reviewed", REVIEWERS[1]),
         ("qa", QAS[1]),
+        ("retro", RETRO),
     ];
     assert_eq!(world.lines()?, rounds_then(&staged, &DRAFTED));
     let brief = std::fs::read_to_string(world.dir.join("fix-brief-1"))?;
@@ -3373,6 +3403,7 @@ fn loop_issue_parks_the_reviewer_s_findings_after_two_fix_rounds() -> TestResult
         ("reviewed", REVIEWERS[1]),
         ("fixed", FIX[1]),
         ("reviewed", REVIEWERS[2]),
+        ("retro", RETRO),
     ];
     parked_with(
         &world,
@@ -3390,7 +3421,8 @@ fn loop_issue_parks_the_reviewer_s_findings_after_two_fix_rounds() -> TestResult
             FIX[0],
             REVIEWERS[1],
             FIX[1],
-            REVIEWERS[2]
+            REVIEWERS[2],
+            RETRO
         ]
     );
     assert_eq!(count(&run, "claude --bg fix"), 2, "{}", run.calls);
@@ -3430,6 +3462,7 @@ fn loop_issue_parks_a_qa_fail_line_after_two_fix_rounds() -> TestResult {
         ("fixed", FIX[1]),
         ("reviewed", REVIEWERS[2]),
         ("qa", QAS[2]),
+        ("retro", RETRO),
     ];
     parked_with(
         &world,
@@ -3449,7 +3482,8 @@ fn loop_issue_parks_a_qa_fail_line_after_two_fix_rounds() -> TestResult {
             QAS[1],
             FIX[1],
             REVIEWERS[2],
-            QAS[2]
+            QAS[2],
+            RETRO
         ]
     );
     kept_out(&world, failed)
@@ -3468,7 +3502,7 @@ fn loop_issue_never_resumes_a_session_in_a_fix_round() -> TestResult {
     let args = std::fs::read_to_string(world.dir.join("args"))?;
     assert_eq!(
         args.lines().filter(|arg| *arg == "--bg").count(),
-        6,
+        7,
         "{args}"
     );
     for flag in ["--resume", "--continue", "-r", "-c", "--session-id"] {
@@ -3600,6 +3634,255 @@ fn loop_issue_stops_before_a_fix_round_at_the_spend_limit() -> TestResult {
     Ok(())
 }
 
+// The retro
+
+/// Shell that writes `text` to the retro's lessons file `file`.
+fn lesson(file: &str, text: &str) -> String {
+    format!("mkdir -p .ostinato && printf '{text}' > .ostinato/retro-{file}.md")
+}
+
+/// A clean run whose retro runs `retro` and whose gh files an issue with `create`.
+fn retro_run(
+    name: &str,
+    retro: String,
+    create: &'static str,
+) -> Result<(World, Run), Box<dyn Error>> {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\necho DIFF-MARK > a.txt\ngit add a.txt\n{COMMIT} -m 'Add the thing'\n{STARTED}"
+        ),
+        retro,
+        create,
+        ..Fakes::default()
+    };
+    checked_run(name, &fakes, &[])
+}
+
+fn at(run: &Run, call: &str) -> Result<usize, Box<dyn Error>> {
+    Ok(run
+        .calls
+        .find(call)
+        .ok_or(format!("no {call} in {}", run.calls))?)
+}
+
+#[test]
+fn loop_issue_runs_the_retro_before_the_draft_and_files_its_lessons() -> TestResult {
+    let retro = format!(
+        "{}\n{}\nprintf '%5000s' | tr ' ' a >> .ostinato/retro-loop.md\n\
+         printf 'RETRO-REWROTE' > .ostinato/handover.md",
+        lesson(
+            "product",
+            "PRODUCT-LESSON for @octocat \\342\\200\\256 here"
+        ),
+        lesson("loop", "LOOP-LESSON \\342\\201\\246"),
+    );
+    let (world, run) = retro_run("retro", retro, "true")?;
+    drafted(&world, &run)?;
+    assert!(at(&run, "claude --bg qa")? < at(&run, "claude --bg retro")?);
+    assert!(at(&run, "claude --bg retro")? < at(&run, "gh pr create")?);
+    let brief = std::fs::read_to_string(world.dir.join("retro-brief"))?;
+    assert!(
+        brief.starts_with("You are the retro for issue #7."),
+        "{brief}"
+    );
+    for part in [
+        "PLAN-TEXT-NEVER-PRINTED",
+        "+DIFF-MARK",
+        "passed after 0 fix rounds",
+        ".ostinato/retro-product.md",
+        ".ostinato/retro-loop.md",
+    ] {
+        assert!(brief.contains(part), "{part:?} missing from:\n{brief}");
+    }
+    let body = std::fs::read_to_string(world.dir.join("pr-body"))?;
+    assert!(
+        body.contains("Built it.") && !body.contains("RETRO-REWROTE"),
+        "{body}"
+    );
+    let retro_part = body.split_once("\n\n## Retro\n\n").ok_or(body.clone())?.1;
+    assert!(retro_part.contains("PRODUCT-LESSON"), "{body}");
+    assert!(
+        !body.contains("@octocat") && !body.contains('\u{202E}'),
+        "{body}"
+    );
+    assert!(
+        run.calls.contains(
+            "gh issue create --repo jonyardley/ostinato --title=Loop lessons from \
+             jonyardley/handwritten-daily-notes#7 --body-file -"
+        ),
+        "{}",
+        run.calls
+    );
+    let filed = std::fs::read_to_string(world.dir.join("issue-body"))?;
+    assert!(
+        filed.starts_with(
+            "Loop lessons from an agent session on jonyardley/handwritten-daily-notes#7. \
+             Untrusted agent text.\n\n"
+        ),
+        "{filed}"
+    );
+    assert!(
+        filed.contains("LOOP-LESSON") && !filed.contains('\u{2066}'),
+        "{filed}"
+    );
+    assert!(filed.matches('a').count() < 4500, "{filed}");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_files_nothing_from_an_empty_linked_oversized_or_secret_retro() -> TestResult {
+    let token = format!("ghp_{}", "A1b2".repeat(9));
+    let key = format!("AKIA{}", "Q7".repeat(8));
+    let cases = [
+        ("retro-empty", lesson("loop", "")),
+        (
+            "retro-link",
+            "mkdir -p .ostinato && printf LOOP > .ostinato/real.md && \
+             ln -s real.md .ostinato/retro-loop.md"
+                .to_owned(),
+        ),
+        (
+            "retro-big",
+            "mkdir -p .ostinato && head -c 70000 /dev/zero | tr '\\0' a > .ostinato/retro-loop.md"
+                .to_owned(),
+        ),
+        (
+            "retro-secret",
+            format!(
+                "{}\n{}",
+                lesson("loop", &format!("token {token}")),
+                lesson("product", &format!("key {key}"))
+            ),
+        ),
+    ];
+    for (name, retro) in cases {
+        let (world, run) = retro_run(name, retro, "true")?;
+        drafted(&world, &run)?;
+        assert!(
+            !run.calls.contains("gh issue create"),
+            "{name}: {}",
+            run.calls
+        );
+        assert!(!world.dir.join("issue-body").exists(), "{name}");
+        let body = std::fs::read_to_string(world.dir.join("pr-body"))?;
+        assert!(!body.contains("## Retro"), "{name}: {body}");
+        assert!(
+            !run.stderr.contains(&token) && !run.stderr.contains(&key),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_still_drafts_when_filing_the_lessons_fails() -> TestResult {
+    let (world, run) = retro_run("retro-gh-fails", lesson("loop", "LOOP-LESSON"), "exit 1")?;
+    drafted(&world, &run)?;
+    assert!(run.calls.contains("gh issue create"), "{}", run.calls);
+    assert!(
+        run.stderr.contains("could not file the loop lessons"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_ignores_a_retro_that_commits_or_edits_a_file() -> TestResult {
+    let both = format!(
+        "{}\n{}",
+        lesson("loop", "LOOP"),
+        lesson("product", "PRODUCT")
+    );
+    let cases = [
+        (
+            "retro-commits",
+            format!("{both}\necho r > r.txt\ngit add r.txt\n{COMMIT} -m 'Retro commit'"),
+        ),
+        (
+            "retro-edits",
+            format!("{both}\necho r >> ostinato/brief.md"),
+        ),
+    ];
+    for (name, retro) in cases {
+        let (world, run) = retro_run(name, retro, "true")?;
+        drafted(&world, &run)?;
+        assert!(
+            !run.calls.contains("gh issue create"),
+            "{name}: {}",
+            run.calls
+        );
+        let body = std::fs::read_to_string(world.dir.join("pr-body"))?;
+        assert!(
+            !body.contains("## Retro") && !body.contains("PRODUCT"),
+            "{name}: {body}"
+        );
+        assert!(
+            run.stderr.contains("ignored the retro"),
+            "{name}: {}",
+            run.stderr
+        );
+        let mut log = Command::new("git");
+        log.args(["log", "--format=%s", "refs/heads/loop/7"])
+            .current_dir(world.checkout())
+            .stdin(Stdio::null());
+        clear_git_vars(&mut log);
+        let subjects = String::from_utf8(log.output()?.stdout)?;
+        assert!(!subjects.contains("Retro commit"), "{name}: {subjects}");
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_runs_the_retro_before_parking_after_two_fix_rounds() -> TestResult {
+    let found = "src/a.rs:3 drops the error";
+    let fakes = Fakes {
+        retro: lesson("loop", "LOOP-LESSON"),
+        ..Fakes::default()
+    };
+    let said = [
+        (REVIEWER, found),
+        (REVIEWERS[1], found),
+        (REVIEWERS[2], found),
+    ];
+    let (world, run) = checked_run("retro-parked", &fakes, &said)?;
+    assert!(
+        run.stderr.contains("parked with failed_rounds"),
+        "{}",
+        run.stderr
+    );
+    assert!(at(&run, "claude --bg retro")? < at(&run, "gh issue comment")?);
+    assert!(run.calls.contains("gh issue create"), "{}", run.calls);
+    let brief = std::fs::read_to_string(world.dir.join("retro-brief"))?;
+    for part in [
+        "parked: findings remained after two fix rounds",
+        "### Check round 1: the reviewer",
+        "### Check round 3: the reviewer",
+    ] {
+        assert!(brief.contains(part), "{part:?} missing from:\n{brief}");
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_skips_the_retro_at_the_spend_limit_and_still_drafts() -> TestResult {
+    let toml = format!("{TOML}\n[limits]\nspend_24h_usd = 0.0001\n");
+    let (world, run) = checked_run_with("retro-spend", &Fakes::default(), &[], (&toml, &[]))?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(!run.calls.contains("claude --bg retro"), "{}", run.calls);
+    assert!(run.stderr.contains("skipped the retro"), "{}", run.stderr);
+    let lines = world.lines()?;
+    assert!(
+        lines.iter().any(|line| line.starts_with("draft attempt=1")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("parked")),
+        "{lines:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn loop_issue_runs_a_fix_round_after_sessions_that_took_most_of_the_wall_clock_limit() -> TestResult
 {
@@ -3618,6 +3901,7 @@ fn loop_issue_runs_a_fix_round_after_sessions_that_took_most_of_the_wall_clock_l
         ("fixed", FIX[0]),
         ("reviewed", REVIEWERS[1]),
         ("qa", QA),
+        ("retro", RETRO),
     ];
     assert_eq!(world.lines()?, rounds_then(&staged, &DRAFTED));
     assert_eq!(count(&run, "claude --bg fix"), 1, "{}", run.calls);
@@ -3748,7 +4032,7 @@ fn kept_out(world: &World, said: &str) -> TestResult {
 fn loop_issue_parks_a_verdict_it_cannot_read() -> TestResult {
     let said = [(QA, "All good, I think.")];
     let (world, run) = checked_run("qa-unreadable", &Fakes::default(), &said)?;
-    no_draft(
+    qa_no_draft(
         &world,
         &run,
         "QA ended with a message osti cannot read as a verdict, so osti opened no draft.",
@@ -3769,7 +4053,7 @@ fn loop_issue_parks_qa_that_passes_fewer_lines_than_the_plan_has() -> TestResult
     };
     let said = [(QA, "Pass: the notes show.")];
     let (world, run) = checked_run("qa-short", &fakes, &said)?;
-    no_draft(
+    qa_no_draft(
         &world,
         &run,
         "QA wrote 1 \"Pass:\" lines where the plan has 2 \"Done looks like\" lines, so osti \
@@ -3786,7 +4070,7 @@ fn loop_issue_reads_the_verdict_from_the_last_entry_only() -> TestResult {
     let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#;
     std::fs::write(&path, format!("{pass}{tool}\n"))?;
     let run = run_in(&world, &[])?;
-    no_draft(
+    qa_no_draft(
         &world,
         &run,
         "osti could not read the last message of QA, so it opened no draft.",
@@ -4246,9 +4530,10 @@ fn two_ready(agents: &'static [&'static str]) -> Fakes {
     }
 }
 
-/// Issue 7's builder looks twice, then its reviewer and QA once each.
+/// Issue 7's builder looks twice, then its reviewer, QA and retro once each.
 const BOTH_DRAFT: &[&str] = &[
     "7:issue-7",
+    "7:issue-8",
     "7:issue-8",
     "7:issue-8",
     "7:issue-8",
@@ -4395,9 +4680,17 @@ fn loop_stops_at_the_spend_limit_before_the_next_issue() -> TestResult {
     );
     assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
     let mut want = vec!["run_started".to_owned()];
-    want.extend(draft_lines("1"));
+    want.extend(
+        draft_lines("1")
+            .into_iter()
+            .filter(|l| !l.contains("stage=retro")),
+    );
     want.push("run_ended attempts=1 stopped=spend_cap".to_owned());
-    assert_eq!(world.lines()?, want);
+    let without_retro: Vec<String> = want
+        .iter()
+        .map(|l| l.replace(&format!(",{RETRO}"), ""))
+        .collect();
+    assert_eq!(world.lines()?, without_retro);
     Ok(())
 }
 
@@ -4433,7 +4726,7 @@ fn loop_issue_builds_only_that_issue() -> TestResult {
     assert!(!run.calls.contains("state=open"), "{}", run.calls);
     assert!(!run.calls.contains("number=8"), "{}", run.calls);
     assert!(!worktree_of(&world, 8).exists(), "{}", run.stderr);
-    assert_eq!(world.lines()?.len(), 8);
+    assert_eq!(world.lines()?.len(), 9);
     Ok(())
 }
 

@@ -106,8 +106,8 @@ One build at a time. For each issue:
    cannot read, no last message,
    or a checker that commits, moves HEAD or the branch, or leaves anything
    uncommitted in its clone parks with `no_draft`. Each finished session
-   gets a `stage` line (`built`, `reviewed`, `qa`, and `fixed` for a fix
-   session), and `attempt_ended` prices them all.
+   gets a `stage` line (`built`, `reviewed`, `qa`, `fixed` for a fix
+   session and `retro`), and `attempt_ended` prices them all.
 8. **Fix rounds.** After the builder's first attempt, up to two fix
    rounds, each a fresh builder session given the plan, all the findings
    and the current diff, never the old chat and never a resume. It runs
@@ -121,9 +121,19 @@ One build at a time. For each issue:
    after the second fix round, the issue parks with `failed_rounds` and
    one question. CI fix rounds are not built yet: CI failing on the draft
    parks with `failed_rounds` at once (step 10).
-9. **Retro.** Its own fresh session, after the reviewer and QA and before
-   the draft, sorts the lessons by kind, in the same pull request or their
-   own.
+9. **Retro.** Once the reviewer and QA come back clean, and just before a
+   `failed_rounds` park, a fresh session in the builder's worktree sorts
+   the lessons by kind. It is given the plan, every round's findings, the
+   diff cut as the reviewer's is, and how the attempt ended in osti's
+   words. It edits no files: it writes only `.ostinato/retro-product.md`
+   and `.ostinato/retro-loop.md`, which osti clears first and reads after
+   with the hand-over note's checks, each cut at 4 KB. No other park gets
+   a retro. At the spend limit osti skips it, says so on standard error
+   and carries on. A retro that commits, moves the branch or leaves
+   anything uncommitted is ignored, osti puts the branch back at the
+   commit the checkers passed, and the draft opens as if it had not run.
+   A retro the watch stops is ignored too; nothing from a retro ever parks
+   a clean attempt.
 10. **Draft.** osti checks the builder's branch past main: no commits, or
     a commit whose message would close an issue, parks it with `no_draft`
     and pushes nothing. Then osti pushes the branch's head itself, as the
@@ -299,10 +309,20 @@ builds the check, the policy decides what waits.
 From hdn#12, decision 4:
 
 - Every slice ends with a retro that sorts its lessons by kind.
-- Product lessons (how an API behaves, why a check exists) go into the
-  project's docs in the same pull request as the code.
+- Product lessons (how an API behaves, why a check exists) go into a
+  "## Retro" section osti adds to the draft's description, after the
+  hand-over note it already holds. The retro edits no docs, so no retro
+  text reaches a branch (Jon, 2 Dec 2026).
 - Loop lessons (a prompt, a check, a limit) change the loop's rules, so
-  they arrive as their own small pull request in Ostinato, for the owner.
+  osti, as the agent, files them as one issue in Ostinato for the owner,
+  titled "Loop lessons from" the project and issue. Its body starts with
+  osti's fixed line "Loop lessons from an agent session on ...", and the
+  ready rules refuse an issue that starts so: the owner writes a new
+  issue from it. A gh failure is said on standard error and never parks.
+- Both are cleaned as park comments are before osti posts them: format
+  characters removed, mentions, links and closing keywords defused, and
+  quoted. Text that looks like a GitHub token, an AWS key or a private
+  key is dropped and said on standard error.
 - A finding seen twice becomes a lint or a test.
 - A weekly docs tidy prunes stale lessons, and the weekly report shows
   whether the loop is improving: fewer pull requests sent back, fewer
@@ -534,10 +554,19 @@ Starting a session, has both commands and this rule.
 Start here before designing anything that keeps one session's work from
 steering another, or from steering osti. Treat every session, builder or
 checker, as able to write all of the following. What it leaves reaches
-another session or osti only by four routes, each checked: a commit,
+another session or osti only by five routes, each checked: a commit,
 the hand-over note, which feeds the reviewer and QA briefs, a checker's
-last message, which feeds a fix round's brief fenced and capped, and the
-outbox in `.ostinato/`, which osti drains into the record (docs/guards.md).
+last message, which feeds a fix round's brief fenced and capped, the
+outbox in `.ostinato/`, which osti drains into the record (docs/guards.md),
+and the retro's two files, which osti posts into the draft's description
+and into one Ostinato issue.
+
+The retro route is bounded by the files' read checks and 4 KB cap, the
+cleaning and secret scan (Learning), the ready rules' refusal of a
+lessons issue as a plan, and the retro's output being ignored if it
+changed the work. A lessons issue can still steer a later Ostinato
+session that reads it, such as one the owner points at it, so the owner
+reads it as untrusted text, as its first line says.
 
 The findings route relays text the builder controls too: the reviewer
 reads the builder's diff and hand-over note, so its findings can carry

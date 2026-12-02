@@ -51,16 +51,31 @@ pub fn draft_title(issue: u64, issue_title: &str) -> String {
 /// [`BODY_LIMIT`] is cut, and a line outside the quote says so.
 #[must_use]
 pub fn draft_body(note: &str) -> String {
+    draft_body_with(note, "")
+}
+
+/// [`draft_body`] with `tail`, osti's own text, after the note, the note
+/// cut to leave room for it.
+#[must_use]
+pub fn draft_body_with(note: &str, tail: &str) -> String {
     let total = note.chars().count();
-    let whole = body_keeping(note, total, total);
+    let with_tail = |note: &str, keep: usize, total: usize| {
+        let body = body_keeping(note, keep, total);
+        if tail.is_empty() {
+            body
+        } else {
+            format!("{body}\n\n{tail}")
+        }
+    };
+    let whole = with_tail(note, total, total);
     if whole.chars().count() <= BODY_LIMIT {
         return whole;
     }
-    let mut fits = (0, body_keeping(note, 0, total));
+    let mut fits = (0, with_tail(note, 0, total));
     let mut too_long = total;
     while too_long - fits.0 > 1 {
         let keep = fits.0 + (too_long - fits.0) / 2;
-        let body = body_keeping(note, keep, total);
+        let body = with_tail(note, keep, total);
         if body.chars().count() <= BODY_LIMIT {
             fits = (keep, body);
         } else {
@@ -81,6 +96,14 @@ fn body_keeping(note: &str, keep: usize, total: usize) -> String {
         String::new()
     };
     format!("{HEAD}{quoted}{cut_line}")
+}
+
+/// `text` quoted line by line, its mentions, links, references, HTML and
+/// closing keywords defused as the draft's note is.
+#[must_use]
+pub fn defused(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    quote(&defuse(&unclose(&text)))
 }
 
 fn quote(text: &str) -> String {
