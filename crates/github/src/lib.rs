@@ -609,6 +609,37 @@ pub fn comment_with(runner: &impl Runner, issue: &IssueRef, body: &str) -> Resul
     )
 }
 
+/// Closes the issue through `runner`, with `comment` posted as it closes.
+///
+/// # Errors
+///
+/// As [`comment_with`].
+pub fn close_with(
+    runner: &impl Runner,
+    issue: &IssueRef,
+    comment: &str,
+) -> Result<(), GithubError> {
+    issue.check()?;
+    if comment.trim().is_empty() {
+        return Err(GithubError::Invalid("the note is empty".to_owned()));
+    }
+    let number = issue.number.to_string();
+    run(
+        runner,
+        "gh issue close",
+        &[
+            "issue",
+            "close",
+            &number,
+            "--repo",
+            &issue.repo,
+            "--comment",
+            comment,
+        ],
+        "",
+    )
+}
+
 /// Adds `label` to the issue through `runner`.
 ///
 /// # Errors
@@ -1280,6 +1311,29 @@ mod tests {
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_close_posts_its_comment_and_refuses_an_empty_one() {
+        let gh = Fake::answering(|_| Ok(Ran::ok()));
+        let issue = IssueRef::new("jonyardley/intrada", 18);
+        close_with(&gh, &issue, "Merged in #20.").unwrap();
+        assert_eq!(
+            gh.calls(),
+            [(
+                strings(&[
+                    "issue",
+                    "close",
+                    "18",
+                    "--repo",
+                    "jonyardley/intrada",
+                    "--comment",
+                    "Merged in #20."
+                ]),
+                String::new()
+            )]
+        );
+        assert!(close_with(&gh, &issue, " ").is_err());
     }
 
     #[test]

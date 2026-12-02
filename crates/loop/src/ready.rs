@@ -32,12 +32,14 @@ impl<'a> Rules<'a> {
 
 /// What the rules read beyond [`IssueFacts`]: the issues that block this
 /// one, as `#N` or `owner/repo#N` with whether each is open, the comments,
-/// oldest first, and the changes to labels and blockers.
+/// oldest first, the changes to labels and blockers, and the issue's
+/// merged loop pull requests, as `#N`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Extra {
     pub blockers: Vec<(String, bool)>,
     pub comments: Vec<(Option<String>, String)>,
     pub changes: Vec<Change>,
+    pub merged: Vec<String>,
 }
 
 /// A label removed, or a blocker unlinked, by whom and when.
@@ -69,6 +71,8 @@ pub enum NotReady {
     NoDesign(String),
     #[error("it is blocked by {0}, still open")]
     Blocked(String),
+    #[error("its loop pull request {0} already merged, so its work is done")]
+    Merged(String),
     #[error("it carries the {0} label, so it waits for the owner")]
     NeedsOwner(String),
     #[error("{what} by {by} after the {label} label was added, and only the owner may do that")]
@@ -125,6 +129,9 @@ pub fn check(facts: &IssueFacts, plan: &str, extra: &Extra, rules: &Rules<'_>) -
         .collect();
     if !open.is_empty() {
         failed.push(NotReady::Blocked(open.join(", ")));
+    }
+    if !extra.merged.is_empty() {
+        failed.push(NotReady::Merged(extra.merged.join(", ")));
     }
     if facts
         .labels
@@ -320,6 +327,7 @@ pub fn extra(json: &str, repo: &str) -> Result<Extra, String> {
         blockers,
         comments,
         changes,
+        merged: Vec::new(),
     })
 }
 
@@ -866,6 +874,7 @@ mod tests {
                 blockers: vec![("#5".into(), true), ("other/repo#6".into(), false)],
                 comments: vec![(None, "Hi".into()), (Some("agent".into()), "Yes".into())],
                 changes: Vec::new(),
+                merged: Vec::new(),
             })
         );
         let partial = format!(
