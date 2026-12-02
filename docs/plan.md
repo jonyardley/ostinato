@@ -113,7 +113,9 @@ merged, so their areas now belong to the foundation.
 
 A lane that builds a stubbed command replaces that command's not-built-yet
 test, in its own tests file, with its real tests, and asks the foundation,
-in its pull request, for any new flag in main.rs.
+in its pull request, for any new flag in main.rs. The weekly report lane (#4)
+names its command and crate entries for main.rs, cmd/mod.rs and both
+Cargo.toml files in its pull request, and the foundation adds them.
 
 Cargo.lock is shared and only cargo writes it. A lane that needs a new
 dependency adds it to its own crate's Cargo.toml and commits the Cargo.lock
