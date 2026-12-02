@@ -63,7 +63,6 @@ const SECURITY_VAR: &str = "OSTINATO_LOOP_SECURITY";
 
 const POLL_VAR: &str = "OSTINATO_LOOP_POLL_SECS";
 const STARTED_AGO_VAR: &str = "OSTINATO_LOOP_STARTED_AGO";
-const ATTEMPT_AGO_VAR: &str = "OSTINATO_LOOP_ATTEMPT_AGO";
 const CI_POLL_VAR: &str = "OSTINATO_LOOP_CI_POLL_SECS";
 const CI_LIMIT_VAR: &str = "OSTINATO_LOOP_CI_LIMIT_SECS";
 const DIFF_CAP_VAR: &str = "OSTINATO_LOOP_DIFF_CAP";
@@ -357,7 +356,7 @@ impl Setup<'_> {
             worktree: &worktree.path,
             dirs: self.dirs,
             limits: self.limits,
-            started: now().saturating_sub(debug_number(ATTEMPT_AGO_VAR).unwrap_or(0)),
+            started: 0,
             interrupt: self.interrupt,
             every: poll_every(),
             note: true,
@@ -960,26 +959,14 @@ impl ParkIn<'_> {
         Ok(note)
     }
 
-    /// Parks before fix round `round` when the attempt has run for the
-    /// wall clock limit since its builder started, or the spend in the
-    /// record's window plus this attempt's sessions reached the spend
-    /// limit; the first stops the run with `time_cap`, the second with
-    /// `spend_cap`.
+    /// Parks before fix round `round` when the spend in the record's
+    /// window plus this attempt's sessions reached the spend limit, the
+    /// run limit osti also checks before each issue, and stops the run
+    /// with `spend_cap`. `launch` holds each fix session to the wall clock
+    /// limit on its own.
     fn at_a_limit(&self, round: u32, watch: Watch<'_>, spent: &Spent) -> Option<String> {
         let (sessions, priced) = (&spent.sessions, &spent.priced);
         let limits = watch.limits;
-        if now().saturating_sub(watch.started) >= limits.session_seconds() {
-            let asked = format!(
-                "The attempt reached the wall clock limit of {} hours before fix round \
-                 {round}, so osti started no fix session, opened no draft and stopped the \
-                 run. Should the plan be split into smaller issues?",
-                limits.session_hours
-            );
-            let why = format!("the attempt reached the wall clock limit before fix round {round}");
-            let asked = Some((asked.as_str(), asked.as_str()));
-            let code = ParkCode::TimeCap;
-            return Some(self.park(code, Opened::Not, asked, Some(&why), sessions, priced));
-        }
         let read = read_spend(&self.log.path, now(), SPEND_WINDOW_HOURS);
         let this: f64 = priced.values().sum();
         let past = match spend_gate(&read, limits.spend_24h_usd) {

@@ -428,12 +428,14 @@ What osti does at each limit today:
   Past it, osti writes `run_ended` with `stopped=spend_cap`, after
   `run_started` when no issue came before, and starts nothing more.
 - **Before each fix round.** One attempt can run up to nine sessions, so
-  osti checks both limits again before each fix session. Once the attempt
-  has run for the wall clock limit since its builder started, it parks
-  with `time_cap` and stops the run as above. Once the record's spend
-  plus this attempt's priced sessions reaches the spend limit, it parks
-  with `no_draft` and writes `run_ended` with `stopped=spend_cap`. A
-  session osti could not price adds nothing to this second figure.
+  osti checks the spend limit again before each fix session, the same
+  run limit it checks before each issue. Once the record's spend plus
+  this attempt's priced sessions reaches it, osti parks with `no_draft`
+  and writes `run_ended` with `stopped=spend_cap`. A session osti could
+  not price adds nothing to that figure. The wall clock limit is per
+  session, so it is not checked here: the fix session gets its own, as
+  every session does. Issues per run is not checked either, since the
+  fix round belongs to an issue already counted.
 - **Issues per run.** Before each issue osti counts the attempts the run
   has made, parks included and skipped issues not. At the limit it writes
   `run_ended` with `stopped=issues_cap`. `osti loop --issue N` makes one
@@ -539,10 +541,11 @@ outbox in `.ostinato/`, which osti drains into the record (docs/guards.md).
 
 The findings route relays text the builder controls too: the reviewer
 reads the builder's diff and hand-over note, so its findings can carry
-the builder's words into the fix session's brief. Three things contain
-it. The guard holds the fix session to the builder's sandbox, the files
-limit keeps it to the plan's files, and the next round's check parks
-any commit that changes a Claude file before a checker reads it.
+the builder's words into the fix session's brief. Two things contain
+it. The guard holds the fix session to the builder's sandbox, and the
+next round's check parks any commit that changes a Claude file before
+a checker reads it. The fix brief also tells the session to edit only
+the plan's files, but that is an instruction, and nothing enforces it.
 
 - **Its own folder.** Every file, tracked, untracked or ignored, nested
   repositories, and index flags such as skip-worktree. The checkers never

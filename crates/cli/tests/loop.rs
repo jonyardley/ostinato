@@ -3601,28 +3601,26 @@ fn loop_issue_stops_before_a_fix_round_at_the_spend_limit() -> TestResult {
 }
 
 #[test]
-fn loop_issue_stops_before_a_fix_round_at_the_wall_clock_limit() -> TestResult {
-    let said = [(REVIEWER, "src/a.rs:3 drops the error")];
-    let toml = format!("{TOML}{LIMITS}");
-    let env = [("OSTINATO_LOOP_ATTEMPT_AGO", "3601")];
+fn loop_issue_runs_a_fix_round_after_sessions_that_took_most_of_the_wall_clock_limit() -> TestResult
+{
+    let said = [
+        (REVIEWER, "src/a.rs:3 drops the error"),
+        (REVIEWERS[1], "No findings."),
+        (FIX[0], "Fixed."),
+    ];
+    let toml = format!("{TOML}\n[limits]\nsession_hours = 1\nsilence_minutes = 120\n");
+    let env = [("OSTINATO_LOOP_STARTED_AGO", "3000")];
     let (world, run) = checked_run_with("fix-time", &Fakes::default(), &said, (&toml, &env))?;
-    let staged = [("built", SESSION), ("reviewed", REVIEWER)];
-    let mut lines = rounds_then(
-        &staged,
-        &[
-            "parked attempt=1 reason=time_cap",
-            "attempt_ended attempt=1 outcome=capped",
-        ],
-    );
-    lines.pop();
-    lines.push("run_ended attempts=1 stopped=time_cap".to_owned());
-    parked_with(
-        &world,
-        &run,
-        "The attempt reached the wall clock limit of 1 hours before fix round 1",
-        &lines,
-    )?;
-    assert_eq!(count(&run, "claude --bg fix"), 0, "{}", run.calls);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let staged = [
+        ("built", SESSION),
+        ("reviewed", REVIEWER),
+        ("fixed", FIX[0]),
+        ("reviewed", REVIEWERS[1]),
+        ("qa", QA),
+    ];
+    assert_eq!(world.lines()?, rounds_then(&staged, &DRAFTED));
+    assert_eq!(count(&run, "claude --bg fix"), 1, "{}", run.calls);
     Ok(())
 }
 
