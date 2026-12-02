@@ -30,7 +30,9 @@ use ostinato_loop::lines::{
     AttemptRef, Stamp, Stop, attempt_ended, park_lines, picked, run_ended, run_started,
     stage as stage_line,
 };
-use ostinato_loop::park::{DraftAt, ParkCode, no_commit_question, no_commit_record};
+use ostinato_loop::park::{
+    DraftAt, ParkCode, no_commit_question, no_commit_record, usage_limit_question,
+};
 use ostinato_loop::price::price_sessions;
 use ostinato_loop::ready::{self, Rules, Tell};
 use ostinato_loop::reap::{self, REAP_QUERY};
@@ -1078,6 +1080,16 @@ impl ParkIn<'_> {
                     format!("{said}{stopped}")
                 }
             },
+            Watched::Park(ParkCode::UsageLimit, detail) => {
+                let made = role == "builder" && stopped.is_empty();
+                let fresh = made
+                    && matches!(
+                        no_commit(worktree, cut, (watch.dirs, None), None),
+                        Some((_, Opened::Not))
+                    );
+                let said = self.usage_limited(detail.as_deref(), fresh, sessions, priced);
+                format!("{said}{stopped}")
+            }
             Watched::Park(code, detail) => {
                 let watched = (*code, detail.as_deref());
                 let cut = cut.filter(|_| stopped.is_empty());
@@ -1772,6 +1784,11 @@ fn unresolved(id: &SessionId, why: &str) {
 /// local path. A draft that may be open keeps its branch on GitHub, since
 /// deleting the branch would close an unreviewed draft.
 fn leftovers(worktree: &Worktree, opened: Opened) -> String {
+    leftovers_before(worktree, opened, "Before adding the ready label again")
+}
+
+/// [`leftovers`], led by `before` in place of re-adding the ready label.
+fn leftovers_before(worktree: &Worktree, opened: Opened, before: &str) -> String {
     let folder = worktree
         .path
         .strip_prefix(&worktree.checkout)
@@ -1780,23 +1797,22 @@ fn leftovers(worktree: &Worktree, opened: Opened) -> String {
     let branch = &worktree.branch;
     match opened {
         Opened::Draft(pr) => format!(
-            "The draft pull request #{pr} is left open for review. Before adding the ready \
-             label again, close the draft, delete the branch `{branch}` on GitHub, and remove \
+            "The draft pull request #{pr} is left open for review. {before}, close the draft, delete the branch `{branch}` on GitHub, and remove \
              the worktree `{folder}` and the branch `{branch}` in the checkout, or the next run \
              cannot start."
         ),
         Opened::Unknown => format!(
-            "Before adding the ready label again, remove the worktree `{folder}` and the branch \
+            "{before}, remove the worktree `{folder}` and the branch \
              `{branch}` in the checkout, or the next run cannot start."
         ),
-        Opened::Not => format!(
-            "Before adding the ready label again, remove the worktree `{folder}` in the checkout \
+        Opened::Not | Opened::Fresh => format!(
+            "{before}, remove the worktree `{folder}` in the checkout \
              and the branch `{branch}`, there and on GitHub, or the next run cannot start."
         ),
         Opened::NotUncommitted => format!(
             "{} {}",
             uncommitted_work(worktree),
-            leftovers(worktree, Opened::Not)
+            leftovers_before(worktree, Opened::Not, before)
         ),
     }
 }
@@ -2058,6 +2074,8 @@ struct Built<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Opened {
     Not,
+    /// Not tried, and the attempt left nothing worth keeping.
+    Fresh,
     NotUncommitted,
     Unknown,
     Draft(u64),
@@ -2101,7 +2119,7 @@ impl ParkIn<'_> {
             log.issue
         );
         let told = match opened {
-            Opened::Not | Opened::NotUncommitted => None,
+            Opened::Not | Opened::Fresh | Opened::NotUncommitted => None,
             Opened::Unknown => Some(
                 "osti loop was stopped while it opened the draft pull request for this issue, \
                  so a draft may be open. Review it or close it by hand."
@@ -2880,17 +2898,31 @@ impl ParkIn<'_> {
             }
         }
         let asked = asked.map_or_else(|| code.question(None, &at), |(told, _)| told.to_owned());
+        let (before, label) = if code.keeps_ready() {
+            ("Before the next run", None)
+        } else {
+            (
+                "Before adding the ready label again",
+                Some(self.settings.labels.needs_owner.as_str()),
+            )
+        };
+        let left = |opened| leftovers_before(self.worktree, opened, before);
         let left = match (open, opened) {
             (Some(pr), Opened::NotUncommitted) => format!(
                 "{} {}",
                 uncommitted_work(self.worktree),
-                leftovers(self.worktree, Opened::Draft(pr))
+                left(Opened::Draft(pr))
             ),
-            (Some(pr), _) => leftovers(self.worktree, Opened::Draft(pr)),
-            (None, _) => leftovers(self.worktree, opened),
+            (Some(pr), _) => left(Opened::Draft(pr)),
+            (None, _) => left(opened),
         };
-        let question = format!("{asked}\n\n{left}");
-        let untold = self.tell(Some(&self.settings.labels.needs_owner), &question);
+        let cleared =
+            (open.is_none() && opened == Opened::Fresh).then(|| unmake_all(self.worktree));
+        let question = match &cleared {
+            Some((true, _)) => asked,
+            _ => format!("{asked}\n\n{left}"),
+        };
+        let untold = self.tell(label, &question);
         if !untold.reached {
             for line in &mut lines {
                 if matches!(line.event, Event::Parked { .. }) {
@@ -2904,6 +2936,8 @@ impl ParkIn<'_> {
         }
         let mut said = if code == ParkCode::NoWorktree {
             format!("{} parked with {}", log.item, code.as_str())
+        } else if let Some((_, removed)) = cleared {
+            format!("{} parked with {}; {removed}", log.item, code.as_str())
         } else {
             format!(
                 "{} parked with {}; the worktree {} and the branch {} are left for the owner to read",
@@ -2930,6 +2964,9 @@ impl ParkIn<'_> {
         sessions: &[String],
         priced: &BTreeMap<String, f64>,
     ) -> String {
+        if code == ParkCode::UsageLimit {
+            return self.usage_limited(detail, false, sessions, priced);
+        }
         let transcript = (dirs, own.first().map(String::as_str));
         let (asked, opened) = (code == ParkCode::Waiting)
             .then(|| no_commit(self.worktree, cut, transcript, detail))
@@ -2939,6 +2976,27 @@ impl ParkIn<'_> {
             .as_ref()
             .map(|asked| (asked.told.as_str(), asked.recorded.as_str()));
         self.park(code, opened, asked, detail, sessions, priced)
+    }
+
+    /// Parks a session Claude's usage limit stopped, asking `asked`. Only a
+    /// `fresh` attempt, whose first builder made nothing and was stopped,
+    /// loses its worktree and branch; any other keeps them for the owner.
+    fn usage_limited(
+        &self,
+        asked: Option<&str>,
+        fresh: bool,
+        sessions: &[String],
+        priced: &BTreeMap<String, f64>,
+    ) -> String {
+        let opened = if fresh {
+            Opened::Fresh
+        } else if uncommitted(&self.worktree.path, "HEAD") {
+            Opened::NotUncommitted
+        } else {
+            Opened::Not
+        };
+        let asked = asked.map(|asked| (asked, asked));
+        self.park(ParkCode::UsageLimit, opened, asked, None, sessions, priced)
     }
 
     /// A worktree or branch left by an earlier attempt: no attempt starts,
@@ -3122,18 +3180,33 @@ impl Watch<'_> {
             if self.interrupt.raised() {
                 return Watched::Interrupted;
             }
-            match look.said {
-                Ok(Verdict::Running) => misses = 0,
-                Ok(Verdict::Finished) => return Watched::Finished,
-                Ok(Verdict::Park(code)) => return Watched::Park(code, look.waiting_for),
+            let ended = match look.said {
+                Ok(Verdict::Running) => {
+                    misses = 0;
+                    None
+                }
+                Ok(Verdict::Finished) if self.note => return Watched::Finished,
+                Ok(Verdict::Finished) => Some(Watched::Finished),
+                Ok(Verdict::Park(code)) => Some(Watched::Park(code, look.waiting_for)),
                 Err((code, why)) => {
                     misses += 1;
-                    if misses > POLL_ERRORS_TOLERATED {
-                        return Watched::Park(code, Some(why));
-                    }
+                    (misses > POLL_ERRORS_TOLERATED).then_some(Watched::Park(code, Some(why)))
                 }
+            };
+            if let Some(ended) = ended {
+                return self.limited(sessions).unwrap_or(ended);
             }
         }
+    }
+
+    /// A `usage_limit` park, with its question, when Claude's usage limit
+    /// stopped the session; checked whenever the session stops, before
+    /// what its state says.
+    fn limited(&self, sessions: &[String]) -> Option<Watched> {
+        let id = sessions.first()?;
+        let limit = session::usage_limit(self.dirs, self.worktree, id)?;
+        let asked = usage_limit_question(limit.resets_at);
+        Some(Watched::Park(ParkCode::UsageLimit, Some(asked)))
     }
 
     fn pause(&self) {
@@ -3598,6 +3671,11 @@ fn is_login(name: &str) -> bool {
 /// Removes the worktree and its branch after a later step stopped, and
 /// says what was removed or what is left.
 fn unmake(worktree: &Worktree) -> String {
+    unmake_all(worktree).1
+}
+
+/// [`unmake`], first saying whether both the worktree and the branch went.
+fn unmake_all(worktree: &Worktree) -> (bool, String) {
     let path = worktree.path.display();
     let branch = &worktree.branch;
     let folder = checked(
@@ -3616,7 +3694,7 @@ fn unmake(worktree: &Worktree) -> String {
         git_in(&worktree.checkout, &["branch", "-D", branch]),
         "git branch -D",
     );
-    match (folder, deleted) {
+    let said = match (&folder, &deleted) {
         (Ok(_), Ok(_)) => format!("removed the worktree {path} and the branch {branch}"),
         (Err(why), Ok(_)) => {
             format!("removed the branch {branch}, but the worktree {path} is left: {why}")
@@ -3627,7 +3705,8 @@ fn unmake(worktree: &Worktree) -> String {
         (Err(one), Err(two)) => {
             format!("the worktree {path} and the branch {branch} are left: {one}; {two}")
         }
-    }
+    };
+    (folder.is_ok() && deleted.is_ok(), said)
 }
 
 /// The file osti leaves in a checker's clone's git folder, so a leftover

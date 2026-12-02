@@ -5370,6 +5370,169 @@ fn loop_ends_the_run_at_a_sandbox_park_and_leaves_the_next_issue() -> TestResult
     Ok(())
 }
 
+/// Copies the hand-written transcript `name` where issue 7's session finds it.
+fn session_transcript(world: &World, name: &str) -> TestResult {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/session")
+        .join(name);
+    let folder = project_dir(world);
+    std::fs::create_dir_all(&folder)?;
+    std::fs::copy(fixture, folder.join(format!("{SESSION}.jsonl")))?;
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_at_the_usage_limit_and_leaves_the_issue_ready() -> TestResult {
+    for (name, file, resets) in [
+        (
+            "usage-five-hour",
+            "usage-limit-five-hour.jsonl",
+            "2027-01-15T09:00:00Z",
+        ),
+        (
+            "usage-weekly",
+            "usage-limit-weekly.jsonl",
+            "2027-01-19T23:06:40Z",
+        ),
+    ] {
+        let fakes = Fakes {
+            start: STARTED.to_owned(),
+            ..two_ready(&["7:issue-8"])
+        };
+        let world = world(name, &fakes, TOML)?;
+        session_transcript(&world, file)?;
+        let run = run_ready(&world, &[])?;
+        ended_at_seven(&world, &run, "parked with usage_limit");
+        let want = [
+            "run_started".to_owned(),
+            "picked attempt=1".to_owned(),
+            format!("parked attempt=1 reason=usage_limit sessions=[{SESSION}]"),
+            format!("attempt_ended attempt=1 outcome=capped sessions=[{SESSION}]"),
+            "run_ended attempts=1 stopped=usage_limit".to_owned(),
+        ];
+        assert_eq!(world.lines()?, want);
+        assert!(!run.calls.contains("--add-label"), "{}", run.calls);
+        assert!(!run.calls.contains("--remove-label"), "{}", run.calls);
+        assert_eq!(run.calls.matches("gh issue comment 7 ").count(), 1);
+        assert_eq!(run.calls.matches("gh issue comment").count(), 1);
+        let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+        assert_eq!(
+            comment,
+            format!(
+                "Claude's usage limit stopped the session, so osti stopped the run and left the \
+                 issue ready. It resets at {resets}. Should the loop run again once the limit \
+                 resets?"
+            )
+        );
+        assert!(!worktree_of(&world, 7).exists(), "{}", run.stderr);
+        assert!(!has_branch(&world.checkout()), "{}", run.stderr);
+        let removed = "removed the worktree";
+        assert!(run.stderr.contains(removed), "{}", run.stderr);
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_keeps_the_builders_work_when_the_usage_limit_stops_it() -> TestResult {
+    let kept = "Before the next run, remove the worktree \
+                `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch \
+                `loop/7`, there and on GitHub, or the next run cannot start.";
+    let uncommitted = "The worktree `.claude/worktrees/handwritten-daily-notes-7` holds \
+                       uncommitted work: commit or copy it before removing the worktree.";
+    for (name, start, left) in [
+        (
+            "usage-committed",
+            format!("{COMMIT} -m 'Add half'\n{STARTED}"),
+            String::new(),
+        ),
+        (
+            "usage-uncommitted",
+            format!("touch half.txt\n{STARTED}"),
+            uncommitted.to_owned(),
+        ),
+    ] {
+        let fakes = Fakes {
+            start,
+            ..two_ready(&["7:issue-8"])
+        };
+        let world = world(name, &fakes, TOML)?;
+        session_transcript(&world, "usage-limit-five-hour.jsonl")?;
+        let run = run_ready(&world, &[])?;
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert!(
+            run.stderr.contains("parked with usage_limit"),
+            "{}",
+            run.stderr
+        );
+        assert!(worktree_of(&world, 7).exists(), "{}", run.stderr);
+        assert!(has_branch(&world.checkout()), "{}", run.stderr);
+        assert!(!run.calls.contains("--add-label"), "{}", run.calls);
+        let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+        let ends = if left.is_empty() {
+            format!("\n\n{kept}")
+        } else {
+            format!("\n\n{left} {kept}")
+        };
+        assert!(comment.ends_with(&ends), "{comment}");
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_keeps_the_worktree_when_a_limited_session_cannot_be_stopped() -> TestResult {
+    let fakes = Fakes {
+        start: STARTED.to_owned(),
+        stop: "[ \"$2\" = 0a1b2c3d ] && { echo 'no such session' >&2; exit 3; }; ",
+        ..two_ready(&["7:issue-8"])
+    };
+    let world = world("usage-unstoppable", &fakes, TOML)?;
+    session_transcript(&world, "usage-limit-five-hour.jsonl")?;
+    let run = run_ready(&world, &[])?;
+    ended_at_seven(&world, &run, "parked with usage_limit");
+    let unstopped = "osti could not stop session 0a1b2c3d";
+    assert!(run.stderr.contains(unstopped), "{}", run.stderr);
+    assert!(
+        !run.stderr.contains("removed the worktree"),
+        "{}",
+        run.stderr
+    );
+    assert!(worktree_of(&world, 7).exists(), "{}", run.stderr);
+    assert!(has_branch(&world.checkout()), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    let kept = "Before the next run, remove the worktree \
+                `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch \
+                `loop/7`, there and on GitHub, or the next run cannot start.";
+    assert!(comment.ends_with(&format!("\n\n{kept}")), "{comment}");
+    Ok(())
+}
+
+#[test]
+fn loop_finishes_a_builder_that_wrote_its_note_before_the_usage_limit() -> TestResult {
+    let world = world("usage-after-note", &Fakes::default(), TOML)?;
+    session_transcript(&world, "usage-limit-five-hour.jsonl")?;
+    let run = run_in(&world, &OWNER_ENV)?;
+    drafted(&world, &run)?;
+    assert!(!run.stderr.contains("usage_limit"), "{}", run.stderr);
+    assert!(
+        !world
+            .lines()?
+            .iter()
+            .any(|line| line.contains("usage_limit")),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_still_parks_a_session_that_ended_normally_with_no_note() -> TestResult {
+    let world = world("usage-control", &session(&["issue-8"]), TOML)?;
+    session_transcript(&world, "ended-no-note.jsonl")?;
+    let run = run_in(&world, &[])?;
+    let lines = ended("no_draft", "parked", None);
+    parked(&world, &run, ParkCode::NoDraft, &as_strs(&lines))
+}
+
 #[test]
 fn loop_skips_an_issue_that_is_not_ready_and_says_why_on_it() -> TestResult {
     let not_ready = issue(PLAN, "jonyardley", "10:00", "someone-else");
