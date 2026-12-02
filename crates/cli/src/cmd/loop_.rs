@@ -27,6 +27,7 @@ use ostinato_loop::interrupt::Interrupt;
 use ostinato_loop::limits::{Limits, SPEND_WINDOW_HOURS};
 use ostinato_loop::lines::{
     AttemptRef, Stamp, Stop, attempt_ended, park_lines, picked, run_ended, run_started,
+    stage as stage_line,
 };
 use ostinato_loop::park::{ParkCode, no_commit_question, no_commit_record};
 use ostinato_loop::price::price_sessions;
@@ -35,11 +36,13 @@ use ostinato_loop::reap::{self, REAP_QUERY};
 use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId};
 use ostinato_loop::spend::spend_gate;
 use ostinato_loop::start::{
-    AgentEnv, BriefInput, HANDOVER_FILE, SandboxValue, SessionCommand, Worktree, WorktreeError,
-    agent_env, branch_for, builder_brief, builder_command, clear_handover, missing_lines,
-    read_handover, sandbox_value, unfinished_question,
+    AgentEnv, BriefInput, DIFF_CAP, HANDOVER_FILE, NO_RUN, QaInput, ReviewerInput, SandboxValue,
+    SessionCommand, Worktree, WorktreeError, agent_env, branch_for, builder_brief, builder_command,
+    capped_diff, clear_handover, missing_lines, qa_brief, read_handover, reviewer_brief, run_part,
+    sandbox_value, unfinished_question,
 };
 use ostinato_loop::trust::{Act, IssueFacts, Labelled};
+use ostinato_loop::verdict::{Checker, changed_question, read_verdict, verdict_question};
 use ostinato_loop::watch::{HandOver, SessionState, SessionTimes, Verdict, decide};
 use ostinato_project::CheckOptions;
 use ostinato_record::{
@@ -60,6 +63,7 @@ const POLL_VAR: &str = "OSTINATO_LOOP_POLL_SECS";
 const STARTED_AGO_VAR: &str = "OSTINATO_LOOP_STARTED_AGO";
 const CI_POLL_VAR: &str = "OSTINATO_LOOP_CI_POLL_SECS";
 const CI_LIMIT_VAR: &str = "OSTINATO_LOOP_CI_LIMIT_SECS";
+const DIFF_CAP_VAR: &str = "OSTINATO_LOOP_DIFF_CAP";
 
 /// How often osti reads the draft's checks, and for how long at most.
 const CI_POLL_SECS: i64 = 60;
@@ -344,20 +348,6 @@ impl Setup<'_> {
             Err(err) => return Err(log.failed(format!("{err}; {}", unmake(&worktree))).into()),
         };
 
-        let brief = builder_brief(&BriefInput {
-            issue,
-            plan,
-            project_brief: &self.project.brief,
-            checks: &settings.commands.checks,
-        });
-        let command = builder_command(&sandbox, &brief, &worktree.path, &log.run);
-        eprintln!(
-            "osti loop: #{issue} is ready to start: {} in {}, run {}, with a brief of {} characters",
-            self.claude.display(),
-            command.dir.display(),
-            log.run,
-            brief.chars().count()
-        );
         let watch = Watch {
             claude: self.claude,
             worktree: &worktree.path,
@@ -366,8 +356,18 @@ impl Setup<'_> {
             started: 0,
             interrupt: self.interrupt,
             every: poll_every(),
+            note: true,
         };
-        builder(&park_in, &command, watch, title)
+        let checking = Checking {
+            osti: self.osti,
+            env: self.env,
+            sandbox: &sandbox,
+            plan,
+            brief: &self.project.brief,
+            checks: &settings.commands.checks,
+            qa: self.project.qa.as_deref(),
+        };
+        builder(&park_in, watch, title, &checking)
     }
 }
 
@@ -456,77 +456,49 @@ fn accounts(settings: &ostinato_project::Settings) -> Result<(), String> {
 
 fn builder(
     park_in: &ParkIn<'_>,
-    command: &SessionCommand,
-    mut watch: Watch<'_>,
+    watch: Watch<'_>,
     title: &str,
+    checking: &Checking<'_>,
 ) -> CmdResult {
     let (log, worktree, issue) = (park_in.log, park_in.worktree, park_in.log.issue);
-    let none = BTreeMap::new();
-    if watch.interrupt.raised() {
-        let why = format!("osti loop was stopped before #{issue}'s session started");
-        return Err(log
-            .ended(
-                Outcome::Cancelled,
-                &[],
-                &none,
-                format!("{why}; {}", unmake(worktree)),
-            )
-            .into());
-    }
-    watch.started = now().saturating_sub(debug_number(STARTED_AGO_VAR).unwrap_or(0));
+    let brief = builder_brief(&BriefInput {
+        issue,
+        plan: checking.plan,
+        project_brief: checking.brief,
+        checks: checking.checks,
+    });
+    let command = builder_command(checking.sandbox, &brief, &worktree.path, &log.run);
+    eprintln!(
+        "osti loop: #{issue} is ready to start: {} in {}, run {}, with a brief of {} characters",
+        watch.claude.display(),
+        command.dir.display(),
+        log.run,
+        brief.chars().count()
+    );
     let cut = head_of(&worktree.path);
-    let id = match session::start(command, watch.claude) {
-        Ok(id) => id,
-        Err(err @ (SessionError::Untrusted { .. } | SessionError::NotProgram { .. })) => {
-            return Err(log.failed(format!("{err}; {}", unmake(worktree))).into());
-        }
-        Err(err) if watch.interrupt.raised() => {
-            return Err(log
-                .ended(
-                    Outcome::Cancelled,
-                    &[],
-                    &none,
-                    format!("osti loop was stopped: {err}"),
-                )
-                .into());
-        }
-        Err(err) => {
-            return Err(park_in
-                .park(
-                    ParkCode::SessionFailed,
-                    Opened::Not,
-                    None,
-                    Some(&err.to_string()),
-                    &[],
-                    &none,
-                )
-                .into());
-        }
-    };
-
-    let mut sessions = vec![id.as_str().to_owned()];
-    let outcome = watch.run(&id, &mut sessions);
-    let (stopped, priced) = stop_and_price(&watch, &id, &mut sessions, &worktree.path);
+    let mut spent = Spent::default();
+    let ran = park_in.launch(&command, watch, "builder", &mut spent)?;
+    let (sessions, priced, stopped) = (&spent.sessions, &spent.priced, &ran.stopped);
     let left = format!(
         "the worktree {} and the branch {} are left as they are{stopped}",
         worktree.path.display(),
         worktree.branch
     );
-    let said = match outcome {
+    let said = match ran.watched {
         Watched::Finished => match read_handover(&worktree.path) {
             Ok(handover) if stopped.is_empty() => {
                 let built = Built {
                     title,
                     note: &handover,
-                    sessions: &sessions,
-                    priced: &priced,
+                    sessions,
+                    priced,
                 };
-                return hand_over(park_in, &built, watch.interrupt);
+                return hand_over(park_in, &built, watch, checking, cut.as_deref());
             }
             Ok(_) => log.ended(
                 Outcome::Failed,
-                &sessions,
-                &priced,
+                sessions,
+                priced,
                 format!(
                     "#{issue}'s builder finished with a hand-over note, but osti opened no draft; {left}"
                 ),
@@ -537,8 +509,8 @@ fn builder(
                     Opened::Not,
                     None,
                     Some(&err.to_string()),
-                    &sessions,
-                    &priced,
+                    sessions,
+                    priced,
                 );
                 format!("{said}{stopped}")
             }
@@ -546,22 +518,30 @@ fn builder(
         Watched::Park(code, detail) => {
             let watched = (code, detail.as_deref());
             let cut = cut.as_deref().filter(|_| stopped.is_empty());
-            let said = park_in.watched(watched, cut, watch.dirs, &sessions, &priced);
+            let said = park_in.watched(watched, cut, watch.dirs, sessions, priced);
             format!("{said}{stopped}")
         }
         Watched::Interrupted => log.ended(
             Outcome::Cancelled,
-            &sessions,
-            &priced,
+            sessions,
+            priced,
             format!("osti loop was stopped while #{issue}'s builder ran; {left}"),
         ),
     };
     Err(said.into())
 }
 
-/// Opens the draft from a finished builder's note, unless the run was
-/// stopped or the note is unfinished.
-fn hand_over(park_in: &ParkIn<'_>, built: &Built<'_>, interrupt: &Interrupt) -> CmdResult {
+/// Checks a finished builder's note, runs the reviewer and QA on its last
+/// commit, and opens the draft once both come back clean, unless the run
+/// was stopped first.
+fn hand_over(
+    park_in: &ParkIn<'_>,
+    built: &Built<'_>,
+    watch: Watch<'_>,
+    checking: &Checking<'_>,
+    cut: Option<&str>,
+) -> CmdResult {
+    let interrupt = watch.interrupt;
     if interrupt.raised() {
         let why = "stopped before osti read the hand-over note";
         let parked = (ParkCode::NoDraft, NOT_OPENED, why);
@@ -570,7 +550,488 @@ fn hand_over(park_in: &ParkIn<'_>, built: &Built<'_>, interrupt: &Interrupt) -> 
     if let Some(said) = unfinished(park_in, built.note, built.sessions, built.priced) {
         return Err(said.into());
     }
-    park_in.draft(built, interrupt)
+    park_in.log.stage("built", built.sessions);
+    let mut spent = Spent {
+        sessions: built.sessions.to_vec(),
+        priced: built.priced.clone(),
+    };
+    park_in.checkers(built, watch, checking, cut, &mut spent)?;
+    let checked = Built {
+        sessions: &spent.sessions,
+        priced: &spent.priced,
+        ..*built
+    };
+    park_in.draft(&checked, interrupt)
+}
+
+// The reviewer and QA
+
+const NOT_CHECKED: &str = "osti could not read the builder's commits, so it started no \
+                           reviewer and opened no draft. Should the loop try again, or does the \
+                           plan need a change?";
+
+const UNCOMMITTED_COPY: &str = "left uncommitted changes in its fresh checkout of the builder's \
+                                last commit";
+
+const NO_COPY: &str = "osti could not make a fresh clone of the builder's last commit for \
+                       the reviewer or QA, so it did not start that checker and opened no \
+                       draft. The run record on the machine that ran it says why. Should the \
+                       loop try again?";
+
+const HUMAN_BUILD: &str = "The builder's commits change a CLAUDE.md file, a file under \
+                           .claude, a symbolic link or a submodule, which could give the \
+                           reviewer and QA instructions of their own, so osti started no \
+                           reviewer and opened no draft. An issue that changes them needs a \
+                           human build: should someone take this by hand?";
+
+/// What the builder, the reviewer and QA are started with: the osti and
+/// agent settings that install the guard, the builder's sandbox, the plan,
+/// and the project's brief, checks command and QA notes.
+struct Checking<'a> {
+    osti: &'a OsStr,
+    env: &'a AgentEnv,
+    sandbox: &'a SandboxValue,
+    plan: &'a str,
+    brief: &'a str,
+    checks: &'a str,
+    qa: Option<&'a str>,
+}
+
+/// The attempt's sessions so far, and the prices osti could read.
+#[derive(Default)]
+struct Spent {
+    sessions: Vec<String>,
+    priced: BTreeMap<String, f64>,
+}
+
+/// How one session ended: what the watch saw, the session's own ids, and
+/// why osti may not have stopped it.
+struct Ran {
+    watched: Watched,
+    own: Vec<String>,
+    stopped: String,
+}
+
+/// How a session left the builder's work at its last commit.
+#[derive(Clone, Copy)]
+enum Changed {
+    Moved,
+    Uncommitted,
+    ClaudeFiles,
+}
+
+impl Changed {
+    fn what(self) -> &'static str {
+        match self {
+            Self::Moved => "left HEAD off the branch's last commit, or moved the branch",
+            Self::Uncommitted => "left uncommitted changes in the worktree",
+            Self::ClaudeFiles => {
+                "left a file git does not track that Claude Code loads as instructions or \
+                 settings (a CLAUDE.md, a CLAUDE.local.md or a file under .claude)"
+            }
+        }
+    }
+
+    /// Where the draft stands once it parks, so uncommitted work is kept.
+    fn opened(self) -> Opened {
+        match self {
+            Self::Moved | Self::ClaudeFiles => Opened::Not,
+            Self::Uncommitted => Opened::NotUncommitted,
+        }
+    }
+}
+
+/// How the worktree differs from the commit `head` checked out on its
+/// branch with nothing uncommitted and no stray file Claude Code would
+/// load; `None` when it does not.
+fn changed(worktree: &Worktree, head: &str) -> Option<Changed> {
+    let branch = format!("refs/heads/{}", worktree.branch);
+    if sha_of(&worktree.path, &branch).ok().as_deref() != Some(head) {
+        return Some(Changed::Moved);
+    }
+    changed_at(&worktree.path, head)
+}
+
+/// How the checkout at `dir` differs from `head` checked out with nothing
+/// uncommitted and no stray file Claude Code would load.
+fn changed_at(dir: &Path, head: &str) -> Option<Changed> {
+    if sha_of(dir, "HEAD").ok().as_deref() != Some(head) {
+        return Some(Changed::Moved);
+    }
+    if uncommitted(dir, head) {
+        return Some(Changed::Uncommitted);
+    }
+    stray_claude_files(dir).then_some(Changed::ClaudeFiles)
+}
+
+fn sha_of(dir: &Path, name: &str) -> Result<String, String> {
+    let name = format!("{name}^{{commit}}");
+    checked(
+        git_untrusted(dir, &["rev-parse", "--verify", &name]),
+        "git rev-parse",
+    )
+}
+
+/// The diff from `base` to `head`, read past any diff program or text
+/// conversion the session may have configured.
+fn diff_of(dir: &Path, base: &str, head: &str) -> Result<String, String> {
+    let range = format!("{base}..{head}");
+    let args = [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        &range,
+        "--",
+    ];
+    let out = git_untrusted(dir, &args).map_err(|err| format!("could not run git diff: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("git diff {range} failed ({})", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+impl Log {
+    /// Writes a `stage` line for `sessions`; a failed write is only
+    /// reported, since the attempt's own lines still price them.
+    fn stage(&self, name: &str, sessions: &[String]) {
+        let line = stage_line(self.stamp(), self.attempt(sessions), name);
+        if let Err(err) = self.write(&[line]) {
+            eprintln!("osti loop: {err}");
+        }
+    }
+}
+
+impl ParkIn<'_> {
+    /// Starts `command`'s session as `role` and watches it until it
+    /// finishes, parks or is stopped, then stops and prices it into
+    /// `spent`. A session that cannot start ends the attempt and says how;
+    /// the first, the builder's, removes the worktree then, as it holds
+    /// nothing yet.
+    fn launch(
+        &self,
+        command: &SessionCommand,
+        watch: Watch<'_>,
+        role: &str,
+        spent: &mut Spent,
+    ) -> Result<Ran, String> {
+        let (log, worktree, issue) = (self.log, self.worktree, self.log.issue);
+        let first = spent.sessions.is_empty();
+        let left = || {
+            if first {
+                unmake(worktree)
+            } else {
+                format!(
+                    "the worktree {} and the branch {} are left as they are",
+                    worktree.path.display(),
+                    worktree.branch
+                )
+            }
+        };
+        let (sessions, priced) = (&spent.sessions, &spent.priced);
+        if watch.interrupt.raised() {
+            let why = format!("osti loop was stopped before #{issue}'s {role} started");
+            return Err(log.ended(
+                Outcome::Cancelled,
+                sessions,
+                priced,
+                format!("{why}; {}", left()),
+            ));
+        }
+        let started = now().saturating_sub(debug_number(STARTED_AGO_VAR).unwrap_or(0));
+        let watch = Watch { started, ..watch };
+        let id = match session::start(command, watch.claude) {
+            Ok(id) => id,
+            Err(err @ (SessionError::Untrusted { .. } | SessionError::NotProgram { .. })) => {
+                let why = format!("{err}; {}", left());
+                return Err(log.ended(Outcome::Failed, sessions, priced, why));
+            }
+            Err(err) if watch.interrupt.raised() => {
+                let why = format!("osti loop was stopped: {err}");
+                return Err(log.ended(Outcome::Cancelled, sessions, priced, why));
+            }
+            Err(err) => {
+                let why = err.to_string();
+                let code = ParkCode::SessionFailed;
+                return Err(self.park(code, Opened::Not, None, Some(&why), sessions, priced));
+            }
+        };
+        let mut own = vec![id.as_str().to_owned()];
+        let watched = watch.run(&id, &mut own);
+        let (stopped, priced) = stop_and_price(&watch, &id, &mut own, watch.worktree);
+        spent.sessions.extend(own.iter().cloned());
+        spent.priced.extend(priced);
+        Ok(Ran {
+            watched,
+            own,
+            stopped,
+        })
+    }
+
+    /// Runs the reviewer, then QA, on the builder's last commit past `cut`,
+    /// ending the attempt unless both come back clean and leave the work as
+    /// it was. A branch with no commit past `cut` goes on to the draft,
+    /// which refuses it.
+    fn checkers(
+        &self,
+        built: &Built<'_>,
+        watch: Watch<'_>,
+        checking: &Checking<'_>,
+        cut: Option<&str>,
+        spent: &mut Spent,
+    ) -> Result<(), String> {
+        let (log, worktree) = (self.log, self.worktree);
+        let branch = format!("refs/heads/{}", worktree.branch);
+        let head = sha_of(&worktree.path, &branch);
+        let refuse = |asked: &str, opened, why: &str, spent: &Spent| {
+            let asked = Some((asked, asked));
+            self.park(
+                ParkCode::NoDraft,
+                opened,
+                asked,
+                Some(why),
+                &spent.sessions,
+                &spent.priced,
+            )
+        };
+        let (Some(base), Ok(head)) = (cut, head) else {
+            let why = "could not read the builder's first or last commit";
+            let opened = if uncommitted(&worktree.path, cut.unwrap_or("HEAD")) {
+                Opened::NotUncommitted
+            } else {
+                Opened::Not
+            };
+            return Err(refuse(NOT_CHECKED, opened, why, spent));
+        };
+        if head == base {
+            return Ok(());
+        }
+        if let Some(change) = changed(worktree, &head) {
+            let asked = changed_question("The builder", change.what());
+            return Err(refuse(&asked, change.opened(), change.what(), spent));
+        }
+        match claude_in_diff(&worktree.path, base, &head) {
+            Ok(false) => {}
+            Ok(true) => {
+                let why = "the builder's commits change a file Claude Code loads";
+                return Err(self.park(
+                    ParkCode::NeedsDecision,
+                    Opened::Not,
+                    Some((HUMAN_BUILD, HUMAN_BUILD)),
+                    Some(why),
+                    &spent.sessions,
+                    &spent.priced,
+                ));
+            }
+            Err(why) => return Err(refuse(NOT_CHECKED, Opened::Not, &why, spent)),
+        }
+        let diff = diff_of(&worktree.path, base, &head)
+            .map_err(|why| refuse(NOT_CHECKED, Opened::Not, &why, spent))?;
+        let cap = debug_number(DIFF_CAP_VAR)
+            .map_or(DIFF_CAP, |cap| usize::try_from(cap).unwrap_or(DIFF_CAP));
+        let (diff, was_cut) = capped_diff(&diff, cap);
+        let reviewer = reviewer_brief(&ReviewerInput {
+            issue: log.issue,
+            plan: checking.plan,
+            diff,
+            handover: built.note,
+            cut_from: was_cut.then_some(base),
+        });
+        let run = run_part(built.note);
+        let qa = qa_brief(&QaInput {
+            issue: log.issue,
+            plan: checking.plan,
+            qa: checking.qa,
+            run: run.as_deref().unwrap_or(NO_RUN),
+        });
+        let checkers = [(Checker::Reviewer, &reviewer), (Checker::Qa, &qa)];
+        for (checker, _) in checkers {
+            clear_leftover(&worktree.check_path(checker))
+                .map_err(|why| refuse(NO_COPY, Opened::Not, &why, spent))?;
+        }
+        let done = ready::done_lines(checking.plan);
+        for (checker, brief) in checkers {
+            let copy = worktree.check_path(checker);
+            if let Err(err) = std::fs::create_dir(&copy) {
+                let why = format!("could not make the folder {}: {err}", copy.display());
+                return Err(refuse(NO_COPY, Opened::Not, &why, spent));
+            }
+            let ran = match self.clone_for(checking, &copy, &head) {
+                Ok(sandbox) => self.check(
+                    checker,
+                    brief,
+                    watch,
+                    (&sandbox, head.as_str(), done),
+                    spent,
+                ),
+                Err(why) => Err(refuse(NO_COPY, Opened::Not, &why, spent)),
+            };
+            match (ran, remove_copy(&copy)) {
+                (Ok(()), Ok(())) => {}
+                (Ok(()), Err(why)) => eprintln!("osti loop: {why}"),
+                (Err(said), Ok(())) => return Err(said),
+                (Err(said), Err(why)) => return Err(format!("{said}; {why}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills `copy`, an empty folder, with a clone of the builder's
+    /// repository that shares nothing with it, checked out detached at
+    /// `head` and checked to hold it, and installs the guard there as in
+    /// the builder's worktree, returning its sandbox.
+    fn clone_for(
+        &self,
+        checking: &Checking<'_>,
+        copy: &Path,
+        head: &str,
+    ) -> Result<SandboxValue, String> {
+        let common = common_of(&self.worktree.checkout)?;
+        // A file:// clone hashes every object it receives, so a replace ref or a forged object in the builder's git folder never reaches a checker.
+        let url = format!("file://{}", common.to_string_lossy().replace('%', "%25"));
+        let clone = [
+            "clone",
+            "--quiet",
+            "--no-local",
+            "--no-checkout",
+            "--",
+            &url,
+            ".",
+        ];
+        checked(sealed(copy, &clone).output(), "git clone")?;
+        std::fs::write(copy.join(".git").join(CLONE_MARK), "")
+            .map_err(|err| format!("could not mark {}: {err}", copy.display()))?;
+        let detach = ["checkout", "--quiet", "--detach", head, "--"];
+        checked(sealed(copy, &detach).output(), "git checkout")?;
+        let at = ["rev-parse", "--verify", "HEAD^{commit}"];
+        let made = checked(sealed(copy, &at).output(), "git rev-parse")?;
+        if made != head || changed_at(copy, head).is_some() {
+            return Err(format!(
+                "{} does not hold {head} as committed",
+                copy.display()
+            ));
+        }
+        let ready = &self.settings.labels.ready;
+        guard(checking.osti, checking.env, copy, ready).map_err(|err| err.to_string())
+    }
+
+    /// Runs `checker`'s session from `brief` in the fresh checkout of
+    /// `head`, ending the attempt unless it finishes, leaves the work as it
+    /// was and comes back clean.
+    fn check(
+        &self,
+        checker: Checker,
+        brief: &str,
+        watch: Watch<'_>,
+        (sandbox, head, done): (&SandboxValue, &str, usize),
+        spent: &mut Spent,
+    ) -> Result<(), String> {
+        let (log, worktree, issue) = (self.log, self.worktree, self.log.issue);
+        let copy = worktree.check_path(checker);
+        let command = builder_command(sandbox, brief, &copy, &log.run);
+        let watch = Watch {
+            note: false,
+            worktree: &copy,
+            ..watch
+        };
+        let name = checker.name();
+        let ran = self.launch(&command, watch, name, spent)?;
+        let (sessions, priced) = (&spent.sessions, &spent.priced);
+        let left = format!(
+            "the worktree {} and the branch {} are left as they are{}",
+            worktree.path.display(),
+            worktree.branch,
+            ran.stopped
+        );
+        match ran.watched {
+            Watched::Interrupted => {
+                let why = format!("osti loop was stopped while #{issue}'s {name} ran; {left}");
+                Err(log.ended(Outcome::Cancelled, sessions, priced, why))
+            }
+            Watched::Park(code, detail) => {
+                let watched = (code, detail.as_deref());
+                let said = self.watched(watched, None, watch.dirs, sessions, priced);
+                Err(format!("{said}{}", ran.stopped))
+            }
+            Watched::Finished if !ran.stopped.is_empty() => {
+                let why = format!("#{issue}'s {name} finished, but osti opened no draft; {left}");
+                Err(log.ended(Outcome::Failed, sessions, priced, why))
+            }
+            Watched::Finished => self.verdict(checker, &ran.own, watch.dirs, (head, done), spent),
+        }
+    }
+
+    /// Reads a finished checker's verdict from its last message, once it
+    /// has left the builder's work at `head` as it was.
+    fn verdict(
+        &self,
+        checker: Checker,
+        own: &[String],
+        dirs: &ClaudeDirs,
+        (head, done): (&str, usize),
+        spent: &Spent,
+    ) -> Result<(), String> {
+        let (sessions, priced) = (&spent.sessions, &spent.priced);
+        let copy = self.worktree.check_path(checker);
+        let change = changed(self.worktree, head)
+            .map(|change| (change.opened(), change.what()))
+            .or_else(|| {
+                changed_at(&copy, head).map(|change| match change {
+                    Changed::Uncommitted => (Opened::Not, UNCOMMITTED_COPY),
+                    _ => (Opened::Not, change.what()),
+                })
+            });
+        if let Some((opened, what)) = change {
+            let asked = changed_question(checker.subject(), what);
+            let asked = Some((asked.as_str(), asked.as_str()));
+            return Err(self.park(
+                ParkCode::NoDraft,
+                opened,
+                asked,
+                Some(what),
+                sessions,
+                priced,
+            ));
+        }
+        self.log.stage(checker.stage(), own);
+        let said = own
+            .last()
+            .and_then(|id| said_in(session::final_said, dirs, &copy, id));
+        let verdict = read_verdict(checker, said.as_deref(), done);
+        let Some(parked) = verdict_question(checker, &verdict) else {
+            return Ok(());
+        };
+        let why = format!("{} did not come back clean", checker.name());
+        let asked = Some((parked.told.as_str(), parked.recorded.as_str()));
+        Err(self.park(
+            parked.code,
+            Opened::Not,
+            asked,
+            Some(&why),
+            sessions,
+            priced,
+        ))
+    }
+}
+
+/// The last message of session `id`, run in `dir`, looked for under its
+/// path as given and as resolved.
+fn last_said_in(dirs: &ClaudeDirs, dir: &Path, id: &str) -> Option<String> {
+    said_in(session::last_said, dirs, dir, id)
+}
+
+/// What `read` finds in session `id`'s transcript, run in `dir`, looked
+/// for under its path as given and as resolved.
+fn said_in(
+    reader: fn(&ClaudeDirs, &Path, &str) -> Option<String>,
+    dirs: &ClaudeDirs,
+    dir: &Path,
+    id: &str,
+) -> Option<String> {
+    reader(dirs, dir, id).or_else(|| {
+        let real = std::fs::canonicalize(dir).ok()?;
+        reader(dirs, &real, id)
+    })
 }
 
 /// Parks with `no_draft` when the hand-over note lacks a line the builder's
@@ -706,12 +1167,7 @@ fn no_commit(
         return None;
     }
     let uncommitted = uncommitted(&worktree.path, cut);
-    let said = transcript.and_then(|id| {
-        session::last_said(dirs, &worktree.path, id).or_else(|| {
-            let real = std::fs::canonicalize(&worktree.path).ok()?;
-            session::last_said(dirs, &real, id)
-        })
-    });
+    let said = transcript.and_then(|id| last_said_in(dirs, &worktree.path, id));
     let opened = if uncommitted {
         Opened::NotUncommitted
     } else {
@@ -729,6 +1185,25 @@ fn no_commit(
 /// fsmonitor and no filter the session may have configured, and counts a
 /// failed read as work, so the owner is told to keep it.
 fn uncommitted(dir: &Path, cut: &str) -> bool {
+    let Some(settings) = plain_settings(dir) else {
+        return true;
+    };
+    let reads: [&[&str]; 3] = [
+        &["diff-files", "--name-only"],
+        &["diff-index", "--cached", "--name-only", cut, "--"],
+        &["ls-files", "--others", "--exclude-standard"],
+    ];
+    reads.iter().any(|args| {
+        plain(dir, args, &settings).output().map_or(true, |out| {
+            !out.status.success() || !out.stdout.trim_ascii().is_empty()
+        })
+    })
+}
+
+/// The settings that keep a git read in `dir` from running a fsmonitor,
+/// untracked cache or filter the session may have configured; `None` when
+/// its filters cannot be read.
+fn plain_settings(dir: &Path) -> Option<Vec<(String, &'static str)>> {
     let mut settings = vec![
         ("core.fsmonitor".to_owned(), "false"),
         ("core.untrackedCache".to_owned(), "false"),
@@ -736,10 +1211,8 @@ fn uncommitted(dir: &Path, cut: &str) -> bool {
     let filters = git_untrusted(
         dir,
         &["config", "--name-only", "--get-regexp", r"^filter\."],
-    );
-    let Ok(filters) = filters else {
-        return true;
-    };
+    )
+    .ok()?;
     let names: BTreeSet<String> = String::from_utf8_lossy(&filters.stdout)
         .lines()
         .filter_map(|key| Some(key.strip_prefix("filter.")?.rsplit_once('.')?.0.to_owned()))
@@ -749,23 +1222,108 @@ fn uncommitted(dir: &Path, cut: &str) -> bool {
             settings.push((format!("filter.{name}.{key}"), value));
         }
     }
-    let reads: [&[&str]; 3] = [
-        &["diff-files", "--name-only"],
-        &["diff-index", "--cached", "--name-only", cut, "--"],
-        &["ls-files", "--others", "--exclude-standard"],
+    Some(settings)
+}
+
+fn plain(dir: &Path, args: &[&str], settings: &[(String, &'static str)]) -> Command {
+    let mut command = untrusted(dir, args);
+    command.env("GIT_CONFIG_COUNT", settings.len().to_string());
+    for (at, (key, value)) in settings.iter().enumerate() {
+        command
+            .env(format!("GIT_CONFIG_KEY_{at}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{at}"), value);
+    }
+    command
+}
+
+// The guard's install writes these two into every worktree (crates/guard/src/install.rs).
+const GUARD_FILES: [&str; 2] = [".claude/settings.local.json", ostinato_guard::MARKER];
+
+/// Whether Claude Code loads `path`, relative to the worktree, as its own
+/// instructions or settings: a `CLAUDE*.md` file at any depth, or anything
+/// in a `.claude` folder, or a `.claude` entry itself. Case is ignored, as
+/// macOS opens files.
+fn claude_loaded(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let Some(name) = parts.last() else {
+        return false;
+    };
+    let claude_md = name
+        .get(..6)
+        .is_some_and(|head| head.eq_ignore_ascii_case("claude"))
+        && Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+    claude_md
+        || parts
+            .iter()
+            .any(|part| part.eq_ignore_ascii_case(".claude"))
+}
+
+/// Whether the worktree at `dir` holds an untracked file, ignored or not,
+/// that Claude Code would load, other than the guard's own; a failed read
+/// counts as one.
+fn stray_claude_files(dir: &Path) -> bool {
+    let Some(settings) = plain_settings(dir) else {
+        return true;
+    };
+    let args = [
+        "ls-files",
+        "--others",
+        "-z",
+        "--",
+        ":(glob,icase)**/claude*.md",
+        ":(glob,icase)**/.claude/**",
     ];
-    reads.iter().any(|args| {
-        let mut command = untrusted(dir, args);
-        command.env("GIT_CONFIG_COUNT", settings.len().to_string());
-        for (at, (key, value)) in settings.iter().enumerate() {
-            command
-                .env(format!("GIT_CONFIG_KEY_{at}"), key)
-                .env(format!("GIT_CONFIG_VALUE_{at}"), value);
-        }
-        command.output().map_or(true, |out| {
-            !out.status.success() || !out.stdout.trim_ascii().is_empty()
-        })
+    plain(dir, &args, &settings).output().map_or(true, |out| {
+        !out.status.success()
+            || out
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(String::from_utf8_lossy)
+                .any(|path| !GUARD_FILES.contains(&path.as_ref()) && claude_loaded(&path))
     })
+}
+
+/// Whether the commits from `base` to `head` add, change or remove a file
+/// Claude Code would load, or leave a symbolic link added or changed, which
+/// could point a harmless name at one.
+fn claude_in_diff(dir: &Path, base: &str, head: &str) -> Result<bool, String> {
+    let range = format!("{base}..{head}");
+    let args = [
+        "diff",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        &range,
+        "--",
+    ];
+    let out = git_untrusted(dir, &args).map_err(|err| format!("could not run git diff: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("git diff {range} failed ({})", out.status));
+    }
+    Ok(raw_touches_claude(&out.stdout))
+}
+
+/// Whether `git diff --raw -z` output names a file Claude Code would load,
+/// gives any path the symbolic link mode 120000 after the change, or
+/// touches a submodule: the gitlink mode 160000 or `.gitmodules`.
+fn raw_touches_claude(raw: &[u8]) -> bool {
+    let mut fields = raw.split(|byte| *byte == 0).filter(|part| !part.is_empty());
+    while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+        let meta = String::from_utf8_lossy(meta);
+        let modes: Vec<&str> = meta.trim_start_matches(':').split(' ').take(2).collect();
+        let linked = modes.get(1) == Some(&"120000") || modes.contains(&"160000");
+        let path = String::from_utf8_lossy(path);
+        if linked || path.eq_ignore_ascii_case(".gitmodules") || claude_loaded(&path) {
+            return true;
+        }
+    }
+    false
 }
 
 /// osti's question for a park, as the issue is told it and as the run
@@ -1658,6 +2216,9 @@ enum Watched {
     Interrupted,
 }
 
+/// What a session is watched against; `note` says it finishes only once
+/// the hand-over note is written, as the builder does.
+#[derive(Clone, Copy)]
 struct Watch<'a> {
     claude: &'a Path,
     worktree: &'a Path,
@@ -1666,6 +2227,7 @@ struct Watch<'a> {
     started: i64,
     interrupt: &'a Interrupt,
     every: Duration,
+    note: bool,
 }
 
 /// One look at the session: its transcript, once listed, and what to do.
@@ -1744,11 +2306,12 @@ impl Watch<'_> {
         } else {
             None
         };
-        let hand_over = if self.worktree.join(HANDOVER_FILE).symlink_metadata().is_ok() {
-            HandOver::Written
-        } else {
-            HandOver::Missing
-        };
+        let hand_over =
+            if !self.note || self.worktree.join(HANDOVER_FILE).symlink_metadata().is_ok() {
+                HandOver::Written
+            } else {
+                HandOver::Missing
+            };
         let times = SessionTimes {
             started: self.started,
             latest_write,
@@ -2197,6 +2760,44 @@ fn unmake(worktree: &Worktree) -> String {
     }
 }
 
+/// The file osti leaves in a checker's clone's git folder, so a leftover
+/// clone can be told from a folder someone else put there.
+const CLONE_MARK: &str = "ostinato-checker";
+
+/// Removes the checker's clone `copy`, which osti made, without
+/// following a link.
+fn remove_copy(copy: &Path) -> Result<(), String> {
+    let removed = match std::fs::symlink_metadata(copy) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(copy),
+        _ => std::fs::remove_file(copy),
+    };
+    removed.map_err(|err| {
+        format!(
+            "could not remove the checker's clone {}: {err}",
+            copy.display()
+        )
+    })
+}
+
+/// Removes a checker's clone that an earlier attempt left at `copy`, and
+/// refuses anything else there.
+fn clear_leftover(copy: &Path) -> Result<(), String> {
+    let real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    match std::fs::symlink_metadata(copy) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(_)
+            if real_dir(copy)
+                && real_dir(&copy.join(".git"))
+                && std::fs::symlink_metadata(copy.join(".git").join(CLONE_MARK))
+                    .is_ok_and(|meta| meta.is_file()) =>
+        {
+            remove_copy(copy)
+        }
+        _ => Err(format!("the folder {} is already there", copy.display())),
+    }
+}
+
 /// Installs the guard in `worktree`, clears a stale hand-over note, probes
 /// the sandbox and returns the checked `--settings` value.
 fn guard(
@@ -2261,9 +2862,31 @@ fn git_in(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
 
 /// The objects folder of the repository `checkout` belongs to.
 fn objects_of(checkout: &Path) -> Result<PathBuf, String> {
+    Ok(common_of(checkout)?.join("objects"))
+}
+
+/// The git folder the repository `checkout` belongs to shares with its
+/// worktrees.
+fn common_of(checkout: &Path) -> Result<PathBuf, String> {
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     let common = checked(git_untrusted(checkout, &args), "git rev-parse")?;
-    Ok(Path::new(common.trim()).join("objects"))
+    Ok(PathBuf::from(common.trim()))
+}
+
+/// git in a checker's clone `dir`, or cloning into it, as
+/// [`untrusted`] runs it, with no hook, fsmonitor or filter, and without
+/// the owner's global or system config or a repository above `dir`.
+fn sealed(dir: &Path, args: &[&str]) -> Command {
+    let settings = [
+        ("core.hooksPath".to_owned(), "/dev/null"),
+        ("core.fsmonitor".to_owned(), "false"),
+    ];
+    let mut command = plain(dir, args, &settings);
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir));
+    command
 }
 
 /// The gh and git osti runs as the agent, pinned from `PATH`.
@@ -2341,6 +2964,49 @@ fn checked(output: std::io::Result<Output>, what: &str) -> Result<String, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_files_are_found_at_any_depth_and_in_any_case() {
+        for loaded in [
+            "CLAUDE.md",
+            "a/b/CLAUDE.local.md",
+            "claude.md",
+            "docs/CLAUDE-x.md",
+            "docs/Claude.MD",
+            ".claude/agents/x.md",
+            ".Claude/settings.json",
+            "sub/.claude/skills/a/SKILL.md",
+            ".claude/worktrees/x/",
+            ".claude",
+            "sub/.Claude",
+        ] {
+            assert!(claude_loaded(loaded), "{loaded}");
+        }
+        for plain in ["src/claude.rs", "CLAUDE", "notes.md", "my.claude/x"] {
+            assert!(!claude_loaded(plain), "{plain}");
+        }
+    }
+
+    #[test]
+    fn a_raw_diff_with_a_link_or_a_claude_file_touches_claude() {
+        let entry = |old: &str, new: &str, path: &str| {
+            format!(":{old} {new} {0} {0} M\0{path}\0", "0".repeat(40))
+        };
+        let plain = entry("100644", "100644", "src/a.rs");
+        assert!(!raw_touches_claude(plain.as_bytes()));
+        for touched in [
+            entry("000000", "120000", "docs/notes"),
+            entry("100644", "120000", "src/a.rs"),
+            entry("000000", "120000", ".claude"),
+            entry("100644", "000000", "CLAUDE.md"),
+            entry("000000", "160000", "vendor/lib"),
+            entry("160000", "000000", "vendor/lib"),
+            entry("100644", "100644", ".GitModules"),
+        ] {
+            let raw = format!("{plain}{touched}");
+            assert!(raw_touches_claude(raw.as_bytes()), "{touched}");
+        }
+    }
 
     #[test]
     fn a_login_is_letters_digits_and_single_inner_hyphens() {

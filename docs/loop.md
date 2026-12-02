@@ -69,14 +69,44 @@ One build at a time. For each issue:
    planned (#94); until then the owner adds the ready label again.
 5. **Worktree and guard.** The loop makes the worktree, runs `osti guard
    install` with the agent's identity, and starts the builder's session
-   in it with the builder's brief. No session handles two issues.
+   in it with the builder's brief. No session handles two issues. Every
+   loop session starts with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, so none
+   reads or writes a memory file another shares.
 6. **Build.** The builder writes a test for each "Done looks like" line,
    then the code, and runs the project's checks command. It commits on
    its branch and does not push: osti pushes once it has checked the
    commits (step 10).
 7. **Review, then QA.** The reviewer, then QA, one after the other on the
    same commit, each a fresh session osti starts. Neither starts before the
-   builder's hand-over note exists.
+   builder's hand-over note exists. The builder's worktree must have its
+   last commit checked out with nothing uncommitted. The reviewer, then
+   QA, each run in a fresh clone of that commit beside it, at a path of
+   its own (`.claude/worktrees/<repo>-<N>-check-review` and
+   `.claude/worktrees/<repo>-<N>-check-qa`), made for that checker alone
+   and removed when its session ends, so nothing one leaves reaches the
+   next, not even a process the reviewer left running that still writes
+   to the reviewer's path.
+   osti clones over `file://`, which hashes every object, so a replace ref
+   or forged object in the builder's git folder never reaches a checker,
+   and clones and checks out with no replace refs, grafts, hooks, filters,
+   or global and system config. It checks the clone holds the commit,
+   then installs and probes the guard as in the builder's worktree. Before
+   the reviewer starts, a clone osti left at either path from an earlier
+   attempt is removed; a folder killed before osti marked it as its own
+   stays until the owner removes it by hand, from either path. Anything
+   else at either path, a link included, or a clone
+   that fails or does not hold the commit, parks with `no_draft`.
+   The reviewer's brief holds the diff from the commit the builder started
+   on, cut at a line end past 200 KB with a pointer to `git diff` for the
+   rest (debug builds read `OSTINATO_LOOP_DIFF_CAP` in bytes). osti reads
+   each verdict from the session's last message: the reviewer's "No
+   findings." or its findings, QA's "Pass:" or "Fail:" line per "Done
+   looks like" line. Findings or a "Fail:" line park with `failed_rounds`
+   until the fix rounds exist. A verdict osti cannot read, no last message,
+   or a checker that commits, moves HEAD or the branch, or leaves anything
+   uncommitted in its clone parks with `no_draft`. Each finished session
+   gets a `stage` line (`built`, `reviewed`, `qa`), and `attempt_ended`
+   prices all three.
 8. **Fix rounds.** After the builder's first attempt, up to two fix
    rounds, each a fresh builder session given the plan, all the findings
    and the current diff, never the old chat and never a resume. If the
@@ -150,9 +180,8 @@ way. The Checks line is the builder's own word, so it shows the checks
 were reported, not that they passed; CI on the draft is the real check.
 The reviewer reads that note in place of the builder's chat, so it judges
 the code as written.
-QA never sees the diff, so it tests what the thing does. Until #93's second
-part starts these sessions, osti fills the reviewer and QA briefs but does
-not run them; QA is given the plan whole, and how to run the build.
+QA never sees the diff, so it tests what the thing does. QA is given the
+plan whole, and the note's "How to run it" part.
 
 ## Ready
 
@@ -417,10 +446,10 @@ The old loop's codes:
 | Waiting on nothing named, or on something the loop does not know | `waiting` |
 | A session that failed with an error | `session_failed` |
 | Working with no process behind it | `no_process` |
-| A turn that ended with no draft and no park note, or a builder that ended with no hand-over note | `no_draft` |
+| A turn that ended with no draft and no park note, a builder that ended with no hand-over note, a reviewer or QA verdict osti cannot read, or a session that changed the builder's last commit or left work uncommitted | `no_draft` |
 | The worktree could not be made | `no_worktree` |
 | A question, or a plan choice the owner has not made; also a main with no required checks | `needs_decision` |
-| Findings from the reviewer, QA or CI after the second fix round; until the fix rounds exist (lane 10, #71), CI failing once | `failed_rounds` |
+| Findings from the reviewer, QA or CI after the second fix round; until the fix rounds exist (lane 10, #71), the reviewer's findings, a QA "Fail:" line or CI failing, once | `failed_rounds` |
 
 `waiting` and `session_failed` are not yet in docs/record-format.md's list;
 lane 3a (#64) adds them there. The old loop also parked with `silence`,
@@ -501,6 +530,42 @@ Starting a session, has both commands and this rule.
   loop's own reads of untrusted commits clear them. `osti loop` refuses to
   start while `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` or
   `GIT_COMMON_DIR` is set; other `GIT_` variables reach the project read.
+- **The reviewer's diff base.** The diff starts at the commit the builder
+  started on, not at main, so a worktree picked back up (#94) would show
+  the reviewer only the latest session's commits.
+- **Stray files park.** A builder that leaves untracked or uncommitted
+  files now parks with `no_draft` before the reviewer starts, where it
+  used to reach the draft. QA that leaves anything behind parks the same
+  way in its checkout, so build output from running the thing, in a folder
+  the project does not ignore, is the likeliest false park.
+- **The checkers' clones.** Each holds only what is committed, so QA has
+  none of the builder's ignored build output or installed dependencies,
+  and builds again what it runs. osti probes the guard in each, which
+  adds two short probe sessions to every attempt. osti clones and checks
+  out with the owner's global and system config off, so a global filter
+  such as git-lfs does not run and LFS files reach the checkers as pointer
+  files; the clone carries none of the builder repository's own config,
+  a relative `core.hooksPath` included. The checkers' own git commands
+  still read the owner's global config.
+- **What QA runs.** A program from the builder's commits that QA runs can
+  write a Claude file and delete it again while QA's session is still
+  going, and osti only looks once the session ends.
+- **Claude's own files.** The reviewer and QA load the CLAUDE.md files and
+  `.claude` folder committed at the builder's last commit as their own
+  instructions. Commits that add, change or remove a `CLAUDE*.md` file or
+  anything under `.claude`, that add or change any symbolic link, or that
+  touch a submodule or `.gitmodules`, park with `needs_decision`, so an
+  issue that changes them needs a human build. A builder or checker that
+  leaves such a file untracked, ignored or not, still parks with
+  `no_draft`; only the guard's `.claude/settings.local.json` and
+  `.claude/ostinato-session` are allowed.
+  A builder that uses Claude Code's own worktrees under `.claude/worktrees`
+  parks too. A file a tracked CLAUDE.md imports with `@`, or the target of
+  a symbolic link already in the base, is not checked, so editing one
+  reaches the checkers.
+- **The diff on Linux.** The brief goes to `claude` as one argument, and
+  Linux refuses one over 128 KB, so a diff near the 200 KB cap would fail
+  to start there. osti runs on macOS today.
 - **Ready rules.** Setext headings (a title underlined with `=` or `-`)
   are not read as headings. Anyone can work out the not-ready fingerprint,
   so the agent account could post a mark that keeps osti from commenting;

@@ -331,6 +331,45 @@ pub fn extra(json: &str, repo: &str) -> Result<Extra, String> {
     })
 }
 
+/// How many top-level list items the plan's "Done looks like" section
+/// holds: its `-`, `*`, `+` or numbered items at the least indent there,
+/// so a nested item is part of the one above it.
+#[must_use]
+pub fn done_lines(plan: &str) -> usize {
+    let sections = sections(plan);
+    let Some(done) = sections
+        .iter()
+        .find(|found| same(&found.title, "Done looks like"))
+    else {
+        return 0;
+    };
+    let items: Vec<usize> = done
+        .body
+        .lines()
+        .filter(|line| list_item(line))
+        .map(indent)
+        .collect();
+    let Some(top) = items.iter().min() else {
+        return 0;
+    };
+    items.iter().filter(|at| *at == top).count()
+}
+
+/// Whether `line` starts a Markdown list item.
+fn list_item(line: &str) -> bool {
+    let text = line.trim_start();
+    let spaced = |rest: &str| rest.is_empty() || rest.starts_with([' ', '\t']);
+    if let Some(rest) = text.strip_prefix(['-', '*', '+']) {
+        return spaced(rest);
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=9).contains(&digits)
+        && text
+            .get(digits..)
+            .and_then(|rest| rest.strip_prefix(['.', ')']))
+            .is_some_and(spaced)
+}
+
 fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
@@ -484,7 +523,7 @@ fn indent(line: &str) -> usize {
 }
 
 /// The fence character and length a line opens a fenced block with.
-fn opens(line: &str) -> Option<(char, usize)> {
+pub(crate) fn opens(line: &str) -> Option<(char, usize)> {
     if indent(line) >= 4 {
         return None;
     }
@@ -495,13 +534,13 @@ fn opens(line: &str) -> Option<(char, usize)> {
     (len >= 3 && !(mark == '`' && info.contains('`'))).then_some((mark, len))
 }
 
-fn closes(line: &str, mark: char, len: usize) -> bool {
+pub(crate) fn closes(line: &str, mark: char, len: usize) -> bool {
     let trimmed = line.trim();
     indent(line) < 4 && trimmed.chars().count() >= len && trimmed.chars().all(|c| c == mark)
 }
 
 /// A Markdown heading's level and title; setext headings are not read.
-fn heading(line: &str) -> Option<(usize, &str)> {
+pub(crate) fn heading(line: &str) -> Option<(usize, &str)> {
     if indent(line) >= 4 {
         return None;
     }
@@ -1088,5 +1127,16 @@ mod tests {
             );
             assert_eq!(failed(&facts(), &plan, &Extra::default()), want, "{design}");
         }
+    }
+
+    #[test]
+    fn done_lines_counts_the_top_level_items_of_its_section() {
+        let plan = "## Done looks like\n\n- The notes show.\n  - nested, part of the first\n\
+                    * The list sorts.\n+ It saves.\n1. It loads.\n2) It quits.\n---\n-not an item\n\
+                    <!-- - hidden -->\n\n## Files\n\n- `src/a.rs`\n";
+        assert_eq!(done_lines(plan), 5);
+        assert_eq!(done_lines("## done LOOKS like\n\n  - one\n  - two\n"), 2);
+        assert_eq!(done_lines("## Files\n\n- one\n"), 0);
+        assert_eq!(done_lines("## Done looks like\n\nIt works.\n"), 0);
     }
 }

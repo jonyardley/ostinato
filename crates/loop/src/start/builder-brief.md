@@ -58,7 +58,8 @@ worktree. It says:
 - what you skipped, and why;
 - where the logic lives;
 - the riskiest spot;
-- how to run it;
+- how to run it, under its own "## How to run it" heading: the local
+  commands that start the build, since QA is given only that part;
 - any files you changed that belong to another lane, and whose;
 - any file the plan does not name that the build needs changed, left
   unedited, and say what change it needs;

@@ -65,9 +65,9 @@ under 800 added lines.
 | 3 | 3a part 2. Watch and finish (#64) | Start and watch the builder session, silence, the limits (spend through #67), stop, the park codes, the record lines; the builder's hand-over note, which ends with a lessons line; osti opens the draft with that note, waits for CI and prices the attempt | 750 | 6, 3a part 1 |
 | 4 | First real run (#92) | One issue Jon names on handwritten-daily-notes, builder alone, no ready rules, ending in a draft or a park | Live check | 3a part 2, 15, 4; now Next 2 below |
 | 5 | 3b part 1. Ready rules (#65) | The ready rules in crates/project: trusted reads from main, one comment listing every failed rule, the Design section rule. Folds in #74 (the old lane 13), #68 and the old lane 7 | 650 | First real run; now Next 3 below |
-| 5 | 3c part 1. Briefs (#93) | The full builder brief, and the reviewer and QA briefs, compiled into osti, and the hand-over note's full fields. Folds in #70 (the old lane 9) | 650 | First real run |
+| Done | 3c part 1. Briefs (#93) | The full builder brief, and the reviewer and QA briefs, compiled into osti, and the hand-over note's full fields. Folds in #70 (the old lane 9) | 650 | First real run |
 | 6 | 3b part 2. Pick (#65) | Pick the next ready issue and keep going, in crates/loop | 600 | 3b part 1 |
-| 6 | 3c part 2. Reviewer and QA (#93) | Reviewer then QA as fresh sessions, a test per "Done looks like" line | 650 | 3c part 1 |
+| In review | 3c part 2. Reviewer and QA (#93) | Reviewer then QA as fresh sessions, a test per "Done looks like" line. Built 1 Dec 2026 as a draft pull request; findings park until the fix rounds | 650 | 3c part 1 |
 | 7 | 10. Fix rounds (#71) | Each round a fresh builder session, never a resume; two rounds, then park | 150 | 3c part 2 |
 | 7 | 11. Retro (#72) | Its own session before the draft: product lessons in the same pull request, loop lessons as their own | 300 | 3c part 2 |
 | 8 | 5. The milestone run (#66) | A reviewed and QA'd draft with its retro, or a park, from one command; then tag v0.1.0 | Live check | 3b part 2, 3c part 2, 10, 11, 4 |
