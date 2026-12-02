@@ -3835,7 +3835,7 @@ fn a_session_cannot_probe_or_print_launch_settings() -> TestResult {
     Ok(())
 }
 
-const ANSWER_REFUSED: [&str; 19] = [
+const ANSWER_REFUSED: [&str; 30] = [
     "osti answer --issue 44",
     "./target/debug/osti answer",
     "timeout 60 osti answer",
@@ -3855,18 +3855,27 @@ const ANSWER_REFUSED: [&str; 19] = [
     "/tmp/myosti $a",
     "~/bin/my-osti $'answer'",
     "echo answer | xargs -I{} cargo run -- {}",
+    "cargo run -qp ostinato-cli answer --issue 44",
+    "cargo run -rj 4 answer",
+    "cargo run -qF x answer",
+    "cargo run -p ostinato-cli answer",
+    "echo answer | xargs -I{} {} x",
+    "echo answer | xargs -J % % x",
+    "echo osti answer | xargs -I% sh -c %",
+    "echo 'osti answer' | parallel",
+    "echo answer | parallel",
+    "osti check r.jsonl | xargs grep answer",
+    "cargo run -p ostinato-cli -- report --title answer",
 ];
 
-const ANSWER_ALLOWED: [&str; 9] = [
+const ANSWER_ALLOWED: [&str; 7] = [
     "echo answer",
     "grep answer f",
     "git log --grep answer",
     "git commit -m 'osti answer'",
     "cargo test answer",
-    "osti check r.jsonl | xargs grep answer",
     "cargo run --bin answer",
     "cargo run --example answer",
-    "cargo run -p ostinato-cli -- report --title answer",
 ];
 
 #[test]

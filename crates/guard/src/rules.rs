@@ -1829,16 +1829,11 @@ fn answers_parked(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     {
         return Some(answer_reason("a computed command running answer"));
     }
-    if matches!(name, "xargs" | "parallel")
-        && has_word(raw_lower, ANSWER)
-        && xargs_command(args)
-            .and_then(|at| args.get(at))
-            .is_some_and(could_be_osti)
-    {
+    if matches!(name, "xargs" | "parallel") && xargs_could_answer(name, args, raw_lower) {
         return Some(answer_reason(&format!(
             "{name} builds a command from its input, which the guard cannot \
-             see, and here its command could be osti and the line names \
-             answer, so it could run osti answer, which"
+             see, and this line names answer with osti, or a command that \
+             could be osti, so it could run osti answer, which"
         )));
     }
     if name == "cargo"
@@ -1861,6 +1856,56 @@ fn answers_parked(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
         }
         _ => None,
     }
+}
+
+// Fails closed: the input could hold osti answer whole, or the command
+// could be built from it, through the placeholder or by parallel running
+// its input as commands.
+fn xargs_could_answer(name: &str, args: &[Word], raw_lower: &str) -> bool {
+    if !has_word(raw_lower, ANSWER) {
+        return false;
+    }
+    if has_word(raw_lower, "osti") {
+        return true;
+    }
+    let Some(command) = xargs_command(args).and_then(|at| args.get(at)) else {
+        return name == "parallel";
+    };
+    let placeholders = xargs_placeholders(name, args);
+    could_be_osti(command)
+        || placeholders
+            .iter()
+            .any(|p| !p.is_empty() && command.text.contains(p.as_str()))
+}
+
+// The replacement strings xargs or parallel puts its input in: the value of
+// -I, -J or --replace, given apart or joined, and `{}` for -i, a bare
+// --replace or parallel, which always knows it.
+fn xargs_placeholders(name: &str, args: &[Word]) -> Vec<String> {
+    let mut found = Vec::new();
+    if name == "parallel" {
+        found.push("{}".to_owned());
+    }
+    for (at, w) in args.iter().enumerate() {
+        let text = w.text.as_str();
+        if matches!(text, "-I" | "-J" | "--replace") {
+            if let Some(value) = args.get(at + 1) {
+                found.push(value.text.clone());
+            }
+            if text == "--replace" {
+                found.push("{}".to_owned());
+            }
+        } else if let Some(value) = text.strip_prefix("--replace=") {
+            found.push(value.to_owned());
+        } else if let Some(value) = text
+            .strip_prefix("-I")
+            .or_else(|| text.strip_prefix("-J"))
+            .or_else(|| text.strip_prefix("-i"))
+        {
+            found.push(if value.is_empty() { "{}" } else { value }.to_owned());
+        }
+    }
+    found
 }
 
 fn could_be_osti(command: &Word) -> bool {
@@ -1895,44 +1940,19 @@ fn names_answer(given: &[Word]) -> bool {
     first || computed_then
 }
 
-// From `cargo run --help`, cargo 1.100.
-const CARGO_RUN_VALUE_FLAGS: &[&str] = &[
-    "-p",
-    "--package",
-    "--bin",
-    "--example",
-    "-F",
-    "--features",
-    "-j",
-    "--jobs",
-    "--profile",
-    "--target",
-    "--target-dir",
-    "-m",
-    "--manifest-path",
-    "--message-format",
-    "--color",
-    "--config",
-    "-Z",
-];
-
-// A computed word among cargo's flags could split into a flag and the
-// program's first argument, so it counts as that argument.
+// Cargo's flags are not parsed, since grouped short flags (`-qp x`) hide
+// which word is the program's first argument: any literal or computed
+// `answer` after `run` counts, except the value of `--bin` or `--example`.
 fn cargo_runs_answer(after_run: &[Word]) -> bool {
-    let mut at = 0;
-    while let Some(w) = after_run.get(at) {
-        if !w.dynamic && w.text == "--" {
-            return runs_answer(after_run.get(at + 1..).unwrap_or_default());
-        }
-        if w.dynamic || !w.text.starts_with('-') {
-            return runs_answer(after_run.get(at..).unwrap_or_default());
-        }
-        if CARGO_RUN_VALUE_FLAGS.contains(&w.text.as_str()) {
-            at += 1;
-        }
-        at += 1;
-    }
-    false
+    after_run.iter().enumerate().any(|(at, w)| {
+        let names_target = at
+            .checked_sub(1)
+            .and_then(|before| after_run.get(before))
+            .is_some_and(|flag| {
+                !flag.dynamic && matches!(flag.text.as_str(), "--bin" | "--example")
+            });
+        w.dynamic || (is_answer(w) && !names_target)
+    })
 }
 
 fn repoint_reason(how: &str) -> String {

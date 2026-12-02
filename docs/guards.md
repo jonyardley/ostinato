@@ -539,21 +539,23 @@ Keeping the guard in place:
   list.
 - `osti answer`, which gives a parked issue back to the queue: that is
   the owner's call, and a session that ran it could requeue its own work.
-  It is refused by any path or name ending in osti, with `answer` or a
-  computed word as the subcommand (`/tmp/myosti $a`), through a wrapper
-  or `bash -c`, through `cargo run` when the program's first argument is
-  `answer` or computed (the first word after `--`, or after `run` with
-  cargo's own flags and their values skipped), with a computed word
-  before `answer` (`$o answer`, `/tmp/x $v answer`), and through `xargs`
-  or `parallel` on a line naming answer when their own command is
-  computed, a shell, a program named or ending in osti, cargo or a
-  wrapper. Plain words still run (`echo answer`, `git commit -m 'osti
-  answer'`, `cargo test answer`, `cargo run --bin answer`, `osti check
-  r.jsonl | xargs grep answer`). The limits are the ones above: a copy
-  of osti under another name, an alias set on another line, a runner the
-  guard does not list, and a script the session writes. If `osti answer`
-  gains an alias, the guard must list it as well. Its false positives are
-  under "Known limits".
+  The rule refuses whenever it cannot be sure, rather than parsing each
+  spelling exactly. It is refused by any path or name ending in osti, with
+  `answer` or a computed word as the subcommand (`/tmp/myosti $a`),
+  through a wrapper or `bash -c`, through `cargo run` when any word after
+  `run` is `answer` or computed, cargo's own flags included, except the
+  value of `--bin` or `--example`, with a computed word before `answer`
+  (`$o answer`, `/tmp/x $v answer`), and through `xargs` or `parallel` on
+  a line naming answer when the line also names osti, when their own
+  command is computed, a shell, a program named or ending in osti, cargo
+  or a wrapper, when that command is the `-I`, `-J` or `--replace`
+  placeholder, or when `parallel` is given no command and so runs its
+  input. Plain words still run (`echo answer`, `git commit -m 'osti
+  answer'`, `cargo test answer`, `cargo run --bin answer`). The limits
+  are the ones above: a copy of osti under another name, an alias set on
+  another line, a runner the guard does not list, and a script the
+  session writes. If `osti answer` gains an alias, the guard must list it
+  as well. Its false positives are under "Known limits".
 
 Keeping the agent's GitHub identity (see "The agent's identity"):
 
@@ -2105,16 +2107,17 @@ project whose sessions run without the loop's flag.
 - The `xargs` and `parallel` rule refuses any line naming guard with
   probe or sandbox-settings, even when neither is run as osti, a known
   false positive.
-- The `osti answer` rule's false positives: `cargo run` whose first
-  program argument is `answer` runs any binary, not only osti, and so
-  does `cargo nextest run answer`, which runs no osti at all; a computed
-  word among `cargo run`'s own flags (`cargo run -p "$p" -- report`)
-  counts as the program's first argument, since it could split into a
-  flag and `answer`; a program ending in osti given a computed first
-  word is refused whatever that word holds, as is any program not known
-  to take text given a computed word then `answer`; and `xargs` or `parallel`
-  running a shell, cargo or a wrapper on a line that names answer
-  anywhere (`echo answer | xargs -n1 sh -c 'echo $0'`).
+- The `osti answer` rule fails closed, so it refuses some lines that
+  run no `osti answer`: any `answer` word after `cargo run` other than
+  the value of `--bin` or `--example` (`cargo run -p ostinato-cli --
+  report --title answer`), and any computed word there; `cargo nextest
+  run answer`, which runs no osti at all; a line naming both osti and
+  answer that runs `xargs` or `parallel` (`osti check r.jsonl | xargs
+  grep answer`); a program ending in osti given a computed first word,
+  whatever that word holds, as is any program not known to take text
+  given a computed word then `answer`; and `xargs` or `parallel` running
+  a shell, cargo, a wrapper or its placeholder on a line that names
+  answer anywhere (`echo answer | xargs -n1 sh -c 'echo $0'`).
 - git and gh settings already in place when the session starts, in
   `.git/config`, `~/.gitconfig`, gh's own config or the environment Claude
   Code passes on, are the owner's and are not read, except the push
