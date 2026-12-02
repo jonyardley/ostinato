@@ -291,7 +291,7 @@ pub fn removes_label(args: &[Word]) -> Option<String> {
         ["repos", _, _, "issues", number] if *number != "comments" => (false, false),
         _ => return None,
     };
-    if !call.writes() && !(call.header && (one || set)) {
+    if !call.writes() && !call.header {
         return None;
     }
     let to = path.join("/");

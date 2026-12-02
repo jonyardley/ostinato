@@ -166,8 +166,21 @@ fn removes(group: &str, sub: Option<&str>, args: &[Word]) -> Option<String> {
                     return refusal(&format!("gh {group} --remove-label"));
                 }
                 let value = std::mem::take(&mut value_next);
+                if sub == Some("edit") && word.split {
+                    return Some(format!(
+                        "the word {} of gh {group} edit is computed or a \
+                         pattern outside double quotes, so the shell may split \
+                         it into a --remove-label flag. Put it in double quotes.",
+                        if text.is_empty() {
+                            "(a computed word)"
+                        } else {
+                            text
+                        }
+                    ));
+                }
                 if sub != Some("edit") || !word.dynamic || value {
-                    value_next = !word.dynamic
+                    value_next = !value
+                        && !word.dynamic
                         && (VALUE_LONG.contains(&text)
                             || text == "--add-label"
                             || matches!(text.strip_prefix('-'), Some(c) if c.len() == 1 && "bBFmRt".contains(c)));

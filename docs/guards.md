@@ -817,15 +817,23 @@ and whatever the marker says:
 
 It fails closed: a computed word in `gh issue edit` or `gh pr edit`
 other than a flag's value (`gh issue edit "$N"`, `-b"$B"`), and on those
-endpoints a computed method, `--input`, `-H`, `{}` or a computed field,
-are refused too. gh with any word holding "label" makes a line strict,
-as ready or merge does, so these are refused as well: `timeout 5 gh
-issue list --label bug`, `bash -c 'gh issue list --label bug'`, and
+endpoints a computed method, `--input`, `-H` whatever the method, `{}`
+or a computed field, are refused too. A word read as a flag's value
+never makes the next word a value, so `--title --body "$X"` still checks
+`"$X"`. In `gh issue edit` and `gh pr edit` any computed part or pattern
+outside double quotes is refused, even as a flag's value: bash splits
+`$B` and `$(cat f)`, zsh splits `${=B}`, `$=B` and `${(z)B}`, and both
+glob `~/x*`, so any of them could become a `--remove-label` flag. Quote
+it (`--body "$B"`). gh with any word holding "label" makes a line
+strict, as ready or merge does, so these are refused as well: `timeout 5
+gh issue list --label bug`, `bash -c 'gh issue list --label bug'`, and
 `gh pr create --label bug --body "$(cat f)"`. Run them directly and pass
-long text by file. Inherited limits: curl and other HTTP clients,
-scripts, workflows or bots, gh copied under another name, GitHub MCP
-tools, and an unquoted variable that bash splits into a
-`--remove-label` flag (zsh does not split it).
+long text by file. Over-refusals: `gh label ls` (only `list` is known to
+read), and `gh api -H 'Accept: application/json'` on an issue's labels.
+Repository label writes and GraphQL label mutations need nothing here:
+the write allowlist and the mutation rule refuse them already. Inherited
+limits: curl and other HTTP clients, scripts, workflows or bots, gh
+copied under another name and GitHub MCP tools.
 
 ## Installing it
 

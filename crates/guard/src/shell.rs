@@ -17,6 +17,10 @@ pub struct Word {
     /// Whether the shell computes part of the value: a variable, a
     /// substitution, a pattern, a brace list, ANSI-C quoting or zsh's =cmd.
     pub dynamic: bool,
+    /// Whether a computed part or a pattern stood outside double quotes,
+    /// so the shell may split or glob it into several words: `$X`,
+    /// `$(cmd)`, `${=X}`, `*`, but not `"$X"`.
+    pub split: bool,
     /// The characters that stood outside quotes, where a brace list
     /// expands.
     unquoted: String,
@@ -598,11 +602,15 @@ impl<'a> Reader<'a> {
                 self.double_quoted(parsed, word)?;
             }
             '$' => self.dollar(parsed, word, false)?,
-            '`' => self.backtick(parsed, word)?,
+            '`' => {
+                word.split = true;
+                self.backtick(parsed, word)?;
+            }
             _ => {
                 if matches!(c, '*' | '?') || (c == '=' && word.text.is_empty()) {
                     // A pattern, or zsh's =cmd, which expands to a path.
                     word.mark_dynamic();
+                    word.split = true;
                 }
                 if c == '[' {
                     word.bracket = true;
@@ -659,6 +667,7 @@ impl<'a> Reader<'a> {
         match self.peek(1) {
             Some('(') => {
                 word.mark_dynamic();
+                word.split |= !quoted;
                 if self.peek(2) == Some('(')
                     && let Some(end) = self.arith_end(self.i + 3)?
                 {
@@ -674,6 +683,7 @@ impl<'a> Reader<'a> {
                 // ${x:-$(cmd)}, is read like any other, so its commands are
                 // checked too.
                 word.mark_dynamic();
+                word.split |= !quoted;
                 self.i += 2;
                 if self.runs_value() {
                     return Err(Syntax::new(
@@ -734,8 +744,19 @@ impl<'a> Reader<'a> {
                 "zsh's $~x, which runs the variable's value as a pattern whose \
                  glob qualifiers can run code. Write the pattern out instead",
             )),
+            // zsh's $=x splits the value, $^x spreads it, $+x tests it.
+            Some('=' | '^' | '+') if self.peek(2).is_some_and(is_name_char) => {
+                word.mark_dynamic();
+                word.split |= !quoted;
+                self.i += 2;
+                while self.peek(0).is_some_and(is_name_char) {
+                    self.i += 1;
+                }
+                Ok(())
+            }
             Some(next) if is_name_char(next) || "@*#?$!-".contains(next) => {
                 word.mark_dynamic();
+                word.split |= !quoted;
                 self.i += 2;
                 if is_name_char(next) && !next.is_ascii_digit() {
                     while self.peek(0).is_some_and(is_name_char) {
@@ -967,12 +988,14 @@ fn has_brace_list(text: &str) -> bool {
 fn end_word(cmd: &mut Simple, word: &mut Option<Word>) {
     if let Some(mut done) = word.take() {
         if has_brace_list(&done.unquoted) {
+            done.split = true;
             done.dynamic = true;
             done.dynamic_from = Some(0);
         }
         // `[` and `[[` are the test commands; a `[` anywhere else may be a
         // pattern.
         if done.bracket && !matches!(done.unquoted.as_str(), "[" | "[[") {
+            done.split = true;
             done.dynamic = true;
             done.dynamic_from = Some(0);
         }
