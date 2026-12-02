@@ -109,7 +109,8 @@ In order:
 4. Outside an Ostinato session every well formed event is allowed and the
    command is not read.
 5. In one, other tools are allowed, and a Bash command is read by a small
-   shell reader in crates/guard and checked against the rules below. Refused in any command: one the reader cannot follow, such as an
+   shell reader in crates/guard and checked against the rules below.
+   Refused in any command: one the reader cannot follow, such as an
    unclosed quote; one over 1 MiB or nested more than 200 deep; and a
    quote, backslash or backtick inside `((...))` or `$((...))`, since bash
    and zsh read those differently (bash runs a `$(...)` inside, zsh runs
@@ -474,8 +475,9 @@ Look alikes that run: `gh pr create --draft`, `gh pr view --json
 mergeable`, `gh pr comment` with "ready" or "gh pr merge" in the text, a
 GET of `pulls/<n>/merge`, an issue comment through `gh api`, `git push
 origin feature/main-menu`, `GIT_TERMINAL_PROMPT=0 git push origin feature`,
-`GIT_PAGER=cat git log`, `git -c user.name=x commit`, `git commit -m` with
-"git push origin main" in it, a `case` statement, `git clean -fd -e
+`GIT_PAGER=cat git log`, `GIT_EDITOR=true git rebase --continue`,
+`git -c user.name=x commit`, `git commit -m` with "git push origin main"
+in it, a `case` statement, `git clean -fd -e
 .claude`, `[ -f x ] && git push origin feature`, `rtk git push origin
 feature`, `f() { ...; }`, `xs=(a b)`, `let i=1`, `osti guard <
 event.json`, heredoc bodies that only hold them as text, `gh pr list --json
@@ -583,8 +585,8 @@ issue asked for, a call the owner can undo. Claude Code's permissions page
 says these rules also cover file commands it recognises in Bash (`sed`,
 `tee`) and redirections; that was not tried live.
 
-It also writes the `Read` deny rules, more `Edit` rules and the `sandbox`
-block (see "The sandbox"). A settings file that is not valid JSON, or not
+It also writes 25 `Read` deny rules, six more `Edit` rules and the
+`sandbox` block (see "The sandbox"). A settings file that is not valid JSON, or not
 of the expected shape, is left alone and the install fails.
 
 The install always marks the worktree: when `PATH/.claude/ostinato-session`
@@ -682,7 +684,8 @@ the install"), fails with `OSTINATO_AGENT=none`, and reads
 `ostinato/project.toml` from the local copy of origin/main, as `osti loop`
 does, taking the repository from its `project` setting (a plain
 `owner/name` of letters, digits, `.`, `-` and `_`, neither part only dots).
-If that copy is behind, the repository may be an old one. It runs
+It fails, printing nothing, when that file cannot be read or the setting
+is not of that form. If that copy is behind, the repository may be an old one. It runs
 
     claude -p <prompt> --setting-sources project,local --settings <value> \
       --strict-mcp-config --permission-mode auto --model haiku --output-format stream-json --verbose
@@ -725,7 +728,8 @@ finish within 180 seconds (stopped, with what it started;
 `OSTINATO_PROBE_TIMEOUT_SECS` changes this), exits non-zero, keeps its
 output open more than 5 seconds after exit, or fails any check above,
 before any call as the agent. A debug build also reads
-`OSTINATO_PROBE_CLAUDE` and `OSTINATO_PROBE_SUFFIX` for the tests.
+`OSTINATO_PROBE_CLAUDE` and `OSTINATO_PROBE_SUFFIX` for the tests; a
+release build always runs `claude` from the PATH.
 
 A loop runs the probe at the start of each run and stops if it fails, and
 treats any non-zero exit from `sandbox-settings`, empty output, or output
@@ -791,7 +795,9 @@ install again replaces the hook, found by its closing comment; a
 
 `osti guard` reads the `SessionStart` event and appends to the file Claude
 Code names in `CLAUDE_ENV_FILE`, which Claude Code runs as shell before
-every Bash and Monitor command. First it makes an empty folder,
+every Bash and Monitor command. Its variables do not reach the
+`PreToolUse` hook (checked 14 November 2026), so the guard does not
+depend on them. First it makes an empty folder,
 `osti-gh-config`, beside the env file, mode 700. Then the safe lines:
 
     export GH_TOKEN=osti-agent-token-missing
@@ -1183,7 +1189,9 @@ With the sandbox on, these guard rules are redundant:
   owner's SSH key: `~/.ssh` is denied.
 - Shell writes to the worktree's own `.claude` settings and marker
   (crates/guard/src/protect.rs): `denyWrite` and Claude Code's own
-  protection refuse them for any code.
+  protection refuse them for any code. Still the only line whatever the
+  sandbox does: the marker in a folder above the worktree, which the
+  sandbox does not name.
 
 With the sandbox on and the session holding no token, these are redundant
 too: refusing a merge, `gh pr ready`, a push to main and adding or removing
@@ -1194,8 +1202,7 @@ None is removed. The sandbox can be off (a project or main checkout
 setting, an older Claude Code, a session started without the install), a
 session can find a real token (an env file from before #101 that no probe
 saw), and a project's main may have no protection. The guard costs nothing
-when they hold. Still the only line whatever the sandbox does: the marker
-in a folder above the worktree, which the sandbox does not name.
+when they hold.
 
 ## Known limits
 
