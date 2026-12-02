@@ -170,10 +170,14 @@ past. So in an Ostinato session each class is refused whatever it names,
 as long as honest sessions rarely need it, and each refusal says what to
 do instead.
 
-The hard lock is on GitHub's side, not here. Intrada's main has a ruleset
-with no bypass, so no push or merge from a session can land there whatever
-the guard misses. Ostinato's own main has no such ruleset, so in this
-repository the guard and the owner's review are all there is.
+The hard lock is on GitHub's side, not here. As of 2 Dec 2026, main on
+Intrada, Ostinato and handwritten-daily-notes each has a ruleset that
+needs a pull request and refuses force pushes and deletion, with a bypass
+only for the admin role, which the agent account (write access) does not
+hold. Ostinato's and handwritten-daily-notes' also need one approving
+review; Intrada's needs none. Ostinato's main also has branch protection
+requiring the `check` and `pr-body` checks, not applied to admins, and
+handwritten-daily-notes' ruleset requires "CI OK".
 
 In order:
 
@@ -1332,7 +1336,9 @@ in the environment the session was started from.
 - The Monitor event's `tool_input` held `description`, `timeout_ms` and
   `command`; the tests use that shape.
 
-So gh in Monitor acts as the agent, and the guard does not refuse it.
+So gh in Monitor gets what Bash gets. Since #101 that is the placeholder
+token and gh's empty config, so gh there acts as no one, and osti acts as
+the agent outside the session; the guard does not refuse gh in Monitor.
 Not checked: a refusing line's `exit 2` under Monitor (whatever it
 does, the safe lines come first, so gh and git there fail rather than act
 as the owner), and the guard's own exit 2 refusing a live Monitor call:
@@ -1996,8 +2002,12 @@ session.
 - Env files written before #101 still hold the agent's token. Every
   session's env file stays in `~/.claude/session-env`, and the sandbox
   cannot deny that folder (each session's own file is in it), so a later
-  session can read an earlier one's token until those folders are
-  cleared or the token is replaced.
+  session can read an earlier one's token until those files are deleted
+  or the token is replaced. `osti guard probe` fails, naming each file
+  that exports a `GH_TOKEN` other than the placeholder, and the loop
+  probes before each attempt, so no loop session starts while one is
+  there. The probe never deletes them; delete each once its session has
+  ended. A session started by hand, with no probe, is not covered.
 - A list entry an earlier install wrote and a later one no longer
   writes (`static.rust-lang.org`, for one) stays in the file, except
   GitHub's API hosts, which every install takes out, as a
@@ -2053,10 +2063,13 @@ guard costs nothing when it is on.
   included. The guard still covers a marker in a folder above the
   worktree, which the sandbox does not name.
 
-Not redundant: the rules on merging, marking ready and pushing. A
-session holds no token now, so it cannot do any of them on GitHub, but
-the guard still stops a session that finds one some other way, and a
-project whose sessions run without the loop's flag.
+- Refusing a merge, `gh pr ready` and a push to main: since #101 a
+  session holds no token (the placeholder, gh's empty config, the cleared
+  helper and git's SSH turned off), osti makes every GitHub call outside
+  it as the agent, and a protected main refuses the agent a merge or a
+  push. They still matter for a project whose main has no such
+  protection, and for a session that finds a real token, such as one in
+  an env file the probe was not run against.
 
 ## Known limits
 

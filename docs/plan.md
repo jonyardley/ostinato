@@ -13,7 +13,7 @@ this plan's live view. Every piece of work in any of the three repos that
 the plan depends on is a card there, with its order and what it waits on.
 This file holds the lanes, the ownership map and the reasons; the board
 holds the current state. Where the two differ, the board wins on current
-state; the waits in this file are as of 1 December 2026.
+state.
 
 Each repo owns its own code and issues. Ostinato never edits Intrada or the
 Cockpit: work for them is filed as an issue in that repo and built by its
@@ -53,53 +53,26 @@ under 800 added lines.
 
 | Step | Lane | What | Lines | Waits on |
 | --- | --- | --- | --- | --- |
-| Done | 0. Loop foundation (#62) | The three docs, ownership rows, stubs for `osti loop`, `osti project check`, `osti guard sandbox-settings` and `osti guard probe` | 600 planned, 754 actual | Nothing |
-| Done | 1. GitHub from the sandbox (#60, with #53) | `osti guard sandbox-settings` and `osti guard probe` | 250 planned, 1,759 actual | Nothing |
-| Done | 2. Project file (#63) | crates/project: read and check `ostinato/` from main, `osti project check`, the version range | 500 planned, 1,274 actual | 0 |
-| 1 | Flags and stubs (#91), foundation | `osti loop --issue N`, `osti spend --project OWNER/REPO --hours N` and the ready label's name on `osti guard install`, each with a not-built-yet test for its lane to replace; and the empty crates/loop, so the loop lanes can start | 120 | Nothing |
-| 1 | Docs | This file, docs/loop.md, docs/decisions.md, README.md and CLAUDE.md matched to the review | Small | Nothing |
-| 1 | 4. The project's setup (jonyardley/handwritten-daily-notes#15) | Built there: its `ostinato/` folder, labels, agent access, the Keychain item, ruleset | The project's | 2 |
-| 2 | 6. Spend (#67) | The 24 hour sum in crates/record and `osti spend --project OWNER/REPO --hours 24`. Lane 3a part 2 calls the sum. Folds in #33 | 150 | Flags |
-| 2 | 3a part 1. Start (#64) | `osti loop --issue N` up to the session: the worktree, the guard install with the ready label flag, the project check, the probe, the sandbox value check, a minimal builder brief compiled into osti, and the `claude --bg` command line, built but not run. Folds in #69 and the old lane 8. Built beside lane 15, but merges after it, since it passes the ready label to the guard install | 700 | Flags; merges after 15 |
-| 2 | 15. Ready label guard (#56) | The label's name from the session marker | 150 | Flags |
-| 3 | 3a part 2. Watch and finish (#64) | Start and watch the builder session, silence, the limits (spend through #67), stop, the park codes, the record lines; the builder's hand-over note, which ends with a lessons line; osti opens the draft with that note, waits for CI and prices the attempt | 750 | 6, 3a part 1 |
-| 4 | First real run (#92) | One issue Jon names on handwritten-daily-notes, builder alone, no ready rules, ending in a draft or a park | Live check | 3a part 2, 15, 4; now Next 2 below |
-| 5 | 3b part 1. Ready rules (#65) | The ready rules in crates/project: trusted reads from main, one comment listing every failed rule, the Design section rule. Folds in #74 (the old lane 13), #68 and the old lane 7 | 650 | First real run; now Next 3 below |
-| Done | 3c part 1. Briefs (#93) | The full builder brief, and the reviewer and QA briefs, compiled into osti, and the hand-over note's full fields. Folds in #70 (the old lane 9) | 650 | First real run |
-| 6 | 3b part 2. Pick (#65) | Pick the next ready issue and keep going, in crates/loop | 600 | 3b part 1 |
-| In review | 3c part 2. Reviewer and QA (#93) | Reviewer then QA as fresh sessions, a test per "Done looks like" line. Built 1 Dec 2026 as a draft pull request; findings park until the fix rounds | 650 | 3c part 1 |
-| 7 | 10. Fix rounds (#71) | Each round a fresh builder session, never a resume; two rounds, then park. Split in two: part one, the reviewer's and QA's findings; part two, CI failures on the draft | 500 for part one | 3c part 2 |
-| 7 | 11. Retro (#72) | Its own session before the draft: product lessons in the same pull request, loop lessons as their own | 300 | 3c part 2 |
-| 8 | 5. The milestone run (#66) | A reviewed and QA'd draft with its retro, or a park, from one command; then tag v0.1.0 | Live check | 3b part 2, 3c part 2, 10, 11, 4 |
-| Done | Ostinato's own folder (#26) | This repo's `ostinato/` folder, CODEOWNERS, `osti project check --working-tree` in `just check`, the loop mode note | 150 | Nothing |
-| Done | Ready hook from outside the worktree (#40) | The ready hook and osti's hook run from binaries built from main, kept outside the worktree | Not sized | Nothing |
-| Done | First-run follow-ups, through the loop | #111, #113, #114, #115, #116, #118, then #124, #125, #126, #128, #132 and #133, built by `osti loop` on Ostinato by 1 Dec 2026 | Not sized | Nothing |
-| Next 1 | A finished builder parked as an unknown state (#142) | Claude Code marks a session blocked when its turn ends on a message for the owner; osti reads that as finished, and names any state it does not know. Built by hand, since the bug parks every loop run | 120 | Nothing |
-| Next 2 | The token outside gh (#101) | A guarded session reaches GitHub's API with curl and the agent's token; close it, and run the agent's gh from a checked absolute path. Guard code, so the second reviewer | Not sized | Jon's choice of fix |
-| Next 2 | Small docs, through the loop (#88, #89) | Live proof that #142 is fixed | 60 | #142 merged |
-| Next 2 | First real run (#92) | Jon chose on 1 Dec 2026 to run it once on handwritten-daily-notes, builder alone, to prove the loop on a second project | Live check | #142 merged |
-| Next 3 | 3b part 1, then part 2 (#65) | The ready rules, then pick the next ready issue and keep going, as in steps 5 and 6 above | 1,250 | First real run (#92) |
-| Next 4 | Restart pick (#94) | Moved up from "After" on 1 Dec 2026: pick back up a stopped attempt from its branch | Not sized | 3b part 2 |
+| Done | 0, 1, 2. Foundation, GitHub from the sandbox, project file (#62, #60 with #53, #63) | The docs and stubs, `osti guard sandbox-settings` and `osti guard probe`, `osti project check` | 1,350 planned, 3,787 actual | Nothing |
+| Done | Lanes 3a, 3b, 3c, 6, 10, 11 and 15, with the flags (#91, #67, #64, #56, #65, #93, #71, #72) | Flags and stubs, spend, start, watch and finish, the ready label guard, the ready rules and pick, the briefs, reviewer and QA, fix rounds and the retro | About 5,200 planned | Nothing |
+| Done | Runs and fixes (#26, #40, #92, #142, #101, #88, #89) | Ostinato's own folder, the ready hook from outside the worktree, the first-run follow-ups through the loop, the first real run on handwritten-daily-notes, the finished-but-blocked state, no token in a session, and two small docs fixes | Not sized | Nothing |
+| Next | 4. The project's setup, Jon's part (jonyardley/handwritten-daily-notes#15), still open | Built there: its `ostinato/` folder, labels, agent access, the Keychain item, ruleset | The project's | Nothing |
+| Next | 5. The milestone run (#66) | A reviewed and QA'd draft with its retro, or a park, from one command; then tag v0.1.0. docs/milestone-run.md has the steps | Live check | The items in epic #181, and jonyardley/handwritten-daily-notes#15 |
+| Next | Restart pick (#94) | Pick back up a stopped attempt from its branch | Not sized | Nothing; 3b part 2 (#65) is done |
 | Deferred | 12. QA against the mockup (#73) | QA checks a built screen against the chosen mockup | Not sized | The first screen issue |
 | Deferred | 14. Risk check (#75) | A GitHub workflow and a prompt in the project, with no Rust in osti; the required check, two weeks of marking (none on handwritten-daily-notes) | In the project | Real pull requests from the loop |
-| After | `osti watch` (#78, #79) | A live terminal view of the loop, and a detail panel for the chosen issue | Not sized | 5 |
 | After | Agent PM (#84) | An agent drafts plans for the owner to approve | Not sized | 5 |
 | After | 16. Weekly report (#4) and docs tidy (#76) | `osti report` and a weekly tidy session | 800, split | About 20 real attempts |
 | Folded | 7, 8, 9 and 13 | 7 into 3b, 8 into 3a, 9 into 3c, 13 into 3b | None | None |
 
-Phase 1 is the milestone "Loop works on handwritten-daily-notes", steps 1
-to 8, built in Rust from the start (Jon chose Rust first on 27 Nov 2026,
-so no shell loop is revived). Spend (lane 6), once phase 2 (#33), now
-sits in phase 1, beside 3a part 1, and the ready label guard (lane 15) moved in
-before the first real run. Lane 12 (#73) waits for the first screen
-issue. Lane 14 (#75) waits for real pull requests from the loop. Phase 3
-(#26, Ostinato's own issues through the loop) was to follow the milestone;
-on 30 Nov 2026 Jon moved it ahead, and the first run's follow-ups went
-through the loop on this repo by 1 Dec 2026. On 1 Dec 2026 Jon moved
-restart pick (#94) into the Next rows, after 3b part 2.
-On 27 Nov 2026 about 4,870 planned lines were left in phase 1; the three lanes built so
-far came in at about 2.8 times their plan. Lanes 1, 3a, 3b, 3c and 15 get
-the second reviewer.
+`osti watch` (#78, #79) is not planned: the Cockpit's loop view replaces
+it (epic #163).
+
+Phase 1 is the milestone "Loop works on handwritten-daily-notes", built in
+Rust from the start (Jon chose Rust first on 27 Nov 2026, so no shell loop
+is revived). Its lanes are built; the milestone run (#66) is what is left.
+Lane 12 (#73) waits for the first screen issue, and lane 14 (#75) for real
+pull requests from the loop.
 
 ## Identity work
 

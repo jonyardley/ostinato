@@ -1,9 +1,9 @@
 # The loop
 
-How Ostinato's loop builds a project's ready issues unattended. This is the
-design; lanes 3a, 3b and 3c build it, in Rust (epic #61). `osti loop`
-takes each ready issue in turn, and `osti loop --issue N` builds that one
-issue; `osti loop stop` is not built yet.
+How Ostinato's loop builds a project's ready issues unattended, in Rust
+(epic #61). `osti loop` takes each ready issue in turn, and
+`osti loop --issue N` builds that one issue; `osti loop stop` is not
+built yet.
 
 The behaviour comes from Intrada's crew loop, which left Intrada on 19 Nov
 2026 (jonyardley/intrada#2909). Its spec is `specs/crew-loop.md` in Intrada
@@ -20,10 +20,10 @@ A command, `osti loop`, run by hand in a project's main checkout. It takes
 the project's ready issues one at a time, builds each in its own worktree
 and Claude Code session, and leaves either a draft pull request or the
 issue parked with one question for the owner. Every step writes a line to
-the project's run record (docs/record-format.md) and posts the matching
-note on the issue.
+the project's run record (docs/record-format.md).
 
-`osti loop stop` stops it once the current attempt ends.
+`osti loop stop` is not built. Ctrl-C, or a kill, stops the session and
+ends the attempt in the record before osti exits.
 
 How the loop works lives here. A project supplies only its settings: one
 folder, `ostinato/`, at its root. docs/project-file.md is that interface.
@@ -53,7 +53,7 @@ One build at a time. For each issue:
 1. **Plan.** The owner approves a plan with its "Done looks like",
    "Files" and "Tests" sections (the project's `[plan] sections`). Today
    the plan is the issue body: osti reads the issue's body and no
-   comments. The ready rules lane (#65) may move it.
+   comments. The ready rules (#65) kept it there.
 2. **Design.** An issue that changes a screen goes through the design step
    first (below).
 3. **Ready.** The owner adds the ready label (below).
@@ -196,7 +196,10 @@ One build at a time. For each issue:
     or to write the record; and a signal. A run that made attempts, none
     of them ending in a draft that passed CI, exits 1.
 
-Each step posts its note on the issue through `osti write`.
+osti comments on the issue itself, as the agent, not through `osti
+write`: when the issue fails the ready rules, parks, or is stopped part
+way, under `--issue N` when an earlier attempt's worktree is in the way,
+and when it closes an issue whose loop pull request has merged.
 
 A fix round never resumes a session. The live proof on 27 Nov 2026 showed
 that `claude --bg --resume` on a session still listed starts a copy whose
@@ -206,10 +209,8 @@ transcript repeats the original, so pricing both counts that work twice.
 
 Each role is a fresh session, given only what its job needs, as files. osti
 fills a fixed brief template for each role from the list below; no agent
-writes another's brief. Lane 3a (#64) builds a minimal builder brief and
-the hand-over note ending with a lessons line, enough for the first real
-run (#92). Lane 3c (#93) then builds the reviewer and QA briefs and the
-note's full fields, and lane 10 the fix round's fresh session (#71).
+writes another's brief. The builder, reviewer, QA, fix round and retro
+briefs are compiled into osti.
 
 | Role | Given | Not given |
 | --- | --- | --- |
@@ -524,9 +525,9 @@ The old loop's codes:
 | A question, or a plan choice the owner has not made; also a main with no required checks, or a change to `.github/` | `needs_decision` |
 | Findings from the reviewer or QA, or CI failing, after the second fix round | `failed_rounds` |
 
-`waiting` and `session_failed` are not yet in docs/record-format.md's list;
-lane 3a (#64) adds them there. The old loop also parked with `silence`,
-`time_cap` and `sensitive_diff`, which stay in that list. This loop writes
+The old loop also parked with `silence`,
+`time_cap` and `sensitive_diff`, which stay in docs/record-format.md's
+list. This loop writes
 no `sensitive_diff` park, since nothing merges alone. It parks with
 `silence` and `time_cap` at those limits, as under Stopping. A run stopped
 by a limit says why on `run_ended` (`--field stopped=spend_cap`, for
@@ -573,16 +574,17 @@ marker written at install, as docs/project-file.md, Read from main, says.
 
 Lane 1 (#60) made sandboxed sessions reach GitHub again on Claude Code
 2.1.328: `osti guard sandbox-settings` prints the `--settings` value the
-loop will start each session with, and `osti guard probe` checks that a
+loop starts each session with, and `osti guard probe` checks that a
 session started with that value holds no GitHub token and cannot reach
-GitHub's API, and that osti, as the agent, could push to the project. The loop will run
-the probe at the start of each run and stop if it fails. Before each
-session it will run `osti guard sandbox-settings`, and will not start the
-session on a non-zero exit, on empty output, or on output that is not one
-JSON object (#82). Today a failure in `osti guard install`, the probe or
-`osti guard sandbox-settings` ends the attempt `failed`, with no park, and
-removes the worktree. docs/guards.md,
-Starting a session, has both commands and this rule.
+GitHub's API, and that osti, as the agent, could push to the project. The
+loop runs `osti guard install`, the probe and `osti guard sandbox-settings`
+in each attempt's worktree before the builder starts, and again in each
+reviewer's and QA's copy of the branch. It does not start the session on a non-zero exit, on
+empty output, or on output that is not one JSON object (#82). Before the
+builder starts, a failure in `osti guard install`, the probe or `osti
+guard sandbox-settings` ends the attempt `failed`, with no park, and
+removes the worktree. docs/guards.md, Starting a session, has both
+commands and this rule.
 
 ## What a session can reach
 

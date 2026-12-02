@@ -2,14 +2,14 @@
 
 Ostinato is a small Rust kit for running Claude Code unattended on a
 project's GitHub issues. Its one command, `osti`, records what a loop
-does, prices each session and guards a session against merging. Those
-parts work today. The loop that drives them is being built now (epic
-[#61](https://github.com/jonyardley/ostinato/issues/61)), so anything
-marked *planned* below is designed but not built, and links to its issue.
+does, prices each session and guards a session against merging, and
+`osti loop` drives them (epic
+[#61](https://github.com/jonyardley/ostinato/issues/61)). Anything marked
+*planned* below is designed but not built, and links to its issue.
 
 ## What you get
 
-Once the loop is built, you hand it issues with an approved plan and it
+You hand the loop issues with an approved plan and it
 hands back draft pull requests that already have:
 
 - a test for each "Done looks like" line in the plan;
@@ -17,8 +17,9 @@ hands back draft pull requests that already have:
 - a QA run against the real thing;
 - green CI on the last commit.
 
-When it is stuck it will park the issue and ask you one question. Every
-attempt will be recorded and priced, and each will end with a retro.
+When it is stuck it parks the issue and asks you one question. Every
+attempt is recorded and priced, and a retro runs before the draft opens
+or before a park after the second fix round.
 Today you merge every pull request yourself.
 
 ## What is real today
@@ -29,21 +30,20 @@ Today you merge every pull request yourself.
 | `osti price`: one session at API prices, subagents included | Works |
 | The guard and the sandbox, set up by `osti guard install` | Works |
 | Sandboxed sessions with no GitHub token, osti acting as the agent: `osti guard sandbox-settings`, `osti guard probe` | Works, see [docs/guards.md](docs/guards.md) |
-| `osti project check`: reads and checks a project's `ostinato/` folder | Built and merged, [#63](https://github.com/jonyardley/ostinato/issues/63) |
-| `osti loop`: the worktree, the sessions, the limits, parking | Planned, [#64](https://github.com/jonyardley/ostinato/issues/64) |
-| The ready rules, and carrying on to the next ready issue | Planned, [#65](https://github.com/jonyardley/ostinato/issues/65) |
-| The builder, reviewer and QA briefs, with a test for each "Done looks like" line or QA fails the pull request | Planned, [#93](https://github.com/jonyardley/ostinato/issues/93) |
-| Up to two fix rounds, each a fresh session, then a park | Planned, [#71](https://github.com/jonyardley/ostinato/issues/71) |
-| The retro after every issue | Planned, [#72](https://github.com/jonyardley/ostinato/issues/72) |
+| `osti project check`: reads and checks a project's `ostinato/` folder | Works, [#63](https://github.com/jonyardley/ostinato/issues/63) |
+| `osti loop`: the worktree, the sessions, the limits, parking | Works, [#64](https://github.com/jonyardley/ostinato/issues/64) |
+| The ready rules, and carrying on to the next ready issue | Works, [#65](https://github.com/jonyardley/ostinato/issues/65) |
+| The builder, reviewer and QA briefs, with a test for each "Done looks like" line or QA fails the pull request | Works, [#93](https://github.com/jonyardley/ostinato/issues/93) |
+| Up to two fix rounds, each a fresh session, then a park | Works, [#71](https://github.com/jonyardley/ostinato/issues/71) |
+| The retro before the draft, or before a park after the fix rounds | Works, [#72](https://github.com/jonyardley/ostinato/issues/72) |
 | The design step: a chosen mockup for a screen issue | Deferred, [#73](https://github.com/jonyardley/ostinato/issues/73) |
 | The risk check, and auto-merge behind it | Deferred, [#75](https://github.com/jonyardley/ostinato/issues/75) |
 | An agent PM that drafts plans for you to approve | Planned, [#84](https://github.com/jonyardley/ostinato/issues/84) |
-| `osti watch`: a live terminal view of the loop | Planned, [#78](https://github.com/jonyardley/ostinato/issues/78) |
 | `osti report`: the weekly trends | Planned, [#4](https://github.com/jonyardley/ostinato/issues/4) |
 
 There are no release tags yet. The first, v0.1.0, is cut at the
-milestone run (#66). The sections from here to "What it costs"
-describe the loop as designed.
+milestone run (#66); [docs/milestone-run.md](docs/milestone-run.md) has
+the steps.
 
 ## What Ostinato brings, what your project brings
 
@@ -75,8 +75,8 @@ flowchart LR
 ```
 
 A project writes no agents: the roles' prompts ship inside osti. The
-first project is handwritten-daily-notes. Its folder is not there yet,
-and will look like this:
+first project is handwritten-daily-notes. Its folder is on its main,
+with no `qa.md` yet:
 
 ```text
 handwritten-daily-notes/
@@ -187,7 +187,8 @@ lessons line.
 
 ## How it gets better
 
-Every issue ends with a retro that sorts its lessons by kind:
+A retro before each draft, or each park after the fix rounds, sorts the
+attempt's lessons by kind:
 
 - lessons about your product go into your project's docs, in the same
   pull request as the code;
@@ -218,7 +219,7 @@ subscription's usage limit. A project can change the first four in
 ```mermaid
 flowchart LR
     issues("GitHub issues")
-    loop("osti loop<br/><small>planned</small>")
+    loop("osti loop")
     sessions("Claude Code sessions<br/><small>sandboxed and guarded</small>")
     prs("Draft pull requests")
     record[("Run record<br/><small>on your Mac</small>")]
@@ -241,7 +242,7 @@ flowchart LR
   cover.
 - Sessions act on GitHub as an agent account, and your ruleset on main
   stops that account merging or pushing there.
-- The loop will read `ostinato/` from main, never the worktree, so a
+- The loop reads `ostinato/` from main, never the worktree, so a
   session cannot change its own rules.
 
 The loop itself never merges. [docs/loop.md](docs/loop.md), Risk, has the
@@ -250,15 +251,17 @@ design for letting GitHub merge a pull request that passes a risk check.
 The run record is one file per project on your Mac, never in a repo
 ([docs/record-format.md](docs/record-format.md)). A sandboxed session
 cannot write it, so its stage, draft and parked lines wait in an outbox
-in its worktree until the loop adds them as the attempt ends. Each step
-of an attempt also posts a short note on the issue.
+in its worktree until the loop adds them as the attempt ends. osti
+comments on the issue, as the agent, when it parks it, stops part way or
+finds it not ready, and closes it with a comment once its loop pull
+request has merged.
 
 ## What it costs
 
 `osti price` prices a session from its transcript at API prices,
 subagents included. On a subscription that figure is a weight, not a
 bill. `osti write` puts each attempt's cost in the run record, and the
-loop's 24 hour limit will read it from there.
+loop's 24 hour limit reads it from there.
 
 ## Setting up a project
 
@@ -277,8 +280,8 @@ A project supplies one folder, `ostinato/`, at its root.
    no token and that the agent account can push.
 4. Create the labels: ready, needs-owner and in-flight, or the names in
    `[labels]`.
-5. Protect main with a ruleset that has no bypass, so the agent account
-   cannot merge or push there.
+5. Protect main with a ruleset that needs one approving review and gives
+   the agent account's role no bypass, so it cannot merge or push there.
 6. Set `OSTINATO_CLAUDE` to the absolute path of the claude program
    itself before `osti loop`. osti refuses a relative path and a script or
    shell shim (a file starting `#!`), such as a terminal app's wrapper on
@@ -293,15 +296,14 @@ A project supplies one folder, `ostinato/`, at its root.
 
 | Command | What it does | State |
 | --- | --- | --- |
-| `osti loop` | Runs the loop on the project's ready issues, from its main checkout | Planned, [#64](https://github.com/jonyardley/ostinato/issues/64) |
-| `osti loop stop` | Stops the loop once the current attempt ends | Planned, [#64](https://github.com/jonyardley/ostinato/issues/64) |
-| `osti watch` | A live terminal view of the loop in a project | Planned, [#78](https://github.com/jonyardley/ostinato/issues/78) |
+| `osti loop` | Runs the loop on the project's ready issues, from its main checkout; `--issue N` builds that one | Works |
+| `osti loop stop` | Stops the loop once the current attempt ends | Not built; Ctrl-C stops the session and ends the attempt in the record |
 | `osti check` | Checks a run record against the format | Works |
 | `osti price` | Prices one Claude Code session at API prices, subagents included | Works |
 | `osti write` | Adds a line to the run record and posts the issue note; for loop authors | Works |
 | `osti guard` | The hook each session runs before a command; `osti guard install` sets it up ([docs/guards.md](docs/guards.md)) | Works |
 | `osti guard sandbox-settings`, `osti guard probe` | Prints the settings a loop starts each session with, and checks before a run that a session started with them holds no GitHub token and cannot reach GitHub's API, and that the agent can push ([docs/guards.md](docs/guards.md)) | Works |
-| `osti project check` | Checks a project's `ostinato/` folder, in its own CI | Built and merged, [#63](https://github.com/jonyardley/ostinato/issues/63) |
+| `osti project check` | Checks a project's `ostinato/` folder, in its own CI | Works |
 | `osti report` | The weekly trends across the run records | Planned, [#4](https://github.com/jonyardley/ostinato/issues/4) |
 
 `osti <command> --help` gives each command's options.
@@ -329,4 +331,5 @@ Where the docs live:
 - [docs/decisions.md](docs/decisions.md): every decision;
 - [docs/record-format.md](docs/record-format.md): the run record;
 - [docs/guards.md](docs/guards.md): the guard and the sandbox;
+- [docs/milestone-run.md](docs/milestone-run.md): the first milestone run;
 - [docs/repo-hooks.md](docs/repo-hooks.md): this repo's own hooks.
