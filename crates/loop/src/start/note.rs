@@ -1,7 +1,7 @@
 //! Checking the builder's hand-over note has the lines the builder's brief
 //! asks for, before osti opens a draft from it.
 
-use crate::park::quoted;
+use crate::park::{DraftAt, quoted};
 use crate::ready::{closes, heading, opens};
 
 /// A line the hand-over note must have, or must not say.
@@ -89,7 +89,7 @@ pub fn missing_lines(note: &str) -> Vec<NoteLine> {
 /// The question the owner is asked when `note` lacks `missing`, with the
 /// note's own words fenced so the owner sees what the builder said.
 #[must_use]
-pub fn unfinished_question(missing: &[NoteLine], note: &str) -> String {
+pub fn unfinished_question(missing: &[NoteLine], note: &str, draft: &DraftAt) -> String {
     let lacks: Vec<&str> = missing.iter().map(|line| line.missing()).collect();
     let words = quoted(note).map_or_else(
         || " ".to_owned(),
@@ -97,8 +97,9 @@ pub fn unfinished_question(missing: &[NoteLine], note: &str) -> String {
     );
     format!(
         "The builder's hand-over note has {}, so osti treats the build as unfinished and \
-         opened no draft.{words}Should the loop try again, or does the plan need a change?",
-        lacks.join(" and ")
+         {}.{words}Should the loop try again, or does the plan need a change?",
+        lacks.join(" and "),
+        draft.left()
     )
 }
 
@@ -285,14 +286,15 @@ mod tests {
 
     #[test]
     fn the_question_names_each_missing_line() {
-        let both = unfinished_question(&[NoteLine::Checks, NoteLine::Lessons], "");
+        let both = unfinished_question(&[NoteLine::Checks, NoteLine::Lessons], "", &DraftAt::None);
         assert!(both.contains(NoteLine::Checks.missing()), "{both}");
         assert!(both.contains(NoteLine::Lessons.missing()), "{both}");
         assert!(both.ends_with('?'), "{both}");
         assert!(!both.contains("The note said"), "{both}");
-        let one = unfinished_question(&[NoteLine::Lessons], "");
+        let one = unfinished_question(&[NoteLine::Lessons], "", &DraftAt::None);
         assert!(!one.contains("Checks:"), "{one}");
-        let not_run = unfinished_question(&[NoteLine::ChecksNotRun], "Checks: skipped");
+        let not_run =
+            unfinished_question(&[NoteLine::ChecksNotRun], "Checks: skipped", &DraftAt::None);
         assert!(
             not_run.contains("saying the checks did not run"),
             "{not_run}"
@@ -302,14 +304,14 @@ mod tests {
     #[test]
     fn the_question_quotes_the_note() {
         let note = "I need a sign-in key for @someone's store.\nLessons: none";
-        let asked = unfinished_question(&[NoteLine::Checks], note);
+        let asked = unfinished_question(&[NoteLine::Checks], note, &DraftAt::None);
         assert!(
             asked.contains(&format!("The note said:\n\n```\n{note}\n```\n\nShould")),
             "{asked}"
         );
         assert!(asked.ends_with('?'), "{asked}");
         let long = "é".repeat(9_000);
-        let asked = unfinished_question(&[NoteLine::Checks], &long);
+        let asked = unfinished_question(&[NoteLine::Checks], &long, &DraftAt::None);
         assert!(
             asked.contains("That is the first 4,000 characters"),
             "{asked}"

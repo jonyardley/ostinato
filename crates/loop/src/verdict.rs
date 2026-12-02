@@ -1,7 +1,7 @@
 //! The reviewer's and QA's verdicts, read from each one's last message, and
 //! the questions osti parks with when a checker does not come back clean.
 
-use crate::park::{ParkCode, quoted};
+use crate::park::{DraftAt, ParkCode, quoted};
 
 /// A checker session osti starts after the builder, on the builder's last
 /// commit: the reviewer, then QA.
@@ -117,14 +117,15 @@ pub struct VerdictPark {
 /// How osti parks when `checker` still found something, `text`, after the
 /// second fix round.
 #[must_use]
-pub fn findings_question(checker: Checker, text: &str) -> VerdictPark {
+pub fn findings_question(checker: Checker, text: &str, draft: &DraftAt) -> VerdictPark {
     let what = match checker {
         Checker::Reviewer => "found problems",
         Checker::Qa => "failed a \"Done looks like\" line",
     };
     let head = format!(
-        "{} {what} after two fix rounds, so osti opened no draft.",
-        checker.subject()
+        "{} {what} after two fix rounds, so osti {}.",
+        checker.subject(),
+        draft.left()
     );
     let tail = "Should the plan change, or should someone take this by hand?";
     parked(checker, ParkCode::FailedRounds, &head, tail, Some(text))
@@ -132,16 +133,21 @@ pub fn findings_question(checker: Checker, text: &str) -> VerdictPark {
 
 /// How osti parks `checker`'s `verdict`; `None` when it is clean.
 #[must_use]
-pub fn verdict_question(checker: Checker, verdict: &Checked) -> Option<VerdictPark> {
+pub fn verdict_question(
+    checker: Checker,
+    verdict: &Checked,
+    draft: &DraftAt,
+) -> Option<VerdictPark> {
     let subject = checker.subject();
+    let left = draft.left();
     let (code, head, tail, said) = match verdict {
         Checked::Clean => return None,
-        Checked::Found(text) => return Some(findings_question(checker, text)),
+        Checked::Found(text) => return Some(findings_question(checker, text, draft)),
         Checked::Miscounted { said, passed, done } => (
             ParkCode::NoDraft,
             format!(
                 "QA wrote {passed} \"Pass:\" lines where the plan has {done} \"Done looks like\" \
-                 lines, so osti opened no draft."
+                 lines, so osti {left}."
             ),
             ASK,
             Some(said),
@@ -149,8 +155,7 @@ pub fn verdict_question(checker: Checker, verdict: &Checked) -> Option<VerdictPa
         Checked::Unreadable(Some(text)) => (
             ParkCode::NoDraft,
             format!(
-                "{subject} ended with a message osti cannot read as a verdict, so osti opened \
-                 no draft."
+                "{subject} ended with a message osti cannot read as a verdict, so osti {left}."
             ),
             ASK,
             Some(text),
@@ -158,7 +163,7 @@ pub fn verdict_question(checker: Checker, verdict: &Checked) -> Option<VerdictPa
         Checked::Unreadable(None) => (
             ParkCode::NoDraft,
             format!(
-                "osti could not read the last message of {}, so it opened no draft.",
+                "osti could not read the last message of {}, so it {left}.",
                 checker.name()
             ),
             ASK,
@@ -200,10 +205,11 @@ fn parked(
 /// The question for a session that changed the builder's work: `who`
 /// did `what`, so osti could not tell what the checkers checked.
 #[must_use]
-pub fn changed_question(who: &str, what: &str) -> String {
+pub fn changed_question(who: &str, what: &str, draft: &DraftAt) -> String {
     format!(
         "{who} {what}, so osti cannot be sure the reviewer and QA checked what would ship, and \
-         opened no draft. {ASK}"
+         {}. {ASK}",
+        draft.left()
     )
 }
 
@@ -282,7 +288,12 @@ mod tests {
             read_verdict(Checker::Qa, Some(failed), 3),
             Checked::Found(failed.to_owned())
         );
-        let park = verdict_question(Checker::Qa, &read_verdict(Checker::Qa, Some(one), 2)).unwrap();
+        let park = verdict_question(
+            Checker::Qa,
+            &read_verdict(Checker::Qa, Some(one), 2),
+            &DraftAt::None,
+        )
+        .unwrap();
         assert_eq!(park.code, ParkCode::NoDraft);
         assert!(
             park.told
@@ -295,7 +306,7 @@ mod tests {
     #[test]
     fn the_checker_s_words_go_to_the_record_only() {
         let found = Checked::Found("src/a.rs:3 drops the error @someone".to_owned());
-        let park = verdict_question(Checker::Reviewer, &found).unwrap();
+        let park = verdict_question(Checker::Reviewer, &found, &DraftAt::None).unwrap();
         assert_eq!(park.code, ParkCode::FailedRounds);
         assert_eq!(
             park.told,
@@ -304,11 +315,15 @@ mod tests {
              change, or should someone take this by hand?"
         );
         assert_eq!(
-            findings_question(Checker::Reviewer, "src/a.rs:3 drops the error @someone"),
+            findings_question(
+                Checker::Reviewer,
+                "src/a.rs:3 drops the error @someone",
+                &DraftAt::None
+            ),
             park
         );
         assert!(
-            findings_question(Checker::Qa, "Fail: x")
+            findings_question(Checker::Qa, "Fail: x", &DraftAt::None)
                 .told
                 .starts_with("QA failed a \"Done looks like\" line after two fix rounds")
         );
@@ -318,17 +333,25 @@ mod tests {
             "{}",
             park.recorded
         );
-        let park =
-            verdict_question(Checker::Qa, &Checked::Unreadable(Some("Hmm".to_owned()))).unwrap();
+        let park = verdict_question(
+            Checker::Qa,
+            &Checked::Unreadable(Some("Hmm".to_owned())),
+            &DraftAt::None,
+        )
+        .unwrap();
         assert_eq!(park.code, ParkCode::NoDraft);
         assert!(!park.told.contains("Hmm"), "{}", park.told);
         assert!(park.recorded.contains("```\nHmm\n```"), "{}", park.recorded);
-        let park = verdict_question(Checker::Qa, &Checked::Unreadable(None)).unwrap();
+        let park =
+            verdict_question(Checker::Qa, &Checked::Unreadable(None), &DraftAt::None).unwrap();
         assert!(
             park.told
                 .starts_with("osti could not read the last message of QA")
         );
         assert_eq!(park.told, park.recorded);
-        assert_eq!(verdict_question(Checker::Qa, &Checked::Clean), None);
+        assert_eq!(
+            verdict_question(Checker::Qa, &Checked::Clean, &DraftAt::None),
+            None
+        );
     }
 }

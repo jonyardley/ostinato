@@ -448,6 +448,21 @@ mod tests {
     }
 
     #[test]
+    fn both_builders_are_told_a_github_change_parks_for_the_owner() {
+        let findings = [Finding {
+            round: 1,
+            source: FindingSource::Ci,
+            text: "CI failed",
+        }];
+        let said = "anything under `.github/`: a commit that changes it parks the issue for the\n\
+                    owner";
+        for brief in [builder_brief(&input()), fix_brief(&fix_input(&findings))] {
+            let flat = brief.replace('\n', " ");
+            assert!(flat.contains(&said.replace('\n', " ")), "{brief}");
+        }
+    }
+
+    #[test]
     fn the_override_comes_before_the_project() {
         let brief = builder_brief(&input());
         let over = brief.find("No human reads").unwrap_or(usize::MAX);

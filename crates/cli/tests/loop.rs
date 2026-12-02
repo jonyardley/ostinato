@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
-use ostinato_loop::park::ParkCode;
+use ostinato_loop::park::{DraftAt, ParkCode};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -880,7 +880,7 @@ fn question(code: ParkCode) -> String {
         "{}\n\nBefore adding the ready label again, remove the worktree \
          `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch `loop/7`, \
          there and on GitHub, or the next run cannot start.",
-        code.question(None)
+        code.question(None, &DraftAt::None)
     )
 }
 
@@ -2634,6 +2634,87 @@ fn loop_issue_pushes_no_ci_fix_that_would_close_an_issue() -> TestResult {
 }
 
 #[test]
+fn loop_issue_says_the_draft_is_left_open_when_a_ci_fix_amends_the_pushed_commit() -> TestResult {
+    let fakes = Fakes {
+        runs: first_fails(),
+        fix: format!("{FIXED}\n{COMMIT} --amend -m 'Add the thing again'"),
+        ..Fakes::default()
+    };
+    let (world, run) = ci_run("ci-amended", &fakes, Some(""), &[])?;
+    ci_round_parks(
+        &world,
+        &run,
+        "no_draft",
+        "so it left the draft as it was, open at \
+         https://github.com/jonyardley/handwritten-daily-notes/pull/12.",
+    )?;
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(!comment.contains("could not open the draft"), "{comment}");
+    assert!(!comment.contains("no draft"), "{comment}");
+    Ok(())
+}
+
+/// Checks a run that ended with `outcome` during the first CI fix round
+/// told the issue, with the needs-owner label, that draft #12 is left open.
+fn told_after_the_draft(world: &World, run: &Run, outcome: &str, told: &str) -> TestResult {
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let ended = format!("attempt_ended attempt=1 outcome={outcome}");
+    let lines = world.lines()?;
+    let last = format!("{ended} sessions=[{SESSION},{REVIEWER},{QA},{}]", FIX[0]);
+    assert_eq!(
+        lines.get(lines.len().saturating_sub(2)),
+        Some(&last),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("draft attempt=1")),
+        "{lines:?}"
+    );
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(comment.starts_with(told), "{comment}");
+    assert!(
+        comment.contains("The draft pull request #12 is left open for review."),
+        "{comment}"
+    );
+    assert!(run.calls.contains("issue edit"), "{}", run.calls);
+    no_token(world, run)
+}
+
+#[test]
+fn loop_issue_tells_the_issue_when_stopped_during_a_ci_fix_session() -> TestResult {
+    let fakes = Fakes {
+        runs: first_fails(),
+        fix: format!("kill -TERM $PPID\n{FIXED}\n{COMMIT} -m 'Fix the findings'"),
+        ..Fakes::default()
+    };
+    let (world, run) = ci_run("ci-fix-stopped", &fakes, Some(""), &[])?;
+    assert_eq!(count(&run, "claude --bg fix"), 1, "{}", run.calls);
+    told_after_the_draft(
+        &world,
+        &run,
+        "cancelled",
+        "osti loop was stopped after it opened the draft pull request #12",
+    )
+}
+
+#[test]
+fn loop_issue_tells_the_issue_when_a_ci_fix_session_fails() -> TestResult {
+    let fakes = Fakes {
+        runs: first_fails(),
+        stop: "[ \"$2\" = 0a1b2c4e ] && exit 1; ",
+        ..Fakes::default()
+    };
+    let (world, run) = ci_run("ci-fix-failed", &fakes, Some(""), &[])?;
+    assert_eq!(count(&run, "claude --bg fix"), 1, "{}", run.calls);
+    told_after_the_draft(
+        &world,
+        &run,
+        "failed",
+        "A session failed after osti opened the draft pull request #12",
+    )
+}
+
+#[test]
 fn loop_issue_parks_a_fix_that_changes_the_ci_workflows() -> TestResult {
     let fakes = Fakes {
         runs: first_fails(),
@@ -3880,7 +3961,12 @@ fn loop_issue_reads_no_stale_hand_over_note_after_a_fix_round() -> TestResult {
         format!("attempt_ended attempt=1 outcome=parked sessions=[{all}]"),
         "run_ended attempts=1".to_owned(),
     ]);
-    parked_with(&world, &run, &ParkCode::NoDraft.question(None), &lines)?;
+    parked_with(
+        &world,
+        &run,
+        &ParkCode::NoDraft.question(None, &DraftAt::None),
+        &lines,
+    )?;
     assert_eq!(count(&run, "claude --bg reviewer"), 1, "{}", run.calls);
     Ok(())
 }

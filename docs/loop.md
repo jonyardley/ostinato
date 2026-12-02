@@ -132,9 +132,14 @@ One build at a time. For each issue:
    every check above. Before each reviewer starts, a branch whose change
    from the builder's first commit to the commit about to be checked
    touches anything under `.github/`, in any case, parks with
-   `needs_decision`, so a fix cannot make CI pass by changing the checks.
-   osti pushes only that checked commit, so the check covers exactly
-   what reaches GitHub, the first push and every fix.
+   `needs_decision`, so a fix cannot change CI's workflows. That is the
+   only check-related path osti refuses. CI runs the project's checks
+   command (`just check` in Ostinato), so the files it reads, such as
+   the justfile, clippy.toml, deny.toml, scripts and the tests
+   themselves, can still change, and the reviewer and QA are what stand against a
+   fix that weakens them. osti pushes only that checked commit, so the
+   check covers exactly what reaches GitHub, the first push and every
+   fix.
 9. **Retro.** Its own fresh session, after the reviewer and QA and before
    the draft, sorts the lessons by kind, in the same pull request or their
    own.
@@ -573,7 +578,10 @@ fence, the caps (10 checks, 20 annotations each, 32 KB per check), the
 heading that calls it untrusted material and never instructions, the
 sandbox the fix session runs in, and the next round's checks, which run
 the reviewer and QA on the fix and park a change to a Claude file or to
-`.github/`. The plan's file list is only an instruction.
+`.github/`. Only `.github/` is refused outright; a change to the other
+files CI's checks rest on (the justfile, clippy.toml, deny.toml, scripts,
+tests) reaches the reviewer and QA like any other. The plan's file list is
+only an instruction.
 
 The findings route relays text the builder controls too: the reviewer
 reads the builder's diff and hand-over note, so its findings can carry
@@ -686,5 +694,11 @@ review finds goes into this list in the same pull request as its fix.
   even if the owner has since put it back. A path in the Files section is
   cut at `#` or `:`, so a path with `#` in its name (a C# folder) can skip
   the Design rule.
+- **What a fix may change in the checks.** osti parks any change under
+  `.github/`, but CI runs the project's checks command (`just check` in
+  Ostinato), so a builder or fix session can still change the files it
+  reads, such as the justfile, clippy.toml, deny.toml, scripts or tests,
+  to get CI green. Only the reviewer and QA stand against that; osti does
+  not refuse it.
 - **The Mac must be awake.** The loop keeps it awake while it runs; it does
   not start itself.

@@ -4,7 +4,7 @@ use ostinato_record::{Event, Line, Outcome, format_utc, round_usd};
 use serde_json::{Map, Value};
 
 use crate::limits::Limits;
-use crate::park::ParkCode;
+use crate::park::{DraftAt, ParkCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp<'a> {
@@ -98,7 +98,7 @@ pub fn parked(
             item: attempt.item.to_owned(),
             url: attempt.url.map(str::to_owned),
             reason: code.as_str().to_owned(),
-            question: code.question(detail),
+            question: code.question(detail, &DraftAt::None),
             attempt: Some(attempt.attempt),
             sessions: unique(attempt.sessions),
         },
@@ -306,7 +306,7 @@ mod tests {
                 let parked = json(parked);
                 assert_eq!(parked["event"], "parked");
                 assert_eq!(parked["reason"], code.as_str());
-                assert_eq!(parked["question"], code.question(detail));
+                assert_eq!(parked["question"], code.question(detail, &DraftAt::None));
                 assert_eq!(parked["sessions"], json!([ONE, TWO]));
                 let ended = json(ended);
                 assert_eq!(ended["event"], "attempt_ended");
