@@ -1080,6 +1080,16 @@ impl ParkIn<'_> {
                     format!("{said}{stopped}")
                 }
             },
+            Watched::Park(ParkCode::UsageLimit, detail) => {
+                let made = role == "builder" && stopped.is_empty();
+                let fresh = made
+                    && matches!(
+                        no_commit(worktree, cut, (watch.dirs, None), None),
+                        Some((_, Opened::Not))
+                    );
+                let said = self.usage_limited(detail.as_deref(), fresh, sessions, priced);
+                format!("{said}{stopped}")
+            }
             Watched::Park(code, detail) => {
                 let watched = (*code, detail.as_deref());
                 let cut = cut.filter(|_| stopped.is_empty());
@@ -1795,7 +1805,7 @@ fn leftovers_before(worktree: &Worktree, opened: Opened, before: &str) -> String
             "{before}, remove the worktree `{folder}` and the branch \
              `{branch}` in the checkout, or the next run cannot start."
         ),
-        Opened::Not => format!(
+        Opened::Not | Opened::Fresh => format!(
             "{before}, remove the worktree `{folder}` in the checkout \
              and the branch `{branch}`, there and on GitHub, or the next run cannot start."
         ),
@@ -2064,6 +2074,8 @@ struct Built<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Opened {
     Not,
+    /// Not tried, and the attempt left nothing worth keeping.
+    Fresh,
     NotUncommitted,
     Unknown,
     Draft(u64),
@@ -2107,7 +2119,7 @@ impl ParkIn<'_> {
             log.issue
         );
         let told = match opened {
-            Opened::Not | Opened::NotUncommitted => None,
+            Opened::Not | Opened::Fresh | Opened::NotUncommitted => None,
             Opened::Unknown => Some(
                 "osti loop was stopped while it opened the draft pull request for this issue, \
                  so a draft may be open. Review it or close it by hand."
@@ -2904,8 +2916,8 @@ impl ParkIn<'_> {
             (Some(pr), _) => left(Opened::Draft(pr)),
             (None, _) => left(opened),
         };
-        // A fresh start needs no worktree or branch; an open draft keeps both for its review.
-        let cleared = (code.keeps_ready() && open.is_none()).then(|| unmake_all(self.worktree));
+        let cleared =
+            (open.is_none() && opened == Opened::Fresh).then(|| unmake_all(self.worktree));
         let question = match &cleared {
             Some((true, _)) => asked,
             _ => format!("{asked}\n\n{left}"),
@@ -2953,8 +2965,7 @@ impl ParkIn<'_> {
         priced: &BTreeMap<String, f64>,
     ) -> String {
         if code == ParkCode::UsageLimit {
-            let asked = detail.map(|asked| (asked, asked));
-            return self.park(code, Opened::Not, asked, None, sessions, priced);
+            return self.usage_limited(detail, false, sessions, priced);
         }
         let transcript = (dirs, own.first().map(String::as_str));
         let (asked, opened) = (code == ParkCode::Waiting)
@@ -2965,6 +2976,27 @@ impl ParkIn<'_> {
             .as_ref()
             .map(|asked| (asked.told.as_str(), asked.recorded.as_str()));
         self.park(code, opened, asked, detail, sessions, priced)
+    }
+
+    /// Parks a session Claude's usage limit stopped, asking `asked`. Only a
+    /// `fresh` attempt, whose first builder made nothing and was stopped,
+    /// loses its worktree and branch; any other keeps them for the owner.
+    fn usage_limited(
+        &self,
+        asked: Option<&str>,
+        fresh: bool,
+        sessions: &[String],
+        priced: &BTreeMap<String, f64>,
+    ) -> String {
+        let opened = if fresh {
+            Opened::Fresh
+        } else if uncommitted(&self.worktree.path, "HEAD") {
+            Opened::NotUncommitted
+        } else {
+            Opened::Not
+        };
+        let asked = asked.map(|asked| (asked, asked));
+        self.park(ParkCode::UsageLimit, opened, asked, None, sessions, priced)
     }
 
     /// A worktree or branch left by an earlier attempt: no attempt starts,
@@ -3153,6 +3185,7 @@ impl Watch<'_> {
                     misses = 0;
                     None
                 }
+                Ok(Verdict::Finished) if self.note => return Watched::Finished,
                 Ok(Verdict::Finished) => Some(Watched::Finished),
                 Ok(Verdict::Park(code)) => Some(Watched::Park(code, look.waiting_for)),
                 Err((code, why)) => {

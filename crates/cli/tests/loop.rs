@@ -5433,6 +5433,52 @@ fn loop_ends_the_run_at_the_usage_limit_and_leaves_the_issue_ready() -> TestResu
 }
 
 #[test]
+fn loop_keeps_the_builders_work_when_the_usage_limit_stops_it() -> TestResult {
+    let kept = "Before the next run, remove the worktree \
+                `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch \
+                `loop/7`, there and on GitHub, or the next run cannot start.";
+    let uncommitted = "The worktree `.claude/worktrees/handwritten-daily-notes-7` holds \
+                       uncommitted work: commit or copy it before removing the worktree.";
+    for (name, start, left) in [
+        (
+            "usage-committed",
+            format!("{COMMIT} -m 'Add half'\n{STARTED}"),
+            String::new(),
+        ),
+        (
+            "usage-uncommitted",
+            format!("touch half.txt\n{STARTED}"),
+            uncommitted.to_owned(),
+        ),
+    ] {
+        let fakes = Fakes {
+            start,
+            ..two_ready(&["7:issue-8"])
+        };
+        let world = world(name, &fakes, TOML)?;
+        session_transcript(&world, "usage-limit-five-hour.jsonl")?;
+        let run = run_ready(&world, &[])?;
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert!(
+            run.stderr.contains("parked with usage_limit"),
+            "{}",
+            run.stderr
+        );
+        assert!(worktree_of(&world, 7).exists(), "{}", run.stderr);
+        assert!(has_branch(&world.checkout()), "{}", run.stderr);
+        assert!(!run.calls.contains("--add-label"), "{}", run.calls);
+        let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+        let ends = if left.is_empty() {
+            format!("\n\n{kept}")
+        } else {
+            format!("\n\n{left} {kept}")
+        };
+        assert!(comment.ends_with(&ends), "{comment}");
+    }
+    Ok(())
+}
+
+#[test]
 fn loop_issue_still_parks_a_session_that_ended_normally_with_no_note() -> TestResult {
     let world = world("usage-control", &session(&["issue-8"]), TOML)?;
     session_transcript(&world, "ended-no-note.jsonl")?;
