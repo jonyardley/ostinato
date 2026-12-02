@@ -1,9 +1,8 @@
 # The project file
 
 What a project supplies to run Ostinato's loop: one folder, `ostinato/`, at
-its root. Everything else about the loop lives in Ostinato (docs/loop.md).
-Lane 2 builds the reading and checking (epic #61); until then `osti project
-check` says it is not built yet.
+its root. Everything else about the loop lives in Ostinato (docs/loop.md),
+and `osti project check` checks the folder (below).
 
 The folder is `ostinato/`, not `.ostinato/`: the guard install already
 keeps `.ostinato/` out of git for the outbox.
@@ -98,7 +97,8 @@ cargo install --locked --git https://github.com/jonyardley/ostinato --tag vX.Y.Z
 ## Starting
 
 The project runs `osti loop` in its main checkout; a `just crew` recipe may
-wrap it. `osti loop stop` stops it once the current attempt ends.
+wrap it. `osti loop stop` is not built yet; Ctrl-C stops the session and
+ends the attempt in the record.
 
 ## Read from main
 
@@ -115,9 +115,8 @@ says which of them `osti loop` refuses.
 
 ## Stable across versions
 
-The builder's generic brief is compiled into osti. The reviewer, QA and
-retro prompts will be too, as lanes 3c (#93) and 11 (#72) build them.
-So the project's command and its files stay the same as osti changes.
+The builder, reviewer, QA, fix round and retro briefs are compiled into
+osti, so the project's command and its files stay the same as osti changes.
 
 ## osti project check
 
@@ -125,6 +124,5 @@ So the project's command and its files stay the same as osti changes.
 version range, and the risk policy's headings, and runs in the project's
 own CI.
 
-Lane 0 proposes, and lane 2 settles, that it reads origin/main by default
-and that `--working-tree` checks the folder as it is on disk, so the
-project's CI can check a pull request's own copy.
+It reads origin/main by default, and `--working-tree` checks the folder as
+it is on disk, so the project's CI can check a pull request's own copy.
