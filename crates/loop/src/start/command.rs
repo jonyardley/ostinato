@@ -74,7 +74,8 @@ pub struct SessionCommand {
 /// `claude --bg --settings <value> --setting-sources project,local
 /// --strict-mcp-config --permission-mode auto <brief>`, with no MCP
 /// server, since none runs in the sandbox or past the guard, run in `worktree` with `OSTINATO_RUN`
-/// set to `run` (docs/guards.md, "Which signal to rely on") and the
+/// set to `run` (docs/guards.md, "Which signal to rely on"), auto memory
+/// off, so no session reads or writes a memory file another shares, and the
 /// owner's agent settings, GitHub tokens, gh repository and host, and git
 /// variables removed.
 #[must_use]
@@ -102,7 +103,13 @@ pub fn builder_command(
         program: OsString::from("claude"),
         args,
         dir: worktree.to_path_buf(),
-        env: vec![(OsString::from("OSTINATO_RUN"), OsString::from(run))],
+        env: vec![
+            (OsString::from("OSTINATO_RUN"), OsString::from(run)),
+            (
+                OsString::from("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
+                OsString::from("1"),
+            ),
+        ],
         env_remove: session_remove(std::env::vars_os().map(|(name, _)| name)),
     }
 }
@@ -145,7 +152,13 @@ mod tests {
         let command = builder_command(&value(), "Build it.", Path::new("/w"), "run-1");
         assert_eq!(
             command.env,
-            vec![(OsString::from("OSTINATO_RUN"), OsString::from("run-1"))]
+            vec![
+                (OsString::from("OSTINATO_RUN"), OsString::from("run-1")),
+                (
+                    OsString::from("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
+                    OsString::from("1")
+                ),
+            ]
         );
         for name in [
             "OSTINATO_AGENT",

@@ -67,8 +67,8 @@ impl Worktree {
         }
     }
 
-    /// The folder beside the worktree where the reviewer and QA run on a
-    /// fresh detached checkout of the builder's last commit.
+    /// The folder beside the worktree where the reviewer, then QA, each
+    /// run in a fresh clone of the builder's last commit.
     #[must_use]
     pub fn check_path(&self) -> PathBuf {
         let mut path = self.path.clone().into_os_string();

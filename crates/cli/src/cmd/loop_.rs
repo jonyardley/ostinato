@@ -369,10 +369,10 @@ const NO_COPY: &str = "osti could not make a fresh checkout of the builder's las
                        again?";
 
 const HUMAN_BUILD: &str = "The builder's commits change a CLAUDE.md file, a file under \
-                           .claude or a symbolic link, which could give the reviewer and QA \
-                           instructions of their own, so osti started no reviewer and opened \
-                           no draft. An issue that changes them needs a human build: should \
-                           someone take this by hand?";
+                           .claude, a symbolic link or a submodule, which could give the \
+                           reviewer and QA instructions of their own, so osti started no \
+                           reviewer and opened no draft. An issue that changes them needs a \
+                           human build: should someone take this by hand?";
 
 /// What the builder, the reviewer and QA are started with: the osti and
 /// agent settings that install the guard, the builder's sandbox, the plan,
@@ -635,39 +635,68 @@ impl ParkIn<'_> {
             run: run.as_deref().unwrap_or(NO_RUN),
         });
         let copy = worktree.check_path();
-        if std::fs::symlink_metadata(&copy).is_ok() {
-            let why = format!("the folder {} is already there", copy.display());
-            return Err(refuse(NO_COPY, Opened::Not, &why, spent));
-        }
-        let ran = match self.copy(checking, &copy, &head) {
-            Ok(sandbox) => {
-                let on = (&sandbox, head.as_str(), ready::done_lines(checking.plan));
-                self.check(Checker::Reviewer, &reviewer, watch, on, spent)
-                    .and_then(|()| self.check(Checker::Qa, &qa, watch, on, spent))
+        clear_leftover(&copy).map_err(|why| refuse(NO_COPY, Opened::Not, &why, spent))?;
+        let done = ready::done_lines(checking.plan);
+        for (checker, brief) in [(Checker::Reviewer, &reviewer), (Checker::Qa, &qa)] {
+            if let Err(err) = std::fs::create_dir(&copy) {
+                let why = format!("could not make the folder {}: {err}", copy.display());
+                return Err(refuse(NO_COPY, Opened::Not, &why, spent));
             }
-            Err(why) => Err(refuse(NO_COPY, Opened::Not, &why, spent)),
-        };
-        match (ran, remove_copy(&worktree.checkout, &copy)) {
-            (ran, Ok(())) => ran,
-            (Ok(()), Err(why)) => {
-                eprintln!("osti loop: {why}");
-                Ok(())
+            let ran = match self.clone_for(checking, &copy, &head) {
+                Ok(sandbox) => self.check(
+                    checker,
+                    brief,
+                    watch,
+                    (&sandbox, head.as_str(), done),
+                    spent,
+                ),
+                Err(why) => Err(refuse(NO_COPY, Opened::Not, &why, spent)),
+            };
+            match (ran, remove_copy(&copy)) {
+                (Ok(()), Ok(())) => {}
+                (Ok(()), Err(why)) => eprintln!("osti loop: {why}"),
+                (Err(said), Ok(())) => return Err(said),
+                (Err(said), Err(why)) => return Err(format!("{said}; {why}")),
             }
-            (Err(said), Err(why)) => Err(format!("{said}; {why}")),
         }
+        Ok(())
     }
 
-    /// Makes `copy`, a detached checkout of `head`, and installs the guard
-    /// there as in the builder's worktree, returning its sandbox.
-    fn copy(
+    /// Fills `copy`, an empty folder, with a clone of the builder's
+    /// repository that shares nothing with it, checked out detached at
+    /// `head` and checked to hold it, and installs the guard there as in
+    /// the builder's worktree, returning its sandbox.
+    fn clone_for(
         &self,
         checking: &Checking<'_>,
         copy: &Path,
         head: &str,
     ) -> Result<SandboxValue, String> {
-        let path = copy.to_string_lossy();
-        let args = ["worktree", "add", "--detach", path.as_ref(), head];
-        checked(git_in(&self.worktree.checkout, &args), "git worktree add")?;
+        let common = common_of(&self.worktree.checkout)?;
+        // A file:// clone hashes every object it receives, so a replace ref or a forged object in the builder's git folder never reaches a checker.
+        let url = format!("file://{}", common.to_string_lossy().replace('%', "%25"));
+        let clone = [
+            "clone",
+            "--quiet",
+            "--no-local",
+            "--no-checkout",
+            "--",
+            &url,
+            ".",
+        ];
+        checked(sealed(copy, &clone).output(), "git clone")?;
+        std::fs::write(copy.join(".git").join(CLONE_MARK), "")
+            .map_err(|err| format!("could not mark {}: {err}", copy.display()))?;
+        let detach = ["checkout", "--quiet", "--detach", head, "--"];
+        checked(sealed(copy, &detach).output(), "git checkout")?;
+        let at = ["rev-parse", "--verify", "HEAD^{commit}"];
+        let made = checked(sealed(copy, &at).output(), "git rev-parse")?;
+        if made != head || changed_at(copy, head).is_some() {
+            return Err(format!(
+                "{} does not hold {head} as committed",
+                copy.display()
+            ));
+        }
         let ready = &self.settings.labels.ready;
         guard(checking.osti, checking.env, copy, ready).map_err(|err| err.to_string())
     }
@@ -1067,13 +1096,16 @@ fn claude_in_diff(dir: &Path, base: &str, head: &str) -> Result<bool, String> {
 }
 
 /// Whether `git diff --raw -z` output names a file Claude Code would load,
-/// or gives any path the symbolic link mode 120000 after the change.
+/// gives any path the symbolic link mode 120000 after the change, or
+/// touches a submodule: the gitlink mode 160000 or `.gitmodules`.
 fn raw_touches_claude(raw: &[u8]) -> bool {
     let mut fields = raw.split(|byte| *byte == 0).filter(|part| !part.is_empty());
     while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
         let meta = String::from_utf8_lossy(meta);
-        let linked = meta.split(' ').nth(1) == Some("120000");
-        if linked || claude_loaded(&String::from_utf8_lossy(path)) {
+        let modes: Vec<&str> = meta.trim_start_matches(':').split(' ').take(2).collect();
+        let linked = modes.get(1) == Some(&"120000") || modes.contains(&"160000");
+        let path = String::from_utf8_lossy(path);
+        if linked || path.eq_ignore_ascii_case(".gitmodules") || claude_loaded(&path) {
             return true;
         }
     }
@@ -2312,24 +2344,42 @@ fn unmake(worktree: &Worktree) -> String {
     }
 }
 
-/// Removes the checkers' detached checkout `copy` from `checkout`, by
-/// hand when git cannot, as a checker may have broken it.
-fn remove_copy(checkout: &Path, copy: &Path) -> Result<(), String> {
-    let path = copy.to_string_lossy();
-    let args = ["worktree", "remove", "--force", path.as_ref()];
-    if checked(git_in(checkout, &args), "git worktree remove").is_ok() {
-        return Ok(());
+/// The file osti leaves in a checker's clone's git folder, so a leftover
+/// clone can be told from a folder someone else put there.
+const CLONE_MARK: &str = "ostinato-checker";
+
+/// Removes the checker's clone `copy`, which osti made, without
+/// following a link.
+fn remove_copy(copy: &Path) -> Result<(), String> {
+    let removed = match std::fs::symlink_metadata(copy) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(copy),
+        _ => std::fs::remove_file(copy),
+    };
+    removed.map_err(|err| {
+        format!(
+            "could not remove the checker's clone {}: {err}",
+            copy.display()
+        )
+    })
+}
+
+/// Removes a checker's clone that an earlier attempt left at `copy`, and
+/// refuses anything else there.
+fn clear_leftover(copy: &Path) -> Result<(), String> {
+    let real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    match std::fs::symlink_metadata(copy) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(_)
+            if real_dir(copy)
+                && real_dir(&copy.join(".git"))
+                && std::fs::symlink_metadata(copy.join(".git").join(CLONE_MARK))
+                    .is_ok_and(|meta| meta.is_file()) =>
+        {
+            remove_copy(copy)
+        }
+        _ => Err(format!("the folder {} is already there", copy.display())),
     }
-    if std::fs::symlink_metadata(copy).is_ok() {
-        std::fs::remove_dir_all(copy)
-            .map_err(|err| format!("could not remove the checkers' checkout {path}: {err}"))?;
-    }
-    checked(
-        git_in(checkout, &["worktree", "prune"]),
-        "git worktree prune",
-    )
-    .map(drop)
-    .map_err(|why| format!("removed the checkers' checkout {path}, but {why}"))
 }
 
 /// Installs the guard in `worktree`, clears a stale hand-over note, probes
@@ -2396,9 +2446,31 @@ fn git_in(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
 
 /// The objects folder of the repository `checkout` belongs to.
 fn objects_of(checkout: &Path) -> Result<PathBuf, String> {
+    Ok(common_of(checkout)?.join("objects"))
+}
+
+/// The git folder the repository `checkout` belongs to shares with its
+/// worktrees.
+fn common_of(checkout: &Path) -> Result<PathBuf, String> {
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     let common = checked(git_untrusted(checkout, &args), "git rev-parse")?;
-    Ok(Path::new(common.trim()).join("objects"))
+    Ok(PathBuf::from(common.trim()))
+}
+
+/// git in a checker's clone `dir`, or cloning into it, as
+/// [`untrusted`] runs it, with no hook, fsmonitor or filter, and without
+/// the owner's global or system config or a repository above `dir`.
+fn sealed(dir: &Path, args: &[&str]) -> Command {
+    let settings = [
+        ("core.hooksPath".to_owned(), "/dev/null"),
+        ("core.fsmonitor".to_owned(), "false"),
+    ];
+    let mut command = plain(dir, args, &settings);
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir));
+    command
 }
 
 /// The gh and git osti runs as the agent, pinned from `PATH`.
@@ -2511,6 +2583,9 @@ mod tests {
             entry("100644", "120000", "src/a.rs"),
             entry("000000", "120000", ".claude"),
             entry("100644", "000000", "CLAUDE.md"),
+            entry("000000", "160000", "vendor/lib"),
+            entry("160000", "000000", "vendor/lib"),
+            entry("100644", "100644", ".GitModules"),
         ] {
             let raw = format!("{plain}{touched}");
             assert!(raw_touches_claude(raw.as_bytes()), "{touched}");
