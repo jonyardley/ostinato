@@ -3385,7 +3385,10 @@ fn probe_passes_on_a_session_with_no_token_and_an_agent_that_can_push() -> TestR
     install_plain(&worktree)?;
     let fake = dir.join("fake");
     let claude = fake_claude(&fake, &probe_stream(), "exit 0")?;
-    let owner = [("GH_TOKEN", "owner-real-token"), ("MY_PAT", "owner-pat")];
+    let owner = [
+        ("GH_TOKEN", "fake-owner-token-7c41d9e2"),
+        ("MY_PAT", "fake-owner-pat-b83f05a6"),
+    ];
     let out = probe(&worktree, &claude.to_string_lossy(), &owner)?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(code(&out), Some(0), "{stderr}");
@@ -3393,7 +3396,10 @@ fn probe_passes_on_a_session_with_no_token_and_an_agent_that_can_push() -> TestR
     assert!(stdout.contains("holds no GitHub token"), "{stdout}");
     let seen = std::fs::read_to_string(fake.join("env"))?;
     assert!(seen.lines().any(|l| l.starts_with("PATH=")));
-    let leaked: Vec<&str> = seen.lines().filter(|l| l.contains("owner-")).collect();
+    let leaked: Vec<&str> = seen
+        .lines()
+        .filter(|l| owner.iter().any(|(_, token)| l.contains(token)))
+        .collect();
     assert!(leaked.is_empty(), "{leaked:?}");
     assert!(
         stdout.contains(&format!(
