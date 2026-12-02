@@ -793,12 +793,39 @@ ready or merge, so `eval`, `bash -c`, substitutions and the rest are
 refused on it. A short label such as `ai` makes most gh commands strict;
 that only refuses more.
 
-Allowed: other labels, `--remove-label NAME`, `gh issue list --label
-NAME`, a body or title holding the name, `gh label create NAME`, and a
-DELETE of `issues/<n>/labels/NAME`. Not covered: `gh issue create
---template`, whose template may carry labels the guard cannot see, and
-an issue form or workflow in the repository that adds the label, which
-runs on GitHub, out of the guard's sight.
+Allowed: other labels, `gh issue list --label NAME`, and a body or title
+holding the name. Not covered: `gh issue create --template`, whose
+template may carry labels the guard cannot see, and an issue form or
+workflow in the repository that adds the label, which runs on GitHub,
+out of the guard's sight.
+
+### Label removals
+
+The ready rules accept a label removal by the owner, and a session whose
+agent identity failed open acts as the owner, so it could requeue a
+parked issue by taking `needs-owner` off it (#167). Loop sessions never
+need to remove labels, so every session refuses these, whichever label
+and whatever the marker says:
+
+- `--remove-label` on any `gh issue` or `gh pr` command, before a
+  written `--`.
+- Every `gh label` subcommand but `list`, so `create` too.
+- A `gh api` write that is not a GET to `issues/<n>/labels/NAME`, a
+  DELETE or PUT to `issues/<n>/labels`, and a write to `issues/<n>`
+  with a `labels` field. POST to `issues/<n>/labels` only adds, so it is
+  left to the ready label rules.
+
+It fails closed: a computed word in `gh issue edit` or `gh pr edit`
+other than a flag's value (`gh issue edit "$N"`, `-b"$B"`), and on those
+endpoints a computed method, `--input`, `-H`, `{}` or a computed field,
+are refused too. gh with any word holding "label" makes a line strict,
+as ready or merge does, so these are refused as well: `timeout 5 gh
+issue list --label bug`, `bash -c 'gh issue list --label bug'`, and
+`gh pr create --label bug --body "$(cat f)"`. Run them directly and pass
+long text by file. Inherited limits: curl and other HTTP clients,
+scripts, workflows or bots, gh copied under another name, GitHub MCP
+tools, and an unquoted variable that bash splits into a
+`--remove-label` flag (zsh does not split it).
 
 ## Installing it
 

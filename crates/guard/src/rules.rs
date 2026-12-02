@@ -597,6 +597,7 @@ impl Mentions {
         let plain = plain(command);
         let ready_or_merge = plain.contains("ready")
             || plain.contains("merge")
+            || plain.contains("label")
             || labels
                 .iter()
                 .any(|label| mentions_label(command, &plain, label));
@@ -612,8 +613,8 @@ impl Mentions {
 
     fn topic(self) -> &'static str {
         match (self.gh_ready_or_merge, self.git_push) {
-            (true, true) => "gh with ready, merge or the ready label, and git push",
-            (true, false) => "gh with ready, merge or the ready label",
+            (true, true) => "gh with ready, merge or a label, and git push",
+            (true, false) => "gh with ready, merge or a label",
             _ => "git push",
         }
     }
@@ -641,7 +642,8 @@ fn has_word(text: &str, name: &str) -> bool {
 }
 
 /// Whether `text` reads like a command line that marks ready, merges or
-/// pushes: gh followed later by ready or merge, or git followed later by
+/// pushes: gh followed later by ready, merge or label (a removal could
+/// requeue a parked issue, #167), or git followed later by
 /// push, each standing as a word of its own.
 fn reads_like_rule(text: &str) -> bool {
     tokens_read_like_rule(&text.to_ascii_lowercase()) || tokens_read_like_rule(&plain(text))
@@ -658,7 +660,7 @@ fn tokens_read_like_rule(lower: &str) -> bool {
         match base {
             "gh" => later
                 .iter()
-                .any(|t| t.contains("ready") || t.contains("merge")),
+                .any(|t| t.contains("ready") || t.contains("merge") || t.contains("label")),
             "git" => later.iter().any(|t| t.contains("push")),
             _ => base.starts_with("git-push"),
         }
@@ -2268,8 +2270,8 @@ fn env_clears_all() -> String {
 
 fn runs_text_reason(name: &str, text: &str) -> String {
     format!(
-        "{name} is given \"{text}\", which reads like a gh ready or merge, or a \
-         git push, and the guard cannot tell whether {name} runs it. Put text \
+        "{name} is given \"{text}\", which reads like a gh ready, merge or label \
+         change, or a git push, and the guard cannot tell whether {name} runs it. Put text \
          in a file, or run the command directly."
     )
 }
@@ -4109,12 +4111,12 @@ mod tests {
             "gh api graphql -f query='mutation { createCommitOnBranch(input: {}) { clientMutationId } }'",
             "gh api GRAPHQL -f query='mutation{markPullRequestReadyForReview(input:{pullRequestId:\"x\"}){clientMutationId}}'",
             "gh api graphql?x=1 -f query='mutation{markPullRequestReadyForReview(input:{pullRequestId:\"x\"}){clientMutationId}}'",
+            "gh api -X DELETE repos/o/r/issues/1/labels/bug",
         ]);
         assert_allowed(&[
             "gh api repos/o/r/issues/1/comments -f body=hi",
             "gh api -X PATCH repos/o/r/issues/comments/9 -f body=edited",
             "gh api repos/o/r/issues/1/labels -f 'labels[]=bug'",
-            "gh api -X DELETE repos/o/r/issues/1/labels/bug",
             "gh api repos/o/r/issues -f title=x -f body=y",
             "gh api repos/o/r/pulls/1/comments/5/replies -f body=ok",
             "gh api -X PATCH repos/o/r/pulls/1 -f title=x -f body=y",
@@ -4746,6 +4748,9 @@ mod tests {
             "gh issue edit 5 --add-label {}",
             "gh issue create -t x -b y --recover f.json",
             "gh pr new -d --recover=f.json",
+            "gh issue edit 5 --remove-label 'queue me'",
+            "gh label create 'queue me'",
+            "gh api -X DELETE 'repos/o/r/issues/1/labels/queue%20me'",
         ] {
             assert!(refused(command), "{command}");
         }
@@ -4753,15 +4758,12 @@ mod tests {
             "gh issue edit 5 --add-label bug",
             "gh issue create -t x -b y -l=bug",
             "gh api repos/o/r/issues/1/labels -if 'labels[]=bug'",
-            "gh issue edit 5 --remove-label 'queue me'",
             "gh issue edit 5 --body 'add queue me later' --add-label bug",
             "gh issue list --label 'queue me'",
             "gh pr list -l 'queue me'",
             "gh issue create -t x -b \"$BODY\" --label 'queue me later'",
             "gh issue comment 5 --body 'queue me'",
-            "gh label create 'queue me'",
             "gh api repos/o/r/issues/1/labels -f 'labels[]=bug'",
-            "gh api -X DELETE 'repos/o/r/issues/1/labels/queue%20me'",
             "gh api repos/o/r/issues/1/comments -f 'body=queue me'",
             "gh api repos/o/r/issues -f 'title=queue me' -f body=y",
             "gh api repos/o/r/issues/1/labels",
@@ -4807,7 +4809,7 @@ mod tests {
                 "{command}"
             );
         }
-        assert!(!Mentions::of("gh issue edit 5 --add-label bug", &["status".to_owned()]).strict());
+        assert!(!Mentions::of("gh issue comment 5 --body bug", &["status".to_owned()]).strict());
     }
 
     #[test]

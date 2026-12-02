@@ -139,9 +139,66 @@ fn recovers(args: &[Word]) -> bool {
         .any(|w| w.text == "--recover" || w.text.starts_with("--recover="))
 }
 
+/// Refuses any gh command that could take a label off an issue or a pull
+/// request, or rename or delete one, whatever the marker names: the ready
+/// rules accept a removal by the owner, and a session acting as the owner
+/// could requeue a parked issue that way (#167, docs/guards.md, "Label
+/// removals").
+fn removes(group: &str, sub: Option<&str>, args: &[Word]) -> Option<String> {
+    let refusal = |how: &str| {
+        Some(format!(
+            "{how} could take a label off an issue or rename or delete one, \
+             which could requeue a parked issue. An Ostinato session never \
+             removes labels; leave that to the owner."
+        ))
+    };
+    match (group, sub) {
+        ("api", _) => crate::api::removes_label(args),
+        ("label", Some(sub)) if sub != "list" => refusal(&format!("gh label {sub}")),
+        ("issue" | "pr", _) => {
+            let mut value_next = false;
+            for word in args {
+                let text = word.text.as_str();
+                if text == "--" && !word.dynamic {
+                    break;
+                }
+                if text == "--remove-label" || text.starts_with("--remove-label=") {
+                    return refusal(&format!("gh {group} --remove-label"));
+                }
+                let value = std::mem::take(&mut value_next);
+                if sub != Some("edit") || !word.dynamic || value {
+                    value_next = !word.dynamic
+                        && (VALUE_LONG.contains(&text)
+                            || text == "--add-label"
+                            || matches!(text.strip_prefix('-'), Some(c) if c.len() == 1 && "bBFmRt".contains(c)));
+                    continue;
+                }
+                if text.starts_with("--") && text.contains('=') && !word.name_built() {
+                    continue;
+                }
+                return Some(format!(
+                    "the word {} of gh {group} edit is built from a variable \
+                     or a substitution, so the guard cannot tell whether it \
+                     removes a label. Write it out.",
+                    if text.is_empty() {
+                        "(a computed word)"
+                    } else {
+                        text
+                    }
+                ));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Decides one gh command, `args` being gh's words, for a session whose
 /// marker names `labels`.
 pub fn gh(group: &str, sub: Option<&str>, args: &[Word], labels: &[String]) -> Option<String> {
+    if let Some(reason) = removes(group, sub, args) {
+        return Some(reason);
+    }
     if labels.is_empty() {
         return None;
     }
