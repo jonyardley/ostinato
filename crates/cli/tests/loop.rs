@@ -133,6 +133,7 @@ struct Fakes {
     reviewer: String,
     qa: String,
     fix: String,
+    stop: &'static str,
     agents: &'static [&'static str],
     security: &'static str,
     required: &'static str,
@@ -160,6 +161,7 @@ impl Default for Fakes {
             reviewer: String::new(),
             qa: String::new(),
             fix: format!("{FIXED}\n{COMMIT} -m 'Fix the findings'"),
+            stop: "",
             agents: &["issue-7", "issue-8"],
             security: "echo agent-token",
             required: REQUIRED,
@@ -392,9 +394,9 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
              agents) echo \"claude $*\" >> '{d}/calls'\n\
              n=$(( $(cat '{d}/agents-count' 2>/dev/null || echo 0) + 1 )); echo $n > '{d}/agents-count'\n\
              f='{d}'/agents-$n.json; [ -f \"$f\" ] || f='{d}/agents-last.json'; cat \"$f\";;\n\
-             stop) echo \"claude $*\" >> '{d}/calls'; echo \"stopped $2\";;\n\
+             stop) echo \"claude $*\" >> '{d}/calls'; {}echo \"stopped $2\";;\n\
              *) exit 9;;\nesac",
-            fakes.reviewer, fakes.qa, fakes.fix, fakes.start
+            fakes.reviewer, fakes.qa, fakes.fix, fakes.start, fakes.stop
         ),
     )?;
     script(
@@ -826,9 +828,19 @@ fn costed(world: &World) -> Result<Vec<String>, Box<dyn Error>> {
             .ok_or(format!("no session_costs: {json}"))?;
         let mut ids: Vec<String> = costs.keys().cloned().collect();
         ids.sort_by_key(|id| {
-            [SESSION, REVIEWER, QA, FIX[0], REVIEWERS[1], QAS[1], FIX[1]]
-                .iter()
-                .position(|known| known == id)
+            [
+                SESSION,
+                REVIEWER,
+                QA,
+                FIX[0],
+                REVIEWERS[1],
+                QAS[1],
+                FIX[1],
+                REVIEWERS[2],
+                QAS[2],
+            ]
+            .iter()
+            .position(|known| known == id)
         });
         return Ok(ids);
     }
@@ -3370,6 +3382,17 @@ fn loop_issue_parks_the_reviewer_s_findings_after_two_fix_rounds() -> TestResult
         &rounds_then(&staged, &PARKED),
     )?;
     kept_out(&world, found)?;
+    assert_eq!(
+        costed(&world)?,
+        [
+            SESSION,
+            REVIEWER,
+            FIX[0],
+            REVIEWERS[1],
+            FIX[1],
+            REVIEWERS[2]
+        ]
+    );
     assert_eq!(count(&run, "claude --bg fix"), 2, "{}", run.calls);
     let comments = run.calls.matches("gh issue comment").count();
     assert_eq!(comments, 1, "{}", run.calls);
@@ -3393,6 +3416,8 @@ fn loop_issue_parks_a_qa_fail_line_after_two_fix_rounds() -> TestResult {
         (QAS[2], failed),
         (REVIEWERS[1], "No findings."),
         (REVIEWERS[2], "No findings."),
+        (FIX[0], "Fixed."),
+        (FIX[1], "Fixed."),
     ];
     let (world, run) = checked_run("qa-failed", &Fakes::default(), &said)?;
     let staged = [
@@ -3413,6 +3438,20 @@ fn loop_issue_parks_a_qa_fail_line_after_two_fix_rounds() -> TestResult {
          The run record on the machine that ran it says what QA said.",
         &rounds_then(&staged, &PARKED),
     )?;
+    assert_eq!(
+        costed(&world)?,
+        [
+            SESSION,
+            REVIEWER,
+            QA,
+            FIX[0],
+            REVIEWERS[1],
+            QAS[1],
+            FIX[1],
+            REVIEWERS[2],
+            QAS[2]
+        ]
+    );
     kept_out(&world, failed)
 }
 
@@ -3461,7 +3500,8 @@ fn loop_issue_parks_a_fix_round_that_changes_a_claude_file() -> TestResult {
     parked_with(
         &world,
         &run,
-        "The builder's commits change a CLAUDE.md file, a file under .claude",
+        "The commits from the fix session in round 1 change a CLAUDE.md file, a file under \
+         .claude",
         &rounds_then(&staged, &events),
     )?;
     assert_eq!(count(&run, "claude --bg reviewer"), 1, "{}", run.calls);
@@ -3515,6 +3555,172 @@ fn loop_issue_parks_a_fix_round_that_commits_nothing() -> TestResult {
         &rounds_then(&staged, &events),
     )?;
     assert_eq!(count(&run, "claude --bg reviewer"), 1, "{}", run.calls);
+    Ok(())
+}
+
+/// A world for `fakes` and `toml` set up as [`checked_run`] sets one up,
+/// and one run in it with `env`.
+fn checked_run_with(
+    name: &str,
+    fakes: &Fakes,
+    said: &[(&str, &str)],
+    (toml, env): (&str, &[(&str, &str)]),
+) -> Result<(World, Run), Box<dyn Error>> {
+    let world = world(name, fakes, toml)?;
+    transcript(&world)?;
+    for (session, text) in said {
+        said_by(&world, session, text)?;
+    }
+    let run = run_in(&world, env)?;
+    Ok((world, run))
+}
+
+#[test]
+fn loop_issue_stops_before_a_fix_round_at_the_spend_limit() -> TestResult {
+    let toml = format!("{TOML}\n[limits]\nspend_24h_usd = 0.0001\n");
+    let said = [(REVIEWER, "src/a.rs:3 drops the error")];
+    let (world, run) = checked_run_with("fix-spend", &Fakes::default(), &said, (&toml, &[]))?;
+    let staged = [("built", SESSION), ("reviewed", REVIEWER)];
+    let mut lines = rounds_then(
+        &staged,
+        &[
+            "parked attempt=1 reason=no_draft",
+            "attempt_ended attempt=1 outcome=parked",
+        ],
+    );
+    lines.pop();
+    lines.push("run_ended attempts=1 stopped=spend_cap".to_owned());
+    parked_with(
+        &world,
+        &run,
+        "The loop reached its spend limit before fix round 1, so osti started no fix session",
+        &lines,
+    )?;
+    assert_eq!(count(&run, "claude --bg fix"), 0, "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_stops_before_a_fix_round_at_the_wall_clock_limit() -> TestResult {
+    let said = [(REVIEWER, "src/a.rs:3 drops the error")];
+    let toml = format!("{TOML}{LIMITS}");
+    let env = [("OSTINATO_LOOP_ATTEMPT_AGO", "3601")];
+    let (world, run) = checked_run_with("fix-time", &Fakes::default(), &said, (&toml, &env))?;
+    let staged = [("built", SESSION), ("reviewed", REVIEWER)];
+    let mut lines = rounds_then(
+        &staged,
+        &[
+            "parked attempt=1 reason=time_cap",
+            "attempt_ended attempt=1 outcome=capped",
+        ],
+    );
+    lines.pop();
+    lines.push("run_ended attempts=1 stopped=time_cap".to_owned());
+    parked_with(
+        &world,
+        &run,
+        "The attempt reached the wall clock limit of 1 hours before fix round 1",
+        &lines,
+    )?;
+    assert_eq!(count(&run, "claude --bg fix"), 0, "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_keeps_a_fix_round_s_uncommitted_work_when_it_commits_nothing() -> TestResult {
+    let fakes = Fakes {
+        fix: format!("{FIXED}\necho wip > wip.txt"),
+        ..Fakes::default()
+    };
+    let said = [(REVIEWER, "src/a.rs:3 drops the error"), (FIX[0], "Fixed.")];
+    let (world, run) = checked_run("fix-no-commit-wip", &fakes, &said)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        comment.contains("The fix session made no new commit")
+            && comment.contains("holds uncommitted work: commit or copy it"),
+        "{comment}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_asks_about_a_waiting_fix_session_with_no_commit() -> TestResult {
+    let fakes = Fakes {
+        fix: "echo wip > wip.txt".to_owned(),
+        ..Fakes::default()
+    };
+    let world = world("fix-waiting", &fakes, TOML)?;
+    transcript(&world)?;
+    said_by(&world, REVIEWER, "src/a.rs:3 drops the error")?;
+    said_by(&world, FIX[0], "The hook refused the commit.")?;
+    for file in ["agents-1.json", "agents-2.json", "agents-last.json"] {
+        let path = world.dir.join(file);
+        let mut listed: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        for entry in listed
+            .iter_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+        {
+            if entry.get("sessionId").and_then(serde_json::Value::as_str) == Some(FIX[0]) {
+                entry.remove("state");
+                entry.insert("status".into(), "idle".into());
+            }
+        }
+        std::fs::write(&path, serde_json::to_string(&listed)?)?;
+    }
+    let run = run_in(&world, &[])?;
+    assert!(run.stderr.contains("parked with waiting"), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        comment.starts_with(
+            "The session stopped with no commit on `loop/7`, and left uncommitted work in its \
+             worktree."
+        ),
+        "{comment}"
+    );
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(record.contains("The hook refused the commit."), "{record}");
+    Ok(())
+}
+
+#[test]
+fn loop_issue_names_the_fix_session_that_left_uncommitted_work() -> TestResult {
+    let fakes = Fakes {
+        fix: format!("{FIXED}\n{COMMIT} -m 'Fix the findings'\necho wip > wip.txt"),
+        ..Fakes::default()
+    };
+    let said = [(REVIEWER, "src/a.rs:3 drops the error"), (FIX[0], "Fixed.")];
+    let (world, run) = checked_run("fix-left-wip", &fakes, &said)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        comment.starts_with(
+            "The fix session in round 1 left uncommitted changes in the worktree, so osti \
+             cannot be sure"
+        ),
+        "{comment}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_keeps_the_last_hand_over_note_when_stopped_before_a_fix_round() -> TestResult {
+    let fakes = Fakes {
+        stop: "[ \"$2\" = 1b2c3d4e ] && kill -TERM $PPID; ",
+        ..Fakes::default()
+    };
+    let said = [(REVIEWER, "src/a.rs:3 drops the error")];
+    let (_world, run) = checked_run("fix-stopped", &fakes, &said)?;
+    assert_eq!(count(&run, "claude --bg fix"), 0, "{}", run.calls);
+    assert!(
+        run.stderr
+            .contains("stopped before #7's fix session in round 1 started"),
+        "{}",
+        run.stderr
+    );
+    let note = std::fs::read_to_string(run.worktree.join(".ostinato/handover.md"))?;
+    assert!(note.starts_with("Built it."), "{note}");
     Ok(())
 }
 

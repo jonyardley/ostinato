@@ -63,6 +63,7 @@ const SECURITY_VAR: &str = "OSTINATO_LOOP_SECURITY";
 
 const POLL_VAR: &str = "OSTINATO_LOOP_POLL_SECS";
 const STARTED_AGO_VAR: &str = "OSTINATO_LOOP_STARTED_AGO";
+const ATTEMPT_AGO_VAR: &str = "OSTINATO_LOOP_ATTEMPT_AGO";
 const CI_POLL_VAR: &str = "OSTINATO_LOOP_CI_POLL_SECS";
 const CI_LIMIT_VAR: &str = "OSTINATO_LOOP_CI_LIMIT_SECS";
 const DIFF_CAP_VAR: &str = "OSTINATO_LOOP_DIFF_CAP";
@@ -254,6 +255,7 @@ impl Setup<'_> {
                     None
                 }
                 Some(End::NoAttempt) => None,
+                Some(End::SpendCapped) => Some(Some(Stop::SpendCap)),
                 Some(End::Parked(code)) if !ends_run(code) => None,
                 Some(End::Parked(code) | End::Halted(code)) => Some(Stop::after_park(code)),
                 Some(End::Failed) | None => Some(None),
@@ -355,7 +357,7 @@ impl Setup<'_> {
             worktree: &worktree.path,
             dirs: self.dirs,
             limits: self.limits,
-            started: 0,
+            started: now().saturating_sub(debug_number(ATTEMPT_AGO_VAR).unwrap_or(0)),
             interrupt: self.interrupt,
             every: poll_every(),
             note: true,
@@ -518,8 +520,9 @@ fn hand_over(
     let mut note = built.note.to_owned();
     let mut found = Vec::new();
     for round in 1..=FIX_ROUNDS + 1 {
-        let Some((checker, text)) = park_in.checkers(&note, watch, checking, cut, &mut spent)?
-        else {
+        let by = Builder::of(round - 1);
+        let outcome = park_in.checkers(&note, watch, checking, (cut, by), &mut spent)?;
+        let Some((checker, text)) = outcome else {
             break;
         };
         if round > FIX_ROUNDS {
@@ -566,11 +569,48 @@ const NO_COPY: &str = "osti could not make a fresh clone of the builder's last c
                        draft. The run record on the machine that ran it says why. Should the \
                        loop try again?";
 
-const HUMAN_BUILD: &str = "The builder's commits change a CLAUDE.md file, a file under \
-                           .claude, a symbolic link or a submodule, which could give the \
-                           reviewer and QA instructions of their own, so osti started no \
-                           reviewer and opened no draft. An issue that changes them needs a \
-                           human build: should someone take this by hand?";
+/// The question for commits by `by` that change a file Claude Code loads.
+fn human_build(by: Builder) -> String {
+    format!(
+        "{} change a CLAUDE.md file, a file under .claude, a symbolic link or a submodule, \
+         which could give the reviewer and QA instructions of their own, so osti started no \
+         reviewer and opened no draft. An issue that changes them needs a human build: \
+         should someone take this by hand?",
+        by.commits()
+    )
+}
+
+/// The session that made the commits the reviewer and QA check: the
+/// builder, or the fix session in a given round.
+#[derive(Clone, Copy)]
+enum Builder {
+    First,
+    Fix(u32),
+}
+
+impl Builder {
+    fn of(round: u32) -> Self {
+        if round == 0 {
+            Self::First
+        } else {
+            Self::Fix(round)
+        }
+    }
+
+    fn name(self) -> String {
+        match self {
+            Self::First => "The builder".to_owned(),
+            Self::Fix(round) => format!("The fix session in round {round}"),
+        }
+    }
+
+    fn commits(self) -> String {
+        match self {
+            Self::First => "The builder's commits".to_owned(),
+            Self::Fix(round) => format!("The commits from the fix session in round {round}"),
+        }
+    }
+}
 
 /// The fix rounds an attempt may have, each a fresh builder session.
 const FIX_ROUNDS: u32 = 2;
@@ -819,7 +859,7 @@ impl ParkIn<'_> {
             Watched::Park(code, detail) => {
                 let watched = (*code, detail.as_deref());
                 let cut = cut.filter(|_| stopped.is_empty());
-                let said = self.watched(watched, cut, watch.dirs, sessions, priced);
+                let said = self.watched(watched, (cut, &ran.own), watch.dirs, sessions, priced);
                 format!("{said}{stopped}")
             }
             Watched::Interrupted => log.ended(
@@ -884,19 +924,87 @@ impl ParkIn<'_> {
             diff,
             cut_from: was_cut.then_some(base),
         });
+        if watch.interrupt.raised() {
+            let why = format!(
+                "osti loop was stopped before #{}'s fix session in round {round} started; the \
+                 worktree {} and the branch {} are left as they are",
+                log.issue,
+                worktree.path.display(),
+                worktree.branch
+            );
+            return Err(log.ended(Outcome::Cancelled, &spent.sessions, &spent.priced, why));
+        }
+        if let Some(said) = self.at_a_limit(round, watch, spent) {
+            return Err(said);
+        }
         clear_handover(&worktree.path).map_err(|err| refuse(NOT_FIXED, &err.to_string(), spent))?;
         let command = builder_command(checking.sandbox, &brief, &worktree.path, &log.run);
         let ran = self.launch(&command, watch, "fix session", spent)?;
-        let note = self.finished(&ran, (watch, None), "fix session", spent)?;
+        let note = self.finished(&ran, (watch, Some(head.as_str())), "fix session", spent)?;
         if let Some(said) = unfinished(self, &note, &spent.sessions, &spent.priced) {
             return Err(said);
         }
         log.stage("fixed", &ran.own);
         if sha_of(&worktree.path, &branch).ok().as_deref() == Some(head.as_str()) {
             let why = "the fix session made no new commit";
-            return Err(refuse(NO_FIX_COMMIT, why, spent));
+            let opened = if uncommitted(&worktree.path, &head) {
+                Opened::NotUncommitted
+            } else {
+                Opened::Not
+            };
+            let asked = Some((NO_FIX_COMMIT, NO_FIX_COMMIT));
+            let (sessions, priced) = (&spent.sessions, &spent.priced);
+            let code = ParkCode::NoDraft;
+            return Err(self.park(code, opened, asked, Some(why), sessions, priced));
         }
         Ok(note)
+    }
+
+    /// Parks before fix round `round` when the attempt has run for the
+    /// wall clock limit since its builder started, or the spend in the
+    /// record's window plus this attempt's sessions reached the spend
+    /// limit; the first stops the run with `time_cap`, the second with
+    /// `spend_cap`.
+    fn at_a_limit(&self, round: u32, watch: Watch<'_>, spent: &Spent) -> Option<String> {
+        let (sessions, priced) = (&spent.sessions, &spent.priced);
+        let limits = watch.limits;
+        if now().saturating_sub(watch.started) >= limits.session_seconds() {
+            let asked = format!(
+                "The attempt reached the wall clock limit of {} hours before fix round \
+                 {round}, so osti started no fix session, opened no draft and stopped the \
+                 run. Should the plan be split into smaller issues?",
+                limits.session_hours
+            );
+            let why = format!("the attempt reached the wall clock limit before fix round {round}");
+            let asked = Some((asked.as_str(), asked.as_str()));
+            let code = ParkCode::TimeCap;
+            return Some(self.park(code, Opened::Not, asked, Some(&why), sessions, priced));
+        }
+        let read = read_spend(&self.log.path, now(), SPEND_WINDOW_HOURS);
+        let this: f64 = priced.values().sum();
+        let past = match spend_gate(&read, limits.spend_24h_usd) {
+            Ok(usd) if usd + this < limits.spend_24h_usd => return None,
+            Ok(usd) => format!(
+                "the spend of ${:.4} in the last {SPEND_WINDOW_HOURS} hours, this attempt \
+                 included, is at or past the ${} limit",
+                usd + this,
+                limits.spend_24h_usd
+            ),
+            Err(why) => why.to_string(),
+        };
+        let asked = format!(
+            "The loop reached its spend limit before fix round {round}, so osti started no \
+             fix session, opened no draft and stopped the run. Should the loop try again once \
+             the spend has fallen?"
+        );
+        let why = format!("{past} before fix round {round}");
+        let asked = Some((asked.as_str(), asked.as_str()));
+        let code = ParkCode::NoDraft;
+        let said = self.park(code, Opened::Not, asked, Some(&why), sessions, priced);
+        if let Some(End::Parked(_)) = self.log.end.get() {
+            self.log.end.set(Some(End::SpendCapped));
+        }
+        Some(said)
     }
 
     /// Runs the reviewer, then QA, on the builder's last commit past `cut`,
@@ -909,7 +1017,7 @@ impl ParkIn<'_> {
         note: &str,
         watch: Watch<'_>,
         checking: &Checking<'_>,
-        cut: Option<&str>,
+        (cut, by): (Option<&str>, Builder),
         spent: &mut Spent,
     ) -> Result<Option<(Checker, String)>, String> {
         let (log, worktree) = (self.log, self.worktree);
@@ -939,18 +1047,19 @@ impl ParkIn<'_> {
             return Ok(None);
         }
         if let Some(change) = changed(worktree, &head) {
-            let asked = changed_question("The builder", change.what());
+            let asked = changed_question(&by.name(), change.what());
             return Err(refuse(&asked, change.opened(), change.what(), spent));
         }
         match claude_in_diff(&worktree.path, base, &head) {
             Ok(false) => {}
             Ok(true) => {
-                let why = "the builder's commits change a file Claude Code loads";
+                let why = format!("{} change a file Claude Code loads", by.commits());
+                let asked = human_build(by);
                 return Err(self.park(
                     ParkCode::NeedsDecision,
                     Opened::Not,
-                    Some((HUMAN_BUILD, HUMAN_BUILD)),
-                    Some(why),
+                    Some((asked.as_str(), asked.as_str())),
+                    Some(&why),
                     &spent.sessions,
                     &spent.priced,
                 ));
@@ -1086,7 +1195,7 @@ impl ParkIn<'_> {
             }
             Watched::Park(code, detail) => {
                 let watched = (code, detail.as_deref());
-                let said = self.watched(watched, None, watch.dirs, sessions, priced);
+                let said = self.watched(watched, (None, &ran.own), watch.dirs, sessions, priced);
                 Err(format!("{said}{}", ran.stopped))
             }
             Watched::Finished if !ran.stopped.is_empty() => {
@@ -2039,6 +2148,7 @@ enum End {
     Draft,
     Parked(ParkCode),
     Halted(ParkCode),
+    SpendCapped,
     NoAttempt,
     Failed,
 }
@@ -2232,12 +2342,12 @@ impl ParkIn<'_> {
     fn watched(
         &self,
         (code, detail): (ParkCode, Option<&str>),
-        cut: Option<&str>,
+        (cut, own): (Option<&str>, &[String]),
         dirs: &ClaudeDirs,
         sessions: &[String],
         priced: &BTreeMap<String, f64>,
     ) -> String {
-        let transcript = (dirs, sessions.first().map(String::as_str));
+        let transcript = (dirs, own.first().map(String::as_str));
         let (asked, opened) = (code == ParkCode::Waiting)
             .then(|| no_commit(self.worktree, cut, transcript, detail))
             .flatten()

@@ -427,6 +427,13 @@ What osti does at each limit today:
 - **Spend.** osti checks the spend limit before each issue's session.
   Past it, osti writes `run_ended` with `stopped=spend_cap`, after
   `run_started` when no issue came before, and starts nothing more.
+- **Before each fix round.** One attempt can run up to nine sessions, so
+  osti checks both limits again before each fix session. Once the attempt
+  has run for the wall clock limit since its builder started, it parks
+  with `time_cap` and stops the run as above. Once the record's spend
+  plus this attempt's priced sessions reaches the spend limit, it parks
+  with `no_draft` and writes `run_ended` with `stopped=spend_cap`. A
+  session osti could not price adds nothing to this second figure.
 - **Issues per run.** Before each issue osti counts the attempts the run
   has made, parks included and skipped issues not. At the limit it writes
   `run_ended` with `stopped=issues_cap`. `osti loop --issue N` makes one
@@ -530,6 +537,13 @@ the hand-over note, which feeds the reviewer and QA briefs, a checker's
 last message, which feeds a fix round's brief fenced and capped, and the
 outbox in `.ostinato/`, which osti drains into the record (docs/guards.md).
 
+The findings route relays text the builder controls too: the reviewer
+reads the builder's diff and hand-over note, so its findings can carry
+the builder's words into the fix session's brief. Three things contain
+it. The guard holds the fix session to the builder's sandbox, the files
+limit keeps it to the plan's files, and the next round's check parks
+any commit that changes a Claude file before a checker reads it.
+
 - **Its own folder.** Every file, tracked, untracked or ignored, nested
   repositories, and index flags such as skip-worktree. The checkers never
   run there: each gets its own clone of the checked commit.
@@ -618,9 +632,11 @@ review finds goes into this list in the same pull request as its fix.
   parks too. A file a tracked CLAUDE.md imports with `@`, or the target of
   a symbolic link already in the base, is not checked, so editing one
   reaches the checkers.
-- **The diff on Linux.** The brief goes to `claude` as one argument, and
-  Linux refuses one over 128 KB, so a diff near the 200 KB cap would fail
-  to start there. osti runs on macOS today.
+- **Long briefs, macOS only for now.** Each brief goes to `claude` as one
+  argument. Linux refuses one over 128 KB, so a reviewer brief with a diff
+  near the 200 KB cap would fail to start there. The fix brief in round two
+  carries every finding and the diff, about 270 KB at most, which is under
+  macOS's 1 MB limit. osti runs on macOS today.
 - **Ready rules.** Setext headings (a title underlined with `=` or `-`)
   are not read as headings. Anyone can work out the not-ready fingerprint,
   so the agent account could post a mark that keeps osti from commenting;
