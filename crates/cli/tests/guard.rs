@@ -4084,3 +4084,130 @@ fn a_ready_label_with_a_control_character_is_refused() -> TestResult {
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+const REMOVAL_REFUSED: [&str; 47] = [
+    "gh issue edit 44 --remove-label needs-owner",
+    "gh pr edit 3 --remove-label=x",
+    "gh issue edit 44 --add-label bug --remove-label x --remove-label=",
+    "gh issue edit 44 \"$F\" x",
+    "gh issue --remove-label x edit 44",
+    "gh label edit needs-owner --name x",
+    "gh label delete needs-owner --yes",
+    "gh label clone o/r --force",
+    "gh label create x",
+    "gh label --name list edit needs-owner",
+    "gh api -X DELETE repos/o/r/issues/44/labels/needs-owner",
+    "gh api -X DELETE repos/o/r/issues/44/labels",
+    "gh api -X PUT repos/o/r/issues/44/labels -f 'labels[]=bug'",
+    "gh api -X PUT repos/o/r/issues/44/labels -F 'labels[]=bug'",
+    "gh api -X PUT repos/o/r/issues/44/labels",
+    "gh api -X PATCH repos/o/r/issues/44 -f 'labels[]=bug'",
+    "gh api -X \"$M\" repos/o/r/issues/44/labels/x",
+    "gh api repos/o/r/issues/44/labels -H 'X-HTTP-Method-Override: DELETE' -f 'labels[]=bug'",
+    "gh api repos/o/r/issues/44/labels --input labels.json",
+    "gh api -X PATCH repos/o/r/issues/44 -f \"$K=bug\"",
+    "python3 -c \"import os; os.system('gh issue edit 44 --remove-label x')\"",
+    "gh issue edit 44 --title --body \"$X\" needs-owner",
+    "gh issue edit 44 -t -b \"$X\" needs-owner",
+    "gh pr edit 3 --base --head \"$X\" needs-owner",
+    "B='x --remove-label needs-owner'; gh issue edit 44 --title ${=B}",
+    "gh issue edit 44 --title $=B",
+    "gh issue edit 44 --title ${(z)B}",
+    "gh issue edit 44 --title $(cat f)",
+    "gh issue edit 44 --title=$(cat f)",
+    "gh issue edit 44 --title ~/x*",
+    "gh pr edit 3 --body $B",
+    "set -- x --remove-label n; gh issue edit 44 --title \"$@\"",
+    "gh issue edit 44 --title \"${A[@]}\"",
+    "gh issue edit 44 --title \"$A[@]\"",
+    "gh issue edit 44 --title \"${(@s: :)B}\"",
+    "gh issue edit 44 --title \"${(@f)B}\"",
+    "gh issue edit 44 --title $^=B",
+    "gh issue edit 44 --title $=^B",
+    "gh issue edit 44 --body \"$B\"",
+    "gh api -H 'X-HTTP-Method-Override: DELETE' repos/o/r/labels/needs-owner",
+    "gh api -H 'X-HTTP-Method-Override: PATCH' repos/o/r/labels/x -f new_name=y",
+    "gh api -X GET -H 'X-HTTP-Method-Override: PATCH' repos/o/r/issues/44 -f 'labels[]=bug'",
+    "gh api --header 'X-HTTP-Method-Override: PATCH' repos/o/r/issues/44",
+    "gh api -X DELETE repos/o/r/labels/x",
+    "gh api -X PATCH repos/o/r/labels/x -f new_name=y",
+    "gh api graphql -f query='mutation { removeLabelsFromLabelable(input: {labelableId: \"I\", labelIds: [\"L\"]}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { clearLabelsFromLabelable(input: {labelableId: \"I\"}) { clientMutationId } }'",
+];
+
+const REMOVAL_REFUSED_IN_SESSION: [&str; 2] = [
+    "gh api graphql -f query='mutation { deleteLabel(input: {id: \"L\"}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { updateLabel(input: {id: \"L\", name: \"x\"}) { clientMutationId } }'",
+];
+
+const REMOVAL_ALLOWED: [&str; 8] = [
+    "gh label list",
+    "gh issue edit 44 --add-label bug",
+    "gh issue edit 44 --body-file f",
+    "gh issue edit 44 --title 'plain'",
+    "gh api repos/o/r/labels",
+    "gh api repos/o/r/issues/44/labels",
+    "gh api -X PATCH repos/o/r/issues/44 -f \"body=$B\"",
+    "gh issue list --label bug",
+];
+
+/// Each command the guard answers with something other than `want` in
+/// `dir` with `env`, with what it said.
+fn wrongly_decided(
+    commands: &[&str],
+    want: i32,
+    dir: &Path,
+    env: &[(&str, &str)],
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut wrong = Vec::new();
+    for command in commands {
+        let out = osti(&["guard"], &bash_event(command, dir), dir, env)?;
+        if code(&out) != Some(want) {
+            wrong.push(format!(
+                "{command}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    Ok(wrong)
+}
+
+#[test]
+fn a_session_cannot_remove_rename_or_delete_a_label() -> TestResult {
+    let dir = scratch("label-removal")?;
+    let session = &[("OSTINATO_RUN", "r-test")];
+    let refused = [&REMOVAL_REFUSED[..], &REMOVAL_REFUSED_IN_SESSION].concat();
+    assert_eq!(
+        wrongly_decided(&refused, 2, &dir, session)?,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        wrongly_decided(&REMOVAL_ALLOWED, 0, &dir, session)?,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        wrongly_decided(&REMOVAL_REFUSED, 0, &dir, &[])?,
+        Vec::<String>::new()
+    );
+    let out = hook("gh issue edit 44 --remove-label x", &dir, true)?;
+    assert!(String::from_utf8(out.stderr)?.contains("never removes labels"));
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_session_marked_by_a_file_with_no_ready_label_cannot_remove_a_label() -> TestResult {
+    let dir = scratch("label-removal-marker")?;
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    std::fs::write(dir.join(".claude/ostinato-session"), "")?;
+    assert_eq!(
+        wrongly_decided(&REMOVAL_REFUSED, 2, &dir, &[])?,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        wrongly_decided(&REMOVAL_ALLOWED, 0, &dir, &[])?,
+        Vec::<String>::new()
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}

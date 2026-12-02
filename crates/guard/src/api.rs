@@ -1,5 +1,6 @@
-//! `gh api` calls an Ostinato session may send. Reads (GET) go anywhere.
-//! Writes go only to a short list of endpoints that cannot merge, mark
+//! `gh api` calls an Ostinato session may send. Reads (GET) with no header go
+//! anywhere; a header may override the method, so a call with one counts
+//! as a write. Writes go only to a short list of endpoints that cannot merge, mark
 //! ready or move a branch: issues and their comments and labels, pull
 //! request comments, and a pull request's title or body. GraphQL may read
 //! but not mutate.
@@ -37,7 +38,7 @@ pub fn check(args: &[Word]) -> Option<String> {
     if path.last().is_some_and(|last| last == "graphql") {
         return graphql(&call, args);
     }
-    if !call.writes() {
+    if !call.writes() && !call.header {
         return None;
     }
     let segments: Vec<&str> = path.iter().map(String::as_str).collect();
@@ -210,7 +211,7 @@ fn percent_decode(text: &str) -> String {
 /// ready label").
 pub fn adds_label(args: &[Word], labels: &[String]) -> Option<String> {
     let call = ApiCall::read(args);
-    if !call.writes() {
+    if !call.writes() && !call.header {
         return None;
     }
     let path = normalise(&call.endpoint);
@@ -278,6 +279,61 @@ pub fn adds_label(args: &[Word], labels: &[String]) -> Option<String> {
     None
 }
 
+/// Decides one `gh api` call whatever the marker names: a call that could
+/// take a label off an issue, or hide whether it does, is refused
+/// (docs/guards.md, "Label removals").
+pub fn removes_label(args: &[Word]) -> Option<String> {
+    let call = ApiCall::read(args);
+    let path = normalise(&call.endpoint);
+    let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+    let (one, set) = match segments.as_slice() {
+        ["repos", _, _, "issues", _, "labels", _] => (true, false),
+        ["repos", _, _, "issues", _, "labels"] => (false, true),
+        ["repos", _, _, "issues", number] if *number != "comments" => (false, false),
+        _ => return None,
+    };
+    if !call.writes() && !call.header {
+        return None;
+    }
+    let to = path.join("/");
+    let method = call.method.as_deref().unwrap_or("POST");
+    let unseen = call.method.as_deref() == Some("?")
+        || call.input
+        || call.header
+        || args.iter().any(|w| w.text.contains("{}"))
+        || args
+            .iter()
+            .any(|w| w.dynamic && w.text.starts_with('-') && !w.text.contains('='))
+        || call
+            .fields
+            .iter()
+            .zip(&call.computed)
+            .any(|(field, computed)| {
+                let key = field.split('=').next().unwrap_or_default();
+                *computed == Some(true)
+                    || key.contains('{')
+                    || ((one || set || key.starts_with("labels")) && computed.is_some())
+            });
+    if unseen {
+        return Some(format!(
+            "this gh api call to {to} has a method, header, body, field or \
+             flag the guard cannot read, so it cannot tell whether it takes a \
+             label off the issue. Write the method and fields out, with no \
+             --input or -H."
+        ));
+    }
+    let removes = one
+        || (set && method != "POST")
+        || (!set && call.fields.iter().any(|field| field.starts_with("labels")));
+    removes.then(|| {
+        format!(
+            "this gh api {method} to {to} could take a label off the issue, \
+             which could requeue a parked issue. An Ostinato session never \
+             removes labels; leave that to the owner."
+        )
+    })
+}
+
 /// The parts of a `gh api` call the rules look at.
 struct ApiCall {
     endpoint: String,
@@ -288,6 +344,8 @@ struct ApiCall {
     /// none, `Some(true)` when its name is built too.
     computed: Vec<Option<bool>>,
     input: bool,
+    /// Whether a header is set, which could override the method.
+    header: bool,
     /// A word built from a variable that is not the value of a field or
     /// another option: the endpoint, or a word that could split into
     /// options.
@@ -302,6 +360,7 @@ impl ApiCall {
             fields: Vec::new(),
             computed: Vec::new(),
             input: false,
+            header: false,
             loose_dynamic: None,
         };
         let mut endpoint: Option<&Word> = None;
@@ -370,6 +429,7 @@ impl ApiCall {
                         .push(value.dynamic.then_some(value.name_built));
                 }
                 Opt::Input => call.input = true,
+                Opt::Header => call.header = true,
                 Opt::Value | Opt::Positional | Opt::Other => {}
             }
         }
@@ -395,6 +455,7 @@ enum Opt {
     Method,
     Field,
     Input,
+    Header,
     /// Another option that takes a value.
     Value,
     /// An option that takes none, or one gh does not know (it then fails).
@@ -412,7 +473,8 @@ impl Opt {
             "method" => Self::Method,
             "field" | "raw-field" => Self::Field,
             "input" => Self::Input,
-            "header" | "jq" | "template" | "cache" | "preview" | "hostname" => Self::Value,
+            "header" => Self::Header,
+            "jq" | "template" | "cache" | "preview" | "hostname" => Self::Value,
             _ => Self::Other,
         }
     }
@@ -424,7 +486,8 @@ impl Opt {
             let option = match c {
                 'X' => Self::Method,
                 'f' | 'F' => Self::Field,
-                'H' | 'p' | 'q' | 't' => Self::Value,
+                'H' => Self::Header,
+                'p' | 'q' | 't' => Self::Value,
                 _ if API_BOOLS.contains(c) => continue,
                 _ => return (Self::Other, None),
             };
