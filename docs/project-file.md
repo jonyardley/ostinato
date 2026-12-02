@@ -125,9 +125,13 @@ cargo install --locked --git https://github.com/jonyardley/ostinato --tag vX.Y.Z
 A known limit: the agent account has write access, so it can delete a
 release or race the release workflow with one of its own. That spoils the
 version number for good, since it cannot be reused. It cannot get a
-swapped program accepted: only the owner can create tags, and the
-attestation check refuses anything release.yml did not build from the
-tag.
+swapped program accepted while the tag ruleset is on, because only the
+owner can create tags, and the attestation check refuses anything
+release.yml did not build from the tag. The tag ruleset is what stops a
+tag at an unreviewed commit. Without it, the agent could tag a commit on
+its own branch, and that commit's release.yml would attest under the
+identity the check accepts. So the ruleset must be on before any release
+workflow is on main.
 
 ## Starting
 

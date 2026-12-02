@@ -149,14 +149,20 @@ jobs:
             exit 1
           fi
           # Delete the draft on failure, so a rerun is not refused by it.
+          id=
           cleanup() {
-            draft=$(gh release view "$TAG" --json isDraft,databaseId --jq 'select(.isDraft) | .databaseId' || true)
-            if [ -n "$draft" ]; then gh api -X DELETE "repos/$GH_REPO/releases/$draft" || true; fi
+            if [ -n "$id" ]; then gh api -X DELETE "repos/$GH_REPO/releases/$id" || true; fi
           }
           trap cleanup EXIT
           gh release create "$TAG" dist/* --draft --verify-tag --title "$TAG" \
             --notes "Check an archive with gh attestation verify before use; docs/project-file.md, Pinning, has the command."
-          id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
+          # gh release view can pick another release for the tag, so require exactly one, a draft.
+          found=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == $ENV.TAG) | "\(.id) \(.draft)"')
+          if [ "$(printf '%s\n' "$found" | grep -c .)" -ne 1 ] || [ "${found#* }" != "true" ]; then
+            echo "::error::Expected one draft release for $TAG, found: $found"
+            exit 1
+          fi
+          id=${found%% *}
           check "repos/$GH_REPO/releases/$id"
           gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false > /dev/null
           trap - EXIT
