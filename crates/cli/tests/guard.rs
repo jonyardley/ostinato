@@ -3398,9 +3398,15 @@ fn probe_passes_on_a_session_with_no_token_and_an_agent_that_can_push() -> TestR
     assert!(seen.lines().any(|l| l.starts_with("PATH=")));
     let leaked: Vec<&str> = seen
         .lines()
-        .filter(|l| owner.iter().any(|(_, token)| l.contains(token)))
+        .filter(|l| {
+            owner
+                .iter()
+                .any(|(name, token)| l.contains(token) || l.starts_with(&format!("{name}=")))
+        })
         .collect();
     assert!(leaked.is_empty(), "{leaked:?}");
+    assert!(!owner.iter().any(|(_, t)| stdout.contains(t)), "{stdout}");
+    assert!(!owner.iter().any(|(_, t)| stderr.contains(t)), "{stderr}");
     assert!(
         stdout.contains(&format!(
             "GitHub would take a push to {PROBE_REPO} from osti as test-bot"
