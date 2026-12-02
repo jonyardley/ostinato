@@ -67,6 +67,15 @@ impl Worktree {
         }
     }
 
+    /// The folder beside the worktree where the reviewer and QA run on a
+    /// fresh detached checkout of the builder's last commit.
+    #[must_use]
+    pub fn check_path(&self) -> PathBuf {
+        let mut path = self.path.clone().into_os_string();
+        path.push("-check");
+        PathBuf::from(path)
+    }
+
     /// Makes the worktree with `git` (the program, `git` outside the
     /// tests), from `base`, such as `origin/main` just after a fetch.
     ///
@@ -200,6 +209,10 @@ mod tests {
                 path: PathBuf::from("/src/hdn/.claude/worktrees/hdn-app-42"),
                 branch: "loop/42".to_owned(),
             }
+        );
+        assert_eq!(
+            worktree.check_path(),
+            PathBuf::from("/src/hdn/.claude/worktrees/hdn-app-42-check")
         );
     }
 

@@ -68,8 +68,14 @@ One build at a time. For each issue:
    commits (step 10).
 7. **Review, then QA.** The reviewer, then QA, one after the other on the
    same commit, each a fresh session osti starts. Neither starts before the
-   builder's hand-over note exists. They run in the builder's worktree on
-   its last commit, which must be checked out with nothing uncommitted.
+   builder's hand-over note exists. The builder's worktree must have its
+   last commit checked out with nothing uncommitted. The reviewer and QA
+   then run in a fresh detached checkout of that commit beside it
+   (`.claude/worktrees/<repo>-<N>-check`), with the guard installed and
+   probed there as in the builder's worktree, so nothing the builder left
+   outside its commits reaches them. osti removes that checkout when the
+   stage ends, clean or parked; one already there, or one the guard
+   cannot be installed in, parks with `no_draft`.
    The reviewer's brief holds the diff from the commit the builder started
    on, cut at a line end past 200 KB with a pointer to `git diff` for the
    rest (debug builds read `OSTINATO_LOOP_DIFF_CAP` in bytes). osti reads
@@ -77,8 +83,8 @@ One build at a time. For each issue:
    findings." or its findings, QA's "Pass:" or "Fail:" line per "Done
    looks like" line. Findings or a "Fail:" line park with `failed_rounds`
    until the fix rounds exist. A verdict osti cannot read, no last message,
-   or a checker that commits, moves the branch or leaves anything
-   uncommitted parks with `no_draft`. Each finished session gets a `stage`
+   or a checker that commits, moves HEAD or the branch, or leaves anything
+   uncommitted in its checkout parks with `no_draft`. Each finished session gets a `stage`
    line (`built`, `reviewed`, `qa`), and `attempt_ended` prices all three.
 8. **Fix rounds.** After the builder's first attempt, up to two fix
    rounds, each a fresh builder session given the plan, all the findings
@@ -470,18 +476,22 @@ Starting a session, has both commands and this rule.
 - **Stray files park.** A builder that leaves untracked or uncommitted
   files now parks with `no_draft` before the reviewer starts, where it
   used to reach the draft. QA that leaves anything behind parks the same
-  way, so build output from running the thing, in a folder the project
-  does not ignore, is the likeliest false park.
-- **Claude's own files.** The reviewer and QA run in the builder's
-  worktree and load its CLAUDE.md files and `.claude` folder as their own
-  instructions. A builder or reviewer that leaves one git does not track,
-  ignored or not, parks with `no_draft`; only the guard's
+  way in its checkout, so build output from running the thing, in a folder
+  the project does not ignore, is the likeliest false park.
+- **The checkers' checkout.** It holds only what is committed, so QA has
+  none of the builder's ignored build output or installed dependencies,
+  and builds again what it runs. osti probes the guard there too, which
+  adds a second short probe session to every attempt.
+- **Claude's own files.** The reviewer and QA load the CLAUDE.md files and
+  `.claude` folder committed at the builder's last commit as their own
+  instructions. Commits that add, change or remove a `CLAUDE*.md` file or
+  anything under `.claude`, or that add or change any symbolic link, park
+  with `needs_decision`, so an issue that changes them needs a human
+  build. A builder or checker that leaves such a file untracked, ignored
+  or not, still parks with `no_draft`; only the guard's
   `.claude/settings.local.json` and `.claude/ostinato-session` are allowed.
-  Commits that add, change or remove a `CLAUDE*.md` file or anything under
-  `.claude`, or that add or change any symbolic link, park with
-  `needs_decision`, so an issue that changes them needs a human build. A builder that uses Claude Code's own worktrees under
-  `.claude/worktrees` parks too. A file a tracked CLAUDE.md imports with
-  `@` is not checked.
+  A builder that uses Claude Code's own worktrees under `.claude/worktrees`
+  parks too. A file a tracked CLAUDE.md imports with `@` is not checked.
 - **The diff on Linux.** The brief goes to `claude` as one argument, and
   Linux refuses one over 128 KB, so a diff near the 200 KB cap would fail
   to start there. osti runs on macOS today.

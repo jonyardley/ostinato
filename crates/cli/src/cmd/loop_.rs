@@ -186,6 +186,8 @@ fn start(issue: u64) -> CmdResult {
         note: true,
     };
     let checking = Checking {
+        osti: &osti,
+        env: &env,
         sandbox: &sandbox,
         plan: &plan,
         brief: &project.brief,
@@ -358,15 +360,26 @@ const NOT_CHECKED: &str = "osti could not read the builder's commits, so it star
                            reviewer and opened no draft. Should the loop try again, or does the \
                            plan need a change?";
 
+const UNCOMMITTED_COPY: &str = "left uncommitted changes in its fresh checkout of the builder's \
+                                last commit";
+
+const NO_COPY: &str = "osti could not make a fresh checkout of the builder's last commit for \
+                       the reviewer and QA, so it started no reviewer and opened no draft. The \
+                       run record on the machine that ran it says why. Should the loop try \
+                       again?";
+
 const HUMAN_BUILD: &str = "The builder's commits change a CLAUDE.md file, a file under \
                            .claude or a symbolic link, which could give the reviewer and QA \
                            instructions of their own, so osti started no reviewer and opened \
                            no draft. An issue that changes them needs a human build: should \
                            someone take this by hand?";
 
-/// What the builder, the reviewer and QA are started with: the sandbox,
-/// the plan, and the project's brief, checks command and QA notes.
+/// What the builder, the reviewer and QA are started with: the osti and
+/// agent settings that install the guard, the builder's sandbox, the plan,
+/// and the project's brief, checks command and QA notes.
 struct Checking<'a> {
+    osti: &'a OsStr,
+    env: &'a AgentEnv,
     sandbox: &'a SandboxValue,
     plan: &'a str,
     brief: &'a str,
@@ -422,15 +435,23 @@ impl Changed {
 /// branch with nothing uncommitted and no stray file Claude Code would
 /// load; `None` when it does not.
 fn changed(worktree: &Worktree, head: &str) -> Option<Changed> {
-    let at = |name: &str| sha_of(&worktree.path, name).ok();
     let branch = format!("refs/heads/{}", worktree.branch);
-    if at("HEAD").as_deref() != Some(head) || at(&branch).as_deref() != Some(head) {
+    if sha_of(&worktree.path, &branch).ok().as_deref() != Some(head) {
         return Some(Changed::Moved);
     }
-    if uncommitted(&worktree.path, head) {
+    changed_at(&worktree.path, head)
+}
+
+/// How the checkout at `dir` differs from `head` checked out with nothing
+/// uncommitted and no stray file Claude Code would load.
+fn changed_at(dir: &Path, head: &str) -> Option<Changed> {
+    if sha_of(dir, "HEAD").ok().as_deref() != Some(head) {
+        return Some(Changed::Moved);
+    }
+    if uncommitted(dir, head) {
         return Some(Changed::Uncommitted);
     }
-    stray_claude_files(&worktree.path).then_some(Changed::ClaudeFiles)
+    stray_claude_files(dir).then_some(Changed::ClaudeFiles)
 }
 
 fn sha_of(dir: &Path, name: &str) -> Result<String, String> {
@@ -527,7 +548,7 @@ impl ParkIn<'_> {
         };
         let mut own = vec![id.as_str().to_owned()];
         let watched = watch.run(&id, &mut own);
-        let (stopped, priced) = stop_and_price(&watch, &id, &mut own, &worktree.path);
+        let (stopped, priced) = stop_and_price(&watch, &id, &mut own, watch.worktree);
         spent.sessions.extend(own.iter().cloned());
         spent.priced.extend(priced);
         Ok(Ran {
@@ -606,12 +627,6 @@ impl ParkIn<'_> {
             handover: built.note,
             cut_from: was_cut.then_some(base),
         });
-        let on = (
-            checking.sandbox,
-            head.as_str(),
-            ready::done_lines(checking.plan),
-        );
-        self.check(Checker::Reviewer, &reviewer, watch, on, spent)?;
         let run = run_part(built.note);
         let qa = qa_brief(&QaInput {
             issue: log.issue,
@@ -619,10 +634,45 @@ impl ParkIn<'_> {
             qa: checking.qa,
             run: run.as_deref().unwrap_or(NO_RUN),
         });
-        self.check(Checker::Qa, &qa, watch, on, spent)
+        let copy = worktree.check_path();
+        if std::fs::symlink_metadata(&copy).is_ok() {
+            let why = format!("the folder {} is already there", copy.display());
+            return Err(refuse(NO_COPY, Opened::Not, &why, spent));
+        }
+        let ran = match self.copy(checking, &copy, &head) {
+            Ok(sandbox) => {
+                let on = (&sandbox, head.as_str(), ready::done_lines(checking.plan));
+                self.check(Checker::Reviewer, &reviewer, watch, on, spent)
+                    .and_then(|()| self.check(Checker::Qa, &qa, watch, on, spent))
+            }
+            Err(why) => Err(refuse(NO_COPY, Opened::Not, &why, spent)),
+        };
+        match (ran, remove_copy(&worktree.checkout, &copy)) {
+            (ran, Ok(())) => ran,
+            (Ok(()), Err(why)) => {
+                eprintln!("osti loop: {why}");
+                Ok(())
+            }
+            (Err(said), Err(why)) => Err(format!("{said}; {why}")),
+        }
     }
 
-    /// Runs `checker`'s session from `brief` in the builder's worktree at
+    /// Makes `copy`, a detached checkout of `head`, and installs the guard
+    /// there as in the builder's worktree, returning its sandbox.
+    fn copy(
+        &self,
+        checking: &Checking<'_>,
+        copy: &Path,
+        head: &str,
+    ) -> Result<SandboxValue, String> {
+        let path = copy.to_string_lossy();
+        let args = ["worktree", "add", "--detach", path.as_ref(), head];
+        checked(git_in(&self.worktree.checkout, &args), "git worktree add")?;
+        let ready = &self.settings.labels.ready;
+        guard(checking.osti, checking.env, copy, ready).map_err(|err| err.to_string())
+    }
+
+    /// Runs `checker`'s session from `brief` in the fresh checkout of
     /// `head`, ending the attempt unless it finishes, leaves the work as it
     /// was and comes back clean.
     fn check(
@@ -634,9 +684,11 @@ impl ParkIn<'_> {
         spent: &mut Spent,
     ) -> Result<(), String> {
         let (log, worktree, issue) = (self.log, self.worktree, self.log.issue);
-        let command = builder_command(sandbox, brief, &worktree.path, &log.run);
+        let copy = worktree.check_path();
+        let command = builder_command(sandbox, brief, &copy, &log.run);
         let watch = Watch {
             note: false,
+            worktree: &copy,
             ..watch
         };
         let name = checker.name();
@@ -677,16 +729,31 @@ impl ParkIn<'_> {
         spent: &Spent,
     ) -> Result<(), String> {
         let (sessions, priced) = (&spent.sessions, &spent.priced);
-        if let Some(change) = changed(self.worktree, head) {
-            let asked = changed_question(checker.subject(), change.what());
+        let copy = self.worktree.check_path();
+        let change = changed(self.worktree, head)
+            .map(|change| (change.opened(), change.what()))
+            .or_else(|| {
+                changed_at(&copy, head).map(|change| match change {
+                    Changed::Uncommitted => (Opened::Not, UNCOMMITTED_COPY),
+                    _ => (Opened::Not, change.what()),
+                })
+            });
+        if let Some((opened, what)) = change {
+            let asked = changed_question(checker.subject(), what);
             let asked = Some((asked.as_str(), asked.as_str()));
-            let (opened, why) = (change.opened(), Some(change.what()));
-            return Err(self.park(ParkCode::NoDraft, opened, asked, why, sessions, priced));
+            return Err(self.park(
+                ParkCode::NoDraft,
+                opened,
+                asked,
+                Some(what),
+                sessions,
+                priced,
+            ));
         }
         self.log.stage(checker.stage(), own);
         let said = own
             .last()
-            .and_then(|id| said_in(session::final_said, dirs, &self.worktree.path, id));
+            .and_then(|id| said_in(session::final_said, dirs, &copy, id));
         let verdict = read_verdict(checker, said.as_deref(), done);
         let Some(parked) = verdict_question(checker, &verdict) else {
             return Ok(());
@@ -2243,6 +2310,26 @@ fn unmake(worktree: &Worktree) -> String {
             format!("the worktree {path} and the branch {branch} are left: {one}; {two}")
         }
     }
+}
+
+/// Removes the checkers' detached checkout `copy` from `checkout`, by
+/// hand when git cannot, as a checker may have broken it.
+fn remove_copy(checkout: &Path, copy: &Path) -> Result<(), String> {
+    let path = copy.to_string_lossy();
+    let args = ["worktree", "remove", "--force", path.as_ref()];
+    if checked(git_in(checkout, &args), "git worktree remove").is_ok() {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(copy).is_ok() {
+        std::fs::remove_dir_all(copy)
+            .map_err(|err| format!("could not remove the checkers' checkout {path}: {err}"))?;
+    }
+    checked(
+        git_in(checkout, &["worktree", "prune"]),
+        "git worktree prune",
+    )
+    .map(drop)
+    .map_err(|why| format!("removed the checkers' checkout {path}, but {why}"))
 }
 
 /// Installs the guard in `worktree`, clears a stale hand-over note, probes
