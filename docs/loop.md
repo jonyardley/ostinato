@@ -458,8 +458,9 @@ question as a comment, and the loop takes the next ready issue. The owner
 answers and adds the ready label again, and the loop picks it back up. A
 session parks when it needs something only the owner has (a real key, a
 sign-in, a device), when the plan does not say, when it is stuck twice, or
-when it waits on its own chat, a dialog or a worker's request
-(`input_needed`, `dialog_open`, `worker_request`). A permission prompt or
+when it waits on its own chat, a dialog, a worker's request or something
+osti does not recognise (`input_needed`, `dialog_open`, `worker_request`,
+`waiting`). A permission prompt or
 a sandbox request (`permission_prompt`, `sandbox_request`) parks the issue
 and ends the run instead, since every later issue would meet it too; step
 12 under One issue's path lists every park that ends the run.
@@ -535,8 +536,8 @@ The old loop also parked with `silence`,
 list. This loop writes
 no `sensitive_diff` park, since nothing merges alone. It parks with
 `silence` and `time_cap` at those limits, as under Stopping. A run stopped
-by a limit says why on `run_ended` (`--field stopped=spend_cap`, for
-example).
+by a limit, or by a park that ends it, says why on `run_ended`
+(`stopped=spend_cap` or `stopped=sandbox_request`, for example).
 
 ## Identity and the sandbox
 
