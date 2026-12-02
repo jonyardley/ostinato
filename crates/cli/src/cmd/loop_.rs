@@ -1037,6 +1037,9 @@ impl ParkIn<'_> {
         let (Some(base), Ok(head)) = (cut, sha_of(&worktree.path, &branch)) else {
             return skip("could not read the builder's first or last commit");
         };
+        if head == base {
+            return skip("the branch has no commit to look back on");
+        }
         let diff = match diff_of(&worktree.path, base, &head) {
             Ok(diff) => diff,
             Err(why) => return skip(&why),
@@ -1070,27 +1073,23 @@ impl ParkIn<'_> {
         };
         let ran = self.launch(&command, watch, "retro", spent)?;
         let (sessions, priced) = (&spent.sessions, &spent.priced);
-        match ran.watched {
-            Watched::Interrupted => {
-                let why = format!("osti loop was stopped while #{issue}'s retro ran");
-                return Err(log.ended(Outcome::Cancelled, sessions, priced, why));
-            }
-            Watched::Finished if !ran.stopped.is_empty() => {
-                let why = format!(
-                    "#{issue}'s retro finished, but osti opened no draft{}",
-                    ran.stopped
-                );
-                return Err(log.ended(Outcome::Failed, sessions, priced, why));
-            }
-            Watched::Park(code, _) => {
-                eprintln!(
-                    "osti loop: ignored the retro for #{issue}: its watch stopped it with {}",
-                    code.as_str()
-                );
-                return Ok(None);
-            }
-            Watched::Finished => log.stage("retro", &ran.own),
+        if let Watched::Interrupted = ran.watched {
+            let why = format!("osti loop was stopped while #{issue}'s retro ran");
+            return Err(log.ended(Outcome::Cancelled, sessions, priced, why));
         }
+        if !ran.stopped.is_empty() {
+            let why = format!(
+                "#{issue}'s retro ended, but osti opened no draft{}",
+                ran.stopped
+            );
+            return Err(log.ended(Outcome::Failed, sessions, priced, why));
+        }
+        let parked = if let Watched::Park(code, _) = ran.watched {
+            Some(code)
+        } else {
+            log.stage("retro", &ran.own);
+            None
+        };
         if let Some(change) = changed(worktree, &head) {
             eprintln!(
                 "osti loop: ignored the retro for #{issue}: it {}",
@@ -1107,6 +1106,13 @@ impl ParkIn<'_> {
                 let code = ParkCode::NoDraft;
                 return Err(self.park(code, Opened::Not, None, Some(&why), sessions, priced));
             }
+            return Ok(None);
+        }
+        if let Some(code) = parked {
+            eprintln!(
+                "osti loop: ignored the retro for #{issue}: its watch stopped it with {}",
+                code.as_str()
+            );
             return Ok(None);
         }
         if let Some(text) = self.lessons(LOOP_FILE) {

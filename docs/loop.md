@@ -132,8 +132,10 @@ One build at a time. For each issue:
    and carries on. A retro that commits, moves the branch or leaves
    anything uncommitted is ignored, osti puts the branch back at the
    commit the checkers passed, and the draft opens as if it had not run.
-   A retro the watch stops is ignored too; nothing from a retro ever parks
-   a clean attempt.
+   A retro the watch stops is ignored too, after the same check. What the
+   retro writes never parks a clean attempt; a retro session that cannot
+   start or be stopped, or a branch osti cannot put back, ends it as for
+   any session.
 10. **Draft.** osti checks the builder's branch past main: no commits, or
     a commit whose message would close an issue, parks it with `no_draft`
     and pushes nothing. Then osti pushes the branch's head itself, as the
@@ -182,7 +184,7 @@ note's full fields, and lane 10 the fix round's fresh session (#71).
 | Reviewer | The diff, the plan, the builder's hand-over note | The builder's reasoning |
 | QA | The "Done looks like" lines, `ostinato/qa.md`, the running build; the chosen mockup only once #73 is built, after the first screen issue | The diff |
 | Fix round, a fresh builder session each round | The plan, all the findings, the current diff | The old chat |
-| Retro | The plan, every round's findings, how the attempt ended | |
+| Retro | The plan, every round's findings, the diff, how the attempt ended | The hand-over note |
 
 The builder ends with a hand-over note: what it built, what it skipped and
 why, where the logic lives, the riskiest spot, how to run it, any other
@@ -319,9 +321,9 @@ From hdn#12, decision 4:
   osti's fixed line "Loop lessons from an agent session on ...", and the
   ready rules refuse an issue that starts so: the owner writes a new
   issue from it. A gh failure is said on standard error and never parks.
-- Both are cleaned as park comments are before osti posts them: format
-  characters removed, mentions, links and closing keywords defused, and
-  quoted. Text that looks like a GitHub token, an AWS key or a private
+- Both are cleaned as the draft's hand-over note is before osti posts
+  them: format characters removed, mentions, links and closing keywords
+  defused, and quoted. Text that looks like a GitHub token, an AWS key or a private
   key is dropped and said on standard error.
 - A finding seen twice becomes a lint or a test.
 - A weekly docs tidy prunes stale lessons, and the weekly report shows
