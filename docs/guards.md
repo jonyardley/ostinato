@@ -537,6 +537,23 @@ Keeping the guard in place:
   refuse running `claude` directly. A sandboxed command could not reach
   Anthropic's API anyway, since its hosts are not on the sandbox's host
   list.
+- `osti answer`, which gives a parked issue back to the queue: that is
+  the owner's call, and a session that ran it could requeue its own work.
+  The rule refuses whenever it cannot be sure, rather than parsing each
+  spelling exactly. It is refused by any path or name ending in osti, with
+  `answer` or a computed word as the subcommand (`/tmp/myosti $a`),
+  through a wrapper or `bash -c`, through `cargo run` when any word after
+  `run` is `answer` or computed, cargo's own flags included, except the
+  value of `--bin` or `--example`, with a computed word before `answer`
+  (`$o answer`, `/tmp/x $v answer`), and through `xargs` or `parallel`,
+  wrapped or not, on any line naming answer as a word, since their input,
+  placeholders and flags can build a command the guard cannot see. Plain
+  words still run (`echo answer`, `git commit -m 'osti
+  answer'`, `cargo test answer`, `cargo run --bin answer`). The limits
+  are the ones above: a copy of osti under another name, an alias set on
+  another line, a runner the guard does not list, and a script the
+  session writes. If `osti answer` gains an alias, the guard must list it
+  as well. Its false positives are under "Known limits".
 
 Keeping the agent's GitHub identity (see "The agent's identity"):
 
@@ -2088,6 +2105,16 @@ project whose sessions run without the loop's flag.
 - The `xargs` and `parallel` rule refuses any line naming guard with
   probe or sandbox-settings, even when neither is run as osti, a known
   false positive.
+- The `osti answer` rule fails closed, so it refuses some lines that
+  run no `osti answer`: any `answer` word after `cargo run` other than
+  the value of `--bin` or `--example` (`cargo run -p ostinato-cli --
+  report --title answer`), and any computed word there; `cargo nextest
+  run answer`, which runs no osti at all; a program ending in osti given
+  a computed first word, whatever that word holds, as is any program not
+  known to take text given a computed word then `answer`; and any line
+  that runs `xargs` or `parallel` and names answer as a word, whatever
+  they run (`osti check r.jsonl | xargs grep answer`, `echo answer |
+  xargs -n1 echo`).
 - git and gh settings already in place when the session starts, in
   `.git/config`, `~/.gitconfig`, gh's own config or the environment Claude
   Code passes on, are the owner's and are not read, except the push
