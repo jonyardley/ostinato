@@ -73,6 +73,11 @@ pub enum NotReady {
     Blocked(String),
     #[error("its loop pull request {0} already merged, so its work is done")]
     Merged(String),
+    #[error(
+        "its body is loop lessons osti filed from an agent's retro, not a plan; the owner \
+         should write a new issue from it"
+    )]
+    RetroLessons,
     #[error("it carries the {0} label, so it waits for the owner")]
     NeedsOwner(String),
     #[error("{what} by {by} after the {label} label was added, and only the owner may do that")]
@@ -100,6 +105,9 @@ pub fn check(facts: &IssueFacts, plan: &str, extra: &Extra, rules: &Rules<'_>) -
         .into_iter()
         .map(NotReady::Untrusted)
         .collect();
+    if crate::retro::is_lessons(plan) {
+        failed.push(NotReady::RetroLessons);
+    }
     let sections = sections(plan);
     let section = |name: &str| sections.iter().find(|found| same(&found.title, name));
     for name in rules.sections {
@@ -718,6 +726,23 @@ mod tests {
         ] {
             assert_eq!(failed(&facts(), &plan, &Extra::default()), [want], "{plan}");
         }
+    }
+
+    #[test]
+    fn a_retro_lessons_issue_is_refused_as_a_plan() {
+        let body = format!(
+            "\n {}\n\n{PLAN}",
+            crate::retro::lessons_lead("jonyardley/hdn", 7)
+        );
+        assert_eq!(
+            failed(&facts(), &body, &Extra::default()),
+            [
+                "its body is loop lessons osti filed from an agent's retro, not a plan; the owner \
+                 should write a new issue from it"
+            ]
+        );
+        let quoted = format!("{PLAN}\n{}", crate::retro::lessons_lead("a/b", 1));
+        assert_eq!(failed(&facts(), &quoted, &Extra::default()), NONE);
     }
 
     #[test]

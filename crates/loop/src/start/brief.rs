@@ -8,6 +8,7 @@ const TEMPLATE: &str = include_str!("builder-brief.md");
 const REVIEWER_TEMPLATE: &str = include_str!("reviewer-brief.md");
 const QA_TEMPLATE: &str = include_str!("qa-brief.md");
 const FIX_TEMPLATE: &str = include_str!("fix-brief.md");
+const RETRO_TEMPLATE: &str = include_str!("retro-brief.md");
 
 /// What QA is told when the project has no `ostinato/qa.md`.
 pub const NO_QA_NOTES: &str =
@@ -109,7 +110,7 @@ pub struct FixInput<'a> {
 
 /// `text` cut to at most `cap` bytes, at a line end where it has one, else
 /// at a character's end, and whether it was cut.
-fn capped_text(text: &str, cap: usize) -> (&str, bool) {
+pub(crate) fn capped_text(text: &str, cap: usize) -> (&str, bool) {
     let (kept, was_cut) = capped_diff(text, cap);
     if !kept.is_empty() || !was_cut {
         return (kept, was_cut);
@@ -209,8 +210,77 @@ pub fn fix_brief(input: &FixInput<'_>) -> String {
     let branch = branch_for(input.issue);
     let checks = fenced(input.checks);
     let diff = fenced(input.diff);
-    let findings: Vec<String> = input
-        .findings
+    let findings = findings_text(input.findings);
+    let cut = cut_text(input.cut_from);
+    fill(
+        FIX_TEMPLATE,
+        &[
+            ("issue", issue.as_str()),
+            ("round", round.as_str()),
+            ("plan", input.plan),
+            ("findings", findings.as_str()),
+            ("diff", diff.as_str()),
+            ("cut", cut.as_str()),
+            ("checks", checks.as_str()),
+            ("brief", input.project_brief),
+            ("branch", branch.as_str()),
+            ("handover", HANDOVER_FILE),
+        ],
+    )
+}
+
+/// What the retro's brief is filled with: the plan, every round's
+/// findings, the change, and how the attempt ended in osti's words.
+#[derive(Debug, Clone, Copy)]
+pub struct RetroInput<'a> {
+    pub issue: u64,
+    pub plan: &'a str,
+    pub findings: &'a [Finding<'a>],
+    pub diff: &'a str,
+    pub cut_from: Option<&'a str>,
+    pub end: &'a str,
+}
+
+/// The filled retro's brief, its findings rendered as the fix brief's are.
+#[must_use]
+pub fn retro_brief(input: &RetroInput<'_>) -> String {
+    let issue = input.issue.to_string();
+    let findings = if input.findings.is_empty() {
+        "No checker found anything.".to_owned()
+    } else {
+        findings_text(input.findings)
+    };
+    let diff = fenced(input.diff);
+    let cut = cut_text(input.cut_from);
+    let product = format!(".ostinato/{}", crate::retro::PRODUCT_FILE);
+    let lessons = format!(".ostinato/{}", crate::retro::LOOP_FILE);
+    fill(
+        RETRO_TEMPLATE,
+        &[
+            ("issue", issue.as_str()),
+            ("end", input.end),
+            ("plan", input.plan),
+            ("findings", findings.as_str()),
+            ("diff", diff.as_str()),
+            ("cut", cut.as_str()),
+            ("product", product.as_str()),
+            ("loop", lessons.as_str()),
+        ],
+    )
+}
+
+fn cut_text(cut_from: Option<&str>) -> String {
+    cut_from.map_or_else(String::new, |base| {
+        format!(
+            "The diff above is cut short, at the end of a line. Read the whole of it with \
+             `git diff {base}..HEAD`.\n\n"
+        )
+    })
+}
+
+/// Each finding fenced under its check round and checker, cut at [`FINDINGS_CAP`].
+fn findings_text(findings: &[Finding<'_>]) -> String {
+    let findings: Vec<String> = findings
         .iter()
         .map(|found| {
             let (text, was_cut) = capped_text(found.text, FINDINGS_CAP);
@@ -227,28 +297,7 @@ pub fn fix_brief(input: &FixInput<'_>) -> String {
             )
         })
         .collect();
-    let findings = findings.join("\n\n");
-    let cut = input.cut_from.map_or_else(String::new, |base| {
-        format!(
-            "The diff above is cut short, at the end of a line. Read the whole of it with \
-             `git diff {base}..HEAD`.\n\n"
-        )
-    });
-    fill(
-        FIX_TEMPLATE,
-        &[
-            ("issue", issue.as_str()),
-            ("round", round.as_str()),
-            ("plan", input.plan),
-            ("findings", findings.as_str()),
-            ("diff", diff.as_str()),
-            ("cut", cut.as_str()),
-            ("checks", checks.as_str()),
-            ("brief", input.project_brief),
-            ("branch", branch.as_str()),
-            ("handover", HANDOVER_FILE),
-        ],
-    )
+    findings.join("\n\n")
 }
 
 /// `template` with each `{{key}}` replaced by its value, once, so

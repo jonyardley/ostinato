@@ -111,9 +111,23 @@ fn plain(meta: &Metadata, path: &Path) -> Result<(), HandoverError> {
 /// symbolic link, when it is not a plain file with one link, when it is
 /// over [`HANDOVER_LIMIT`] or not UTF-8, or when it cannot be read.
 pub fn read_handover(worktree: &Path) -> Result<String, HandoverError> {
-    let missing = || HandoverError::Missing(worktree.join(FOLDER).join(NAME));
+    read_named(worktree, NAME)
+}
+
+/// The retro's file `name` in `worktree`'s `.ostinato` folder, read with
+/// the hand-over note's checks.
+///
+/// # Errors
+///
+/// As [`read_handover`].
+pub fn read_retro(worktree: &Path, name: &str) -> Result<String, HandoverError> {
+    read_named(worktree, name)
+}
+
+fn read_named(worktree: &Path, name: &str) -> Result<String, HandoverError> {
+    let missing = || HandoverError::Missing(worktree.join(FOLDER).join(name));
     let (folder, folder_meta) = folder(worktree)?.ok_or_else(missing)?;
-    let path = folder.join(NAME);
+    let path = folder.join(name);
     let looked = match std::fs::symlink_metadata(&path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Err(missing()),
         Err(err) => return Err(io(&path)(err)),
@@ -152,10 +166,23 @@ pub fn read_handover(worktree: &Path) -> Result<String, HandoverError> {
 /// A [`HandoverError`] when `.ostinato` is a symbolic link or not a folder,
 /// when the note is a folder, or when it cannot be removed.
 pub fn clear_handover(worktree: &Path) -> Result<(), HandoverError> {
+    clear_named(worktree, NAME)
+}
+
+/// Removes the retro's file `name` as [`clear_handover`] removes a note.
+///
+/// # Errors
+///
+/// As [`clear_handover`].
+pub fn clear_retro(worktree: &Path, name: &str) -> Result<(), HandoverError> {
+    clear_named(worktree, name)
+}
+
+fn clear_named(worktree: &Path, name: &str) -> Result<(), HandoverError> {
     let Some((folder, folder_meta)) = folder(worktree)? else {
         return Ok(());
     };
-    let path = folder.join(NAME);
+    let path = folder.join(name);
     match std::fs::symlink_metadata(&path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(io(&path)(err)),

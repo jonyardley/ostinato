@@ -16,11 +16,11 @@ use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ostinato_github::{
-    AgentGh, Branches, IssueRef, Pinned, add_label_with, close_with, comment_with, commit_checks,
-    create_draft_pr, pr_commits_with, pr_head_with, remove_label_with,
+    AgentGh, Branches, IssueRef, Pinned, Runner, add_label_with, close_with, comment_with,
+    commit_checks, create_draft_pr, pr_commits_with, pr_head_with, remove_label_with,
 };
 use ostinato_loop::finish::{
-    CiResult, Clock, Commit, POLL_ERRORS_TOLERATED, agent_gh, closing_commits, draft_body,
+    CiResult, Clock, Commit, POLL_ERRORS_TOLERATED, agent_gh, closing_commits, draft_body_with,
     draft_event, draft_title, wait_for_ci,
 };
 use ostinato_loop::interrupt::Interrupt;
@@ -33,13 +33,17 @@ use ostinato_loop::park::{ParkCode, no_commit_question, no_commit_record};
 use ostinato_loop::price::price_sessions;
 use ostinato_loop::ready::{self, Rules, Tell};
 use ostinato_loop::reap::{self, REAP_QUERY};
+use ostinato_loop::retro::{
+    Cleaned, LESSONS_REPO, LOOP_FILE, PRODUCT_FILE, cleaned, lessons_lead, lessons_title,
+};
 use ostinato_loop::session::{self, ClaudeDirs, Listing, SessionError, SessionId};
 use ostinato_loop::spend::spend_gate;
 use ostinato_loop::start::{
-    AgentEnv, BriefInput, DIFF_CAP, Finding, FixInput, HANDOVER_FILE, NO_RUN, QaInput,
-    ReviewerInput, SandboxValue, SessionCommand, Worktree, WorktreeError, agent_env, branch_for,
-    builder_brief, builder_command, capped_diff, clear_handover, fix_brief, missing_lines,
-    qa_brief, read_handover, reviewer_brief, run_part, sandbox_value, unfinished_question,
+    AgentEnv, BriefInput, DIFF_CAP, Finding, FixInput, HANDOVER_FILE, HandoverError, NO_RUN,
+    QaInput, RetroInput, ReviewerInput, SandboxValue, SessionCommand, Worktree, WorktreeError,
+    agent_env, branch_for, builder_brief, builder_command, capped_diff, clear_handover,
+    clear_retro, fix_brief, missing_lines, qa_brief, read_handover, read_retro, retro_brief,
+    reviewer_brief, run_part, sandbox_value, unfinished_question,
 };
 use ostinato_loop::trust::{Act, IssueFacts, Labelled};
 use ostinato_loop::verdict::{
@@ -487,6 +491,7 @@ fn builder(
         note: &note,
         sessions: &spent.sessions,
         priced: &spent.priced,
+        retro: None,
     };
     hand_over(park_in, &built, watch, checking, cut.as_deref())
 }
@@ -525,6 +530,9 @@ fn hand_over(
             break;
         };
         if round > FIX_ROUNDS {
+            found.push((round, checker, text.clone()));
+            let end = "parked: findings remained after two fix rounds";
+            park_in.retro((&found, end), watch, checking, cut, &mut spent)?;
             let parked = findings_question(checker, &text);
             let why = format!(
                 "{} still found something after two fix rounds",
@@ -545,10 +553,13 @@ fn hand_over(
         found.push((round, checker, text));
         note = park_in.fix(round, &found, watch, checking, cut, &mut spent)?;
     }
+    let end = format!("passed after {} fix rounds", found.len());
+    let retro = park_in.retro((&found, &end), watch, checking, cut, &mut spent)?;
     let checked = Built {
         note: &note,
         sessions: &spent.sessions,
         priced: &spent.priced,
+        retro: retro.as_deref(),
         ..*built
     };
     park_in.draft(&checked, interrupt)
@@ -702,6 +713,29 @@ fn changed_at(dir: &Path, head: &str) -> Option<Changed> {
         return Some(Changed::Uncommitted);
     }
     stray_claude_files(dir).then_some(Changed::ClaudeFiles)
+}
+
+/// Moves the worktree's branch back to `head` from where it is now, so a
+/// racing writer makes it fail, then resets the index and working tree to
+/// `head`; fails unless the worktree is then exactly `head` again.
+fn put_back(worktree: &Worktree, head: &str) -> Result<(), String> {
+    let dir = &worktree.path;
+    let branch = format!("refs/heads/{}", worktree.branch);
+    let moved = checked(
+        git_untrusted(dir, &["rev-parse", "--verify", "--quiet", &branch]),
+        "git rev-parse",
+    )?;
+    checked(
+        git_untrusted(dir, &["update-ref", &branch, head, &moved]),
+        "git update-ref",
+    )?;
+    let settings = plain_settings(dir).ok_or("could not read the worktree's filters")?;
+    let reset = plain(dir, &["read-tree", "--reset", "-u", head], &settings).output();
+    checked(reset, "git read-tree")?;
+    match changed(worktree, head) {
+        Some(left) => Err(format!("afterwards it still {}", left.what())),
+        None => Ok(()),
+    }
 }
 
 fn sha_of(dir: &Path, name: &str) -> Result<String, String> {
@@ -966,19 +1000,7 @@ impl ParkIn<'_> {
     /// limit on its own.
     fn at_a_limit(&self, round: u32, watch: Watch<'_>, spent: &Spent) -> Option<String> {
         let (sessions, priced) = (&spent.sessions, &spent.priced);
-        let limits = watch.limits;
-        let read = read_spend(&self.log.path, now(), SPEND_WINDOW_HOURS);
-        let this: f64 = priced.values().sum();
-        let past = match spend_gate(&read, limits.spend_24h_usd) {
-            Ok(usd) if usd + this < limits.spend_24h_usd => return None,
-            Ok(usd) => format!(
-                "the spend of ${:.4} in the last {SPEND_WINDOW_HOURS} hours, this attempt \
-                 included, is at or past the ${} limit",
-                usd + this,
-                limits.spend_24h_usd
-            ),
-            Err(why) => why.to_string(),
-        };
+        let past = self.spend_reached(watch, spent)?;
         let asked = format!(
             "The loop reached its spend limit before fix round {round}, so osti started no \
              fix session, opened no draft and stopped the run. Should the loop try again once \
@@ -992,6 +1014,198 @@ impl ParkIn<'_> {
             self.log.end.set(Some(End::SpendCapped));
         }
         Some(said)
+    }
+
+    /// Why the spend in the record's window plus this attempt's sessions
+    /// reached the spend limit; `None` when it has not.
+    fn spend_reached(&self, watch: Watch<'_>, spent: &Spent) -> Option<String> {
+        let limits = watch.limits;
+        let read = read_spend(&self.log.path, now(), SPEND_WINDOW_HOURS);
+        let this: f64 = spent.priced.values().sum();
+        match spend_gate(&read, limits.spend_24h_usd) {
+            Ok(usd) if usd + this < limits.spend_24h_usd => None,
+            Ok(usd) => Some(format!(
+                "the spend of ${:.4} in the last {SPEND_WINDOW_HOURS} hours, this attempt \
+                 included, is at or past the ${} limit",
+                usd + this,
+                limits.spend_24h_usd
+            )),
+            Err(why) => Some(why.to_string()),
+        }
+    }
+
+    /// Runs the retro in the builder's worktree once the checks are done,
+    /// given the plan, every finding in `found`, the change past `cut` and
+    /// `end`, files its loop lessons and returns its product lessons for
+    /// the draft. Anything short of a clean retro is said and skipped,
+    /// never parked; a retro that changes the work is ignored and the
+    /// branch put back at the commit the checkers passed.
+    fn retro(
+        &self,
+        (found, end): (&[(u32, Checker, String)], &str),
+        watch: Watch<'_>,
+        checking: &Checking<'_>,
+        cut: Option<&str>,
+        spent: &mut Spent,
+    ) -> Result<Option<String>, String> {
+        let (log, worktree, issue) = (self.log, self.worktree, self.log.issue);
+        let skip = |why: &str| {
+            eprintln!("osti loop: skipped the retro for #{issue}: {why}");
+            Ok(None)
+        };
+        if let Some(why) = self.spend_reached(watch, spent) {
+            return skip(&why);
+        }
+        let branch = format!("refs/heads/{}", worktree.branch);
+        let (Some(base), Ok(head)) = (cut, sha_of(&worktree.path, &branch)) else {
+            return skip("could not read the builder's first or last commit");
+        };
+        if head == base {
+            return skip("the branch has no commit to look back on");
+        }
+        let diff = match diff_of(&worktree.path, base, &head) {
+            Ok(diff) => diff,
+            Err(why) => return skip(&why),
+        };
+        let (diff, was_cut) = capped_diff(&diff, diff_cap());
+        let findings: Vec<Finding<'_>> = found
+            .iter()
+            .map(|(round, checker, text)| Finding {
+                round: *round,
+                checker: *checker,
+                text,
+            })
+            .collect();
+        let brief = retro_brief(&RetroInput {
+            issue,
+            plan: checking.plan,
+            findings: &findings,
+            diff,
+            cut_from: was_cut.then_some(base),
+            end,
+        });
+        for name in [PRODUCT_FILE, LOOP_FILE] {
+            if let Err(err) = clear_retro(&worktree.path, name) {
+                return skip(&err.to_string());
+            }
+        }
+        let command = builder_command(checking.sandbox, &brief, &worktree.path, &log.run);
+        let watch = Watch {
+            note: false,
+            ..watch
+        };
+        let ran = self.launch(&command, watch, "retro", spent)?;
+        let (sessions, priced) = (&spent.sessions, &spent.priced);
+        if let Watched::Interrupted = ran.watched {
+            let why = format!("osti loop was stopped while #{issue}'s retro ran");
+            return Err(log.ended(Outcome::Cancelled, sessions, priced, why));
+        }
+        if !ran.stopped.is_empty() {
+            let why = format!(
+                "#{issue}'s retro ended, but osti opened no draft{}",
+                ran.stopped
+            );
+            return Err(log.ended(Outcome::Failed, sessions, priced, why));
+        }
+        let parked = if let Watched::Park(code, _) = ran.watched {
+            Some(code)
+        } else {
+            log.stage("retro", &ran.own);
+            None
+        };
+        if let Some(change) = changed(worktree, &head) {
+            eprintln!(
+                "osti loop: ignored the retro for #{issue}: it {}",
+                change.what()
+            );
+            if let Err(err) = put_back(worktree, &head) {
+                let why = format!(
+                    "the retro changed the work and osti could not put it back at {head}: {err}"
+                );
+                let code = ParkCode::NoDraft;
+                return Err(self.park(code, Opened::Not, None, Some(&why), sessions, priced));
+            }
+            return Ok(None);
+        }
+        if let Some(code) = parked {
+            eprintln!(
+                "osti loop: ignored the retro for #{issue}: its watch stopped it with {}",
+                code.as_str()
+            );
+            return Ok(None);
+        }
+        Ok(self.post_lessons())
+    }
+
+    /// Files the retro's loop lessons and returns its product lessons for
+    /// the draft, posting nothing when either file looks like it holds a
+    /// secret.
+    fn post_lessons(&self) -> Option<String> {
+        let issue = self.log.issue;
+        let (product, lessons) = (self.lessons(PRODUCT_FILE), self.lessons(LOOP_FILE));
+        let text = |file: Cleaned| match file {
+            Cleaned::Text(text) => Some(text),
+            Cleaned::Empty | Cleaned::Secret => None,
+        };
+        if product == Cleaned::Secret || lessons == Cleaned::Secret {
+            eprintln!(
+                "osti loop: the retro's files for #{issue} look like they hold a secret, so osti \
+                 posts nothing from either"
+            );
+            return None;
+        }
+        if let Some(text) = text(lessons) {
+            self.file_lessons(&text);
+        }
+        text(product).map(|text| {
+            format!(
+                "## Retro\n\nThe retro's product lessons, with links and mentions turned \
+                 off:\n\n{text}"
+            )
+        })
+    }
+
+    /// The retro's file `name`, cleaned; empty, said on standard error
+    /// where it matters, when it is missing or unreadable.
+    fn lessons(&self, name: &str) -> Cleaned {
+        let issue = self.log.issue;
+        match read_retro(&self.worktree.path, name) {
+            Ok(raw) => cleaned(&raw),
+            Err(HandoverError::Missing(_)) => Cleaned::Empty,
+            Err(err) => {
+                eprintln!("osti loop: ignored the retro's {name} for #{issue}: {err}");
+                Cleaned::Empty
+            }
+        }
+    }
+
+    /// Files the cleaned loop lessons `text` as one issue in Ostinato, as
+    /// the agent; a failure is only said.
+    fn file_lessons(&self, text: &str) {
+        let (project, issue) = (&self.settings.project, self.log.issue);
+        let body = format!("{}\n\n{text}", lessons_lead(project, issue));
+        let title = format!("--title={}", lessons_title(project, issue));
+        let args = [
+            "issue",
+            "create",
+            "--repo",
+            LESSONS_REPO,
+            &title,
+            "--body-file",
+            "-",
+        ];
+        let failed = match self.agent() {
+            Err(err) => Some(format!("could not act as the agent: {err}")),
+            Ok(agent) => match agent.run(&args, &body) {
+                Ok(ran) => ran.failure.map(|status| {
+                    format!("gh issue create failed ({status}): {}", ran.stderr.trim())
+                }),
+                Err(err) => Some(format!("could not run gh issue create: {err}")),
+            },
+        };
+        if let Some(why) = failed {
+            eprintln!("osti loop: could not file the loop lessons for #{issue}: {why}");
+        }
     }
 
     /// Runs the reviewer, then QA, on the builder's last commit past `cut`,
@@ -1454,7 +1668,12 @@ fn plain_settings(dir: &Path) -> Option<Vec<(String, &'static str)>> {
         .filter_map(|key| Some(key.strip_prefix("filter.")?.rsplit_once('.')?.0.to_owned()))
         .collect();
     for name in names {
-        for (key, value) in [("clean", ""), ("process", ""), ("required", "false")] {
+        for (key, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
             settings.push((format!("filter.{name}.{key}"), value));
         }
     }
@@ -1590,6 +1809,8 @@ struct Built<'a> {
     note: &'a str,
     sessions: &'a [String],
     priced: &'a BTreeMap<String, f64>,
+    /// The retro's product lessons, cleaned, for the draft's description.
+    retro: Option<&'a str>,
 }
 
 /// Where the draft stands when an attempt ends: not tried, not tried
@@ -1695,7 +1916,7 @@ impl ParkIn<'_> {
             return park(Opened::Not, ParkCode::NoDraft, NOT_OPENED, why);
         }
         let title = draft_title(log.issue, built.title);
-        let body = draft_body(built.note);
+        let body = draft_body_with(built.note, built.retro.unwrap_or_default());
         let draft = match create_draft_pr(&agent, &settings.project, branches, &title, &body) {
             Ok(draft) => draft,
             Err(err) => {
