@@ -79,6 +79,24 @@ const SESSION: &str = "0a1b2c3d-0000-4000-8000-000000000002";
 /// issue-8 and issue-9.
 const REVIEWER: &str = "1b2c3d4e-0000-4000-8000-000000000003";
 const QA: &str = "2c3d4e5f-0000-4000-8000-000000000004";
+/// Each fix round's builder, then the reviewer and QA in the second and
+/// third check rounds, each listed beside the first round's.
+const FIX: [&str; 2] = [
+    "0a1b2c4e-0000-4000-8000-000000000017",
+    "0a1b2c5e-0000-4000-8000-000000000018",
+];
+const REVIEWERS: [&str; 3] = [
+    REVIEWER,
+    "1b2c3d5e-0000-4000-8000-000000000013",
+    "1b2c3d6e-0000-4000-8000-000000000014",
+];
+const QAS: [&str; 3] = [
+    QA,
+    "2c3d4e6f-0000-4000-8000-000000000015",
+    "2c3d4e7f-0000-4000-8000-000000000016",
+];
+const FIXED: &str =
+    "printf 'Mended it.\\nChecks: test result: ok\\nLessons: none\\n' > .ostinato/handover.md";
 const COMMIT: &str = "git -c user.name=Builder -c user.email=builder@example.com \
                       -c commit.gpgsign=false -c core.hooksPath=/dev/null commit --quiet --allow-empty";
 const TOKEN: &str = "agent-token";
@@ -114,6 +132,7 @@ struct Fakes {
     start: String,
     reviewer: String,
     qa: String,
+    fix: String,
     agents: &'static [&'static str],
     security: &'static str,
     required: &'static str,
@@ -140,6 +159,7 @@ impl Default for Fakes {
             start: format!("{NOTE}\n{COMMIT} -m 'Add the thing'\n{STARTED}"),
             reviewer: String::new(),
             qa: String::new(),
+            fix: format!("{FIXED}\n{COMMIT} -m 'Fix the findings'"),
             agents: &["issue-7", "issue-8"],
             security: "echo agent-token",
             required: REQUIRED,
@@ -354,20 +374,27 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
         &dir.join("bin/claude.sh"),
         &format!(
             "case \"$1\" in\n\
-             --bg) for a; do last=$a; done\ncase \"$last\" in\n\
+             --bg) i=0; for a; do i=$((i+1)); [ $i -lt $# ] && printf '%s\\n' \"$a\" >> '{d}/args'; last=$a; done\n\
+             round() {{ c=\"{d}/$1-count-${{PWD##*/}}\"; n=$(( $(cat \"$c\" 2>/dev/null || echo 0) + 1 )); echo $n > \"$c\"; \
+             printf '%s' \"$last\" > \"{d}/$1-brief-$n\"; printf '%s' \"$last\" > \"{d}/$1-brief\"; \
+             id=$(echo $2 | cut -d' ' -f$n); }}\n\
+             case \"$last\" in\n\
              'You are the reviewer'*) echo 'claude --bg reviewer' >> '{d}/calls'\n\
-             printf '%s' \"$last\" > '{d}/reviewer-brief'\n{}\n\
-             echo 'backgrounded · 1b2c3d4e · reviewer';;\n\
+             round reviewer '1b2c3d4e 1b2c3d5e 1b2c3d6e'\n{}\n\
+             echo \"backgrounded · $id · reviewer\";;\n\
              'You are QA'*) echo 'claude --bg qa' >> '{d}/calls'\n\
-             printf '%s' \"$last\" > '{d}/qa-brief'\n{}\n\
-             echo 'backgrounded · 2c3d4e5f · qa';;\n\
+             round qa '2c3d4e5f 2c3d4e6f 2c3d4e7f'\n{}\n\
+             echo \"backgrounded · $id · qa\";;\n\
+             'You are the builder for issue #'*', in fix round'*) echo 'claude --bg fix' >> '{d}/calls'\n\
+             round fix '0a1b2c4e 0a1b2c5e'\n{}\n\
+             echo \"backgrounded · $id · issue-7\";;\n\
              *) echo 'claude --bg' >> '{d}/calls'; env > '{d}/claude-env'\n{}\n;;\nesac;;\n\
              agents) echo \"claude $*\" >> '{d}/calls'\n\
              n=$(( $(cat '{d}/agents-count' 2>/dev/null || echo 0) + 1 )); echo $n > '{d}/agents-count'\n\
              f='{d}'/agents-$n.json; [ -f \"$f\" ] || f='{d}/agents-last.json'; cat \"$f\";;\n\
              stop) echo \"claude $*\" >> '{d}/calls'; echo \"stopped $2\";;\n\
              *) exit 9;;\nesac",
-            fakes.reviewer, fakes.qa, fakes.start
+            fakes.reviewer, fakes.qa, fakes.fix, fakes.start
         ),
     )?;
     script(
@@ -421,6 +448,18 @@ fn agents(dir: &Path, names: &[&str]) -> TestResult {
         entry.insert("sessionId".into(), SESSION.into());
         let mut list = vec![entry];
         list.extend(checkers.iter().cloned());
+        let later = REVIEWERS
+            .iter()
+            .skip(1)
+            .map(|id| (*id, copy("-check-review")))
+            .chain(QAS.iter().skip(1).map(|id| (*id, copy("-check-qa"))))
+            .chain(FIX.iter().map(|id| (*id, worktree.clone())));
+        for (id, cwd) in later {
+            let mut entry = listed("issue-8", &cwd)?;
+            entry.insert("id".into(), id.get(..8).unwrap_or(id).into());
+            entry.insert("sessionId".into(), id.into());
+            list.push(entry);
+        }
         let list = serde_json::to_string(&list)?;
         std::fs::write(dir.join(format!("agents-{}.json", n + 1)), &list)?;
         std::fs::write(dir.join("agents-last.json"), &list)?;
@@ -546,7 +585,7 @@ fn project_dir(world: &World) -> PathBuf {
 
 /// Claude Code's folder for a checker's session, run in its fresh checkout.
 fn checker_dir(world: &World, session: &str) -> PathBuf {
-    let copy = if session == QA {
+    let copy = if QAS.contains(&session) {
         world.qa_copy()
     } else {
         world.review_copy()
@@ -565,7 +604,7 @@ fn sessions_in(world: &World, cwd: &Path) -> PathBuf {
 
 /// Writes `session`'s transcript, one priced message ending with `text`.
 fn said_by(world: &World, session: &str, text: &str) -> TestResult {
-    let project = if [REVIEWER, QA].contains(&session) {
+    let project = if REVIEWERS.contains(&session) || QAS.contains(&session) {
         checker_dir(world, session)
     } else {
         project_dir(world)
@@ -786,7 +825,11 @@ fn costed(world: &World) -> Result<Vec<String>, Box<dyn Error>> {
             .and_then(serde_json::Value::as_object)
             .ok_or(format!("no session_costs: {json}"))?;
         let mut ids: Vec<String> = costs.keys().cloned().collect();
-        ids.sort_by_key(|id| [SESSION, REVIEWER, QA].iter().position(|known| known == id));
+        ids.sort_by_key(|id| {
+            [SESSION, REVIEWER, QA, FIX[0], REVIEWERS[1], QAS[1], FIX[1]]
+                .iter()
+                .position(|known| known == id)
+        });
         return Ok(ids);
     }
     Err("no attempt_ended line".into())
@@ -3193,20 +3236,285 @@ fn qa_changed() -> Vec<String> {
     lines
 }
 
+// Fix rounds
+
+/// Attempt 1's lines: a stage line for each `(stage, session)` in turn,
+/// then `events` for every one of those sessions, then the run's end.
+fn rounds_then(staged: &[(&str, &str)], events: &[&str]) -> Vec<String> {
+    let all: Vec<&str> = staged.iter().map(|(_, session)| *session).collect();
+    let all = all.join(",");
+    let mut lines = vec!["run_started".to_owned(), "picked attempt=1".to_owned()];
+    lines.extend(
+        staged
+            .iter()
+            .map(|(stage, id)| format!("stage stage={stage} attempt=1 sessions=[{id}]")),
+    );
+    lines.extend(
+        events
+            .iter()
+            .map(|event| format!("{event} sessions=[{all}]")),
+    );
+    lines.push("run_ended attempts=1".to_owned());
+    lines
+}
+
+const PARKED: [&str; 2] = [
+    "parked attempt=1 reason=failed_rounds",
+    "attempt_ended attempt=1 outcome=parked",
+];
+const DRAFTED: [&str; 2] = ["draft attempt=1", "attempt_ended attempt=1 outcome=draft"];
+
+/// How many times `call` is in the run's calls.
+fn count(run: &Run, call: &str) -> usize {
+    run.calls.lines().filter(|line| *line == call).count()
+}
+
 #[test]
-fn loop_issue_parks_the_reviewer_s_findings_before_qa() -> TestResult {
-    let said = [(REVIEWER, "src/a.rs:3 drops the error")];
+fn loop_issue_fixes_the_reviewer_s_findings_in_a_fresh_session_then_drafts() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\necho DIFF-MARK > a.txt\ngit add a.txt\n{COMMIT} -m 'Add the thing'\n{STARTED}"
+        ),
+        ..Fakes::default()
+    };
+    let said = [
+        (REVIEWER, "src/a.rs:3 drops the error"),
+        (REVIEWERS[1], "No findings."),
+        (FIX[0], "Fixed."),
+    ];
+    let (world, run) = checked_run("fix-reviewer", &fakes, &said)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let staged = [
+        ("built", SESSION),
+        ("reviewed", REVIEWER),
+        ("fixed", FIX[0]),
+        ("reviewed", REVIEWERS[1]),
+        ("qa", QA),
+    ];
+    assert_eq!(world.lines()?, rounds_then(&staged, &DRAFTED));
+    assert_eq!(
+        costed(&world)?,
+        [SESSION, REVIEWER, QA, FIX[0], REVIEWERS[1]]
+    );
+    let body = std::fs::read_to_string(world.dir.join("pr-body"))?;
+    assert!(
+        body.contains("Mended it.") && !body.contains("Built it."),
+        "{body}"
+    );
+    let brief = std::fs::read_to_string(world.dir.join("fix-brief-1"))?;
+    assert!(brief.starts_with("You are the builder for issue #7, in fix round 1 of 2."));
+    for part in [
+        "PLAN-TEXT-NEVER-PRINTED",
+        "### Check round 1: the reviewer\n\n```\nsrc/a.rs:3 drops the error\n```",
+        "+DIFF-MARK",
+        "just pre-review",
+    ] {
+        assert!(brief.contains(part), "{part:?} missing from:\n{brief}");
+    }
+    assert_eq!(count(&run, "claude --bg qa"), 1, "{}", run.calls);
+    copy_gone(&world)
+}
+
+#[test]
+fn loop_issue_fixes_a_qa_fail_line_then_drafts() -> TestResult {
+    let said = [
+        (QA, "Pass: the notes show.\nFail: the list does not sort."),
+        (REVIEWERS[1], "No findings."),
+        (QAS[1], "Pass: the list sorts."),
+        (FIX[0], "Fixed."),
+    ];
+    let (world, run) = checked_run("fix-qa", &Fakes::default(), &said)?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let staged = [
+        ("built", SESSION),
+        ("reviewed", REVIEWER),
+        ("qa", QA),
+        ("fixed", FIX[0]),
+        ("reviewed", REVIEWERS[1]),
+        ("qa", QAS[1]),
+    ];
+    assert_eq!(world.lines()?, rounds_then(&staged, &DRAFTED));
+    let brief = std::fs::read_to_string(world.dir.join("fix-brief-1"))?;
+    assert!(
+        brief.contains("### Check round 1: QA\n\n```\nPass: the notes show.\nFail: the list"),
+        "{brief}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_the_reviewer_s_findings_after_two_fix_rounds() -> TestResult {
+    let found = "src/a.rs:3 drops the error";
+    let said = [
+        (REVIEWER, found),
+        (REVIEWERS[1], found),
+        (REVIEWERS[2], found),
+        (FIX[0], "Fixed."),
+        (FIX[1], "Fixed."),
+    ];
     let (world, run) = checked_run("reviewer-found", &Fakes::default(), &said)?;
     assert!(!run.calls.contains("claude --bg qa"), "{}", run.calls);
+    let staged = [
+        ("built", SESSION),
+        ("reviewed", REVIEWER),
+        ("fixed", FIX[0]),
+        ("reviewed", REVIEWERS[1]),
+        ("fixed", FIX[1]),
+        ("reviewed", REVIEWERS[2]),
+    ];
     parked_with(
         &world,
         &run,
-        "The reviewer found problems, and the loop has no fix round yet, so osti opened no \
-         draft. The run record on the machine that ran it says what the reviewer said.",
-        &reviewer_parked("failed_rounds", true),
+        "The reviewer found problems after two fix rounds, so osti opened no draft. The run \
+         record on the machine that ran it says what the reviewer said.",
+        &rounds_then(&staged, &PARKED),
     )?;
-    kept_out(&world, "src/a.rs:3 drops the error")?;
-    assert_eq!(costed(&world)?, [SESSION, REVIEWER]);
+    kept_out(&world, found)?;
+    assert_eq!(count(&run, "claude --bg fix"), 2, "{}", run.calls);
+    let comments = run.calls.matches("gh issue comment").count();
+    assert_eq!(comments, 1, "{}", run.calls);
+    let brief = std::fs::read_to_string(world.dir.join("fix-brief-2"))?;
+    assert!(brief.starts_with("You are the builder for issue #7, in fix round 2 of 2."));
+    for round in [
+        "### Check round 1: the reviewer",
+        "### Check round 2: the reviewer",
+    ] {
+        assert!(brief.contains(round), "{round:?} missing from:\n{brief}");
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_qa_fail_line_after_two_fix_rounds() -> TestResult {
+    let failed = "Pass: the notes show.\nFail: the list does not sort.";
+    let said = [
+        (QA, failed),
+        (QAS[1], failed),
+        (QAS[2], failed),
+        (REVIEWERS[1], "No findings."),
+        (REVIEWERS[2], "No findings."),
+    ];
+    let (world, run) = checked_run("qa-failed", &Fakes::default(), &said)?;
+    let staged = [
+        ("built", SESSION),
+        ("reviewed", REVIEWER),
+        ("qa", QA),
+        ("fixed", FIX[0]),
+        ("reviewed", REVIEWERS[1]),
+        ("qa", QAS[1]),
+        ("fixed", FIX[1]),
+        ("reviewed", REVIEWERS[2]),
+        ("qa", QAS[2]),
+    ];
+    parked_with(
+        &world,
+        &run,
+        "QA failed a \"Done looks like\" line after two fix rounds, so osti opened no draft. \
+         The run record on the machine that ran it says what QA said.",
+        &rounds_then(&staged, &PARKED),
+    )?;
+    kept_out(&world, failed)
+}
+
+#[test]
+fn loop_issue_never_resumes_a_session_in_a_fix_round() -> TestResult {
+    let found = "src/a.rs:3 drops the error";
+    let said = [
+        (REVIEWER, found),
+        (REVIEWERS[1], found),
+        (REVIEWERS[2], found),
+    ];
+    let (world, run) = checked_run("fix-fresh", &Fakes::default(), &said)?;
+    assert_eq!(count(&run, "claude --bg fix"), 2, "{}", run.calls);
+    let args = std::fs::read_to_string(world.dir.join("args"))?;
+    assert_eq!(
+        args.lines().filter(|arg| *arg == "--bg").count(),
+        6,
+        "{args}"
+    );
+    for flag in ["--resume", "--continue", "-r", "-c", "--session-id"] {
+        assert!(!args.lines().any(|arg| arg == flag), "{flag} in:\n{args}");
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_fix_round_that_changes_a_claude_file() -> TestResult {
+    let fakes = Fakes {
+        fix: format!(
+            "mkdir -p .claude && echo x > .claude/notes.md && git add .claude\n\
+             {COMMIT} -m 'Fix the findings'\n{FIXED}"
+        ),
+        ..Fakes::default()
+    };
+    let said = [(REVIEWER, "src/a.rs:3 drops the error")];
+    let (world, run) = checked_run("fix-claude-file", &fakes, &said)?;
+    let staged = [
+        ("built", SESSION),
+        ("reviewed", REVIEWER),
+        ("fixed", FIX[0]),
+    ];
+    let events = [
+        "parked attempt=1 reason=needs_decision",
+        "attempt_ended attempt=1 outcome=parked",
+    ];
+    parked_with(
+        &world,
+        &run,
+        "The builder's commits change a CLAUDE.md file, a file under .claude",
+        &rounds_then(&staged, &events),
+    )?;
+    assert_eq!(count(&run, "claude --bg reviewer"), 1, "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_reads_no_stale_hand_over_note_after_a_fix_round() -> TestResult {
+    let fakes = Fakes {
+        fix: format!("{COMMIT} -m 'Fix the findings'"),
+        ..Fakes::default()
+    };
+    let said = [(REVIEWER, "src/a.rs:3 drops the error")];
+    let (world, run) = checked_run("fix-no-note", &fakes, &said)?;
+    let staged = [("built", SESSION), ("reviewed", REVIEWER)];
+    let all = format!("{SESSION},{REVIEWER},{}", FIX[0]);
+    let mut lines = rounds_then(&staged, &[]);
+    lines.pop();
+    lines.extend([
+        format!("parked attempt=1 reason=no_draft sessions=[{all}]"),
+        format!("attempt_ended attempt=1 outcome=parked sessions=[{all}]"),
+        "run_ended attempts=1".to_owned(),
+    ]);
+    parked_with(&world, &run, &ParkCode::NoDraft.question(None), &lines)?;
+    assert_eq!(count(&run, "claude --bg reviewer"), 1, "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_fix_round_that_commits_nothing() -> TestResult {
+    let fakes = Fakes {
+        fix: FIXED.to_owned(),
+        ..Fakes::default()
+    };
+    let said = [(REVIEWER, "src/a.rs:3 drops the error"), (FIX[0], "Fixed.")];
+    let (world, run) = checked_run("fix-no-commit", &fakes, &said)?;
+    let staged = [
+        ("built", SESSION),
+        ("reviewed", REVIEWER),
+        ("fixed", FIX[0]),
+    ];
+    let events = [
+        "parked attempt=1 reason=no_draft",
+        "attempt_ended attempt=1 outcome=parked",
+    ];
+    parked_with(
+        &world,
+        &run,
+        "The fix session made no new commit, so osti did not run the reviewer and QA again \
+         and opened no draft.",
+        &rounds_then(&staged, &events),
+    )?;
+    assert_eq!(count(&run, "claude --bg reviewer"), 1, "{}", run.calls);
     Ok(())
 }
 
@@ -3230,23 +3538,6 @@ fn kept_out(world: &World, said: &str) -> TestResult {
         "{question}"
     );
     Ok(())
-}
-
-#[test]
-fn loop_issue_parks_a_qa_fail_line() -> TestResult {
-    let said = [(QA, "Pass: the notes show.\nFail: the list does not sort.")];
-    let (world, run) = checked_run("qa-failed", &Fakes::default(), &said)?;
-    parked_with(
-        &world,
-        &run,
-        "QA failed a \"Done looks like\" line, and the loop has no fix round yet, so osti \
-         opened no draft. The run record on the machine that ran it says what QA said.",
-        &checked_park("failed_rounds"),
-    )?;
-    kept_out(
-        &world,
-        "Pass: the notes show.\nFail: the list does not sort.",
-    )
 }
 
 #[test]

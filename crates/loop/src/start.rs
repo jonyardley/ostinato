@@ -16,8 +16,8 @@ mod worktree;
 
 pub use agent::{AgentEnv, agent_env};
 pub use brief::{
-    BriefInput, DIFF_CAP, HANDOVER_FILE, NO_QA_NOTES, QaInput, ReviewerInput, builder_brief,
-    capped_diff, qa_brief, reviewer_brief,
+    BriefInput, DIFF_CAP, FINDINGS_CAP, Finding, FixInput, HANDOVER_FILE, NO_QA_NOTES, QaInput,
+    ReviewerInput, builder_brief, capped_diff, fix_brief, qa_brief, reviewer_brief,
 };
 pub use command::{SessionCommand, builder_command};
 pub use handover::{HANDOVER_LIMIT, HandoverError, clear_handover, read_handover};

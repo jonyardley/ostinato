@@ -68,7 +68,7 @@ under 800 added lines.
 | Done | 3c part 1. Briefs (#93) | The full builder brief, and the reviewer and QA briefs, compiled into osti, and the hand-over note's full fields. Folds in #70 (the old lane 9) | 650 | First real run |
 | 6 | 3b part 2. Pick (#65) | Pick the next ready issue and keep going, in crates/loop | 600 | 3b part 1 |
 | In review | 3c part 2. Reviewer and QA (#93) | Reviewer then QA as fresh sessions, a test per "Done looks like" line. Built 1 Dec 2026 as a draft pull request; findings park until the fix rounds | 650 | 3c part 1 |
-| 7 | 10. Fix rounds (#71) | Each round a fresh builder session, never a resume; two rounds, then park | 150 | 3c part 2 |
+| 7 | 10. Fix rounds (#71) | Each round a fresh builder session, never a resume; two rounds, then park. Split in two: part one, the reviewer's and QA's findings; part two, CI failures on the draft | 500 for part one | 3c part 2 |
 | 7 | 11. Retro (#72) | Its own session before the draft: product lessons in the same pull request, loop lessons as their own | 300 | 3c part 2 |
 | 8 | 5. The milestone run (#66) | A reviewed and QA'd draft with its retro, or a park, from one command; then tag v0.1.0 | Live check | 3b part 2, 3c part 2, 10, 11, 4 |
 | Done | Ostinato's own folder (#26) | This repo's `ostinato/` folder, CODEOWNERS, `osti project check --working-tree` in `just check`, the loop mode note | 150 | Nothing |
