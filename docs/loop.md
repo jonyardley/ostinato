@@ -40,7 +40,7 @@ The loop is Rust from the start; no shell loop is revived.
 | QA | An agent, in its own session | Runs the real thing and checks each "Done looks like" line. Checking a screen against its chosen mockup is deferred to #73, until the first screen issue |
 | Retro | An agent, in its own session after the reviewer and QA | Sorts the slice's lessons by kind (see Learning) |
 | Docs tidy | A weekly session | Prunes stale lessons |
-| Reporter | `osti report` | The weekly trends from the run records (#4) |
+| Reporter | `osti report`, planned | The weekly trends from the run records (#4) |
 
 The builder, reviewer, QA and retro prompts ship in osti, so a project
 writes no agents. An agent PM that drafts plans for the owner to approve is

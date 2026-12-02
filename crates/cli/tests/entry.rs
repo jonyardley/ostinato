@@ -60,7 +60,7 @@ fn guard_with_a_bad_flag_still_refuses() -> TestResult {
 
 #[test]
 fn other_errors_exit_1() -> TestResult {
-    let out = osti(&["report"], "", &[])?;
+    let out = osti(&["check", "--file", "no-such-dir/record.jsonl"], "", &[])?;
     assert_eq!(out.status.code(), Some(1));
     Ok(())
 }

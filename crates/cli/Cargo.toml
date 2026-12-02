@@ -16,7 +16,6 @@ ostinato-record.workspace = true
 ostinato-price.workspace = true
 ostinato-guard.workspace = true
 ostinato-github.workspace = true
-ostinato-report.workspace = true
 ostinato-project.workspace = true
 ostinato-loop.workspace = true
 clap.workspace = true
