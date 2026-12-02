@@ -90,7 +90,7 @@ The loop picked an item and starts an attempt at it.
 ### stage
 
 A session finished a stage of its work. Stage names are free text; the
-usual ones are `brief`, `built`, `reviewed` and `qa`, and a standing team
+usual ones are `brief`, `built`, `reviewed`, `qa` and `fixed`, and a standing team
 might add `criteria` or `retro`.
 
 | Field | Type | Holds |
@@ -177,7 +177,7 @@ use:
 | `no_draft` | a session's turn ended with no draft and no park note, or a builder ended with no hand-over note |
 | `no_process` | the item shows as being worked on, but no process is behind it |
 | `no_worktree` | the worktree for the attempt could not be made |
-| `failed_rounds` | a second review, QA or CI round failed |
+| `failed_rounds` | the reviewer, QA or CI still had findings after the second fix round |
 | `usage_limit` | a session hit the plan's usage limit, for a loop that parks the item there. Intrada's loop ends the run instead (see below). osti's loop does not yet watch for it |
 | `input_needed` | a session is waiting for input |
 | `sandbox_request` | a session is waiting on a request to go outside its sandbox |

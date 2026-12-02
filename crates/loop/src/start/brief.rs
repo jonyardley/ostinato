@@ -2,10 +2,12 @@
 //! what its role is given (docs/loop.md, What each role is given).
 
 use super::worktree::branch_for;
+use crate::verdict::Checker;
 
 const TEMPLATE: &str = include_str!("builder-brief.md");
 const REVIEWER_TEMPLATE: &str = include_str!("reviewer-brief.md");
 const QA_TEMPLATE: &str = include_str!("qa-brief.md");
+const FIX_TEMPLATE: &str = include_str!("fix-brief.md");
 
 /// What QA is told when the project has no `ostinato/qa.md`.
 pub const NO_QA_NOTES: &str =
@@ -73,6 +75,50 @@ pub fn capped_diff(diff: &str, cap: usize) -> (&str, bool) {
         .and_then(|head| head.iter().rposition(|byte| *byte == b'\n'))
         .map_or(0, |at| at + 1);
     (diff.get(..end).unwrap_or_default(), true)
+}
+
+/// The most of each finding the fix brief holds, in bytes.
+pub const FINDINGS_CAP: usize = 32 * 1024;
+
+/// One checker's findings in one check round, the first round being the
+/// builder's own attempt.
+#[derive(Debug, Clone, Copy)]
+pub struct Finding<'a> {
+    pub round: u32,
+    pub checker: Checker,
+    pub text: &'a str,
+}
+
+/// What a fix round's builder brief is filled with: the plan, every
+/// finding so far and the change as it stands, never an earlier chat.
+#[derive(Debug, Clone, Copy)]
+pub struct FixInput<'a> {
+    pub issue: u64,
+    /// Which fix round, from 1.
+    pub round: u32,
+    pub plan: &'a str,
+    pub project_brief: &'a str,
+    pub checks: &'a str,
+    pub findings: &'a [Finding<'a>],
+    /// The change from the commit the builder started on, capped as the
+    /// reviewer's is.
+    pub diff: &'a str,
+    /// The commit the diff starts from, when [`capped_diff`] cut it short.
+    pub cut_from: Option<&'a str>,
+}
+
+/// `text` cut to at most `cap` bytes, at a line end where it has one, else
+/// at a character's end, and whether it was cut.
+fn capped_text(text: &str, cap: usize) -> (&str, bool) {
+    let (kept, was_cut) = capped_diff(text, cap);
+    if !kept.is_empty() || !was_cut {
+        return (kept, was_cut);
+    }
+    let end = (0..=cap)
+        .rev()
+        .find(|at| text.is_char_boundary(*at))
+        .unwrap_or_default();
+    (text.get(..end).unwrap_or_default(), true)
 }
 
 /// What QA's brief is filled with. It has no place for the diff.
@@ -150,6 +196,57 @@ pub fn qa_brief(input: &QaInput<'_>) -> String {
             ("plan", input.plan),
             ("run", run.as_str()),
             ("qa", qa.as_str()),
+        ],
+    )
+}
+
+/// The filled fix round's builder brief, each finding fenced under its
+/// check round and checker and cut at [`FINDINGS_CAP`].
+#[must_use]
+pub fn fix_brief(input: &FixInput<'_>) -> String {
+    let issue = input.issue.to_string();
+    let round = input.round.to_string();
+    let branch = branch_for(input.issue);
+    let checks = fenced(input.checks);
+    let diff = fenced(input.diff);
+    let findings: Vec<String> = input
+        .findings
+        .iter()
+        .map(|found| {
+            let (text, was_cut) = capped_text(found.text, FINDINGS_CAP);
+            let cut = if was_cut {
+                format!("\n\nThis finding is cut short at {FINDINGS_CAP} bytes.")
+            } else {
+                String::new()
+            };
+            format!(
+                "### Check round {}: {}\n\n{}{cut}",
+                found.round,
+                found.checker.name(),
+                fenced(text)
+            )
+        })
+        .collect();
+    let findings = findings.join("\n\n");
+    let cut = input.cut_from.map_or_else(String::new, |base| {
+        format!(
+            "The diff above is cut short, at the end of a line. Read the whole of it with \
+             `git diff {base}..HEAD`.\n\n"
+        )
+    });
+    fill(
+        FIX_TEMPLATE,
+        &[
+            ("issue", issue.as_str()),
+            ("round", round.as_str()),
+            ("plan", input.plan),
+            ("findings", findings.as_str()),
+            ("diff", diff.as_str()),
+            ("cut", cut.as_str()),
+            ("checks", checks.as_str()),
+            ("brief", input.project_brief),
+            ("branch", branch.as_str()),
+            ("handover", HANDOVER_FILE),
         ],
     )
 }
@@ -384,6 +481,90 @@ mod tests {
             ..reviewer_input()
         });
         assert!(brief.contains("````\n+```rust\n````"), "{brief}");
+    }
+
+    fn fix_input<'a>(findings: &'a [Finding<'a>]) -> FixInput<'a> {
+        FixInput {
+            issue: 12,
+            round: 2,
+            plan: "PLAN-MARK",
+            project_brief: "BRIEF-MARK",
+            checks: "just pre-review",
+            findings,
+            diff: "+DIFF-MARK",
+            cut_from: None,
+        }
+    }
+
+    #[test]
+    fn the_fix_builder_gets_the_plan_every_finding_and_the_diff_once_each() {
+        let findings = [
+            Finding {
+                round: 1,
+                checker: Checker::Reviewer,
+                text: "FOUND-ONE",
+            },
+            Finding {
+                round: 2,
+                checker: Checker::Qa,
+                text: "Fail: FOUND-TWO",
+            },
+        ];
+        let brief = fix_brief(&fix_input(&findings));
+        assert!(brief.starts_with("You are the builder for issue #12, in fix round 2 of 2."));
+        for part in [
+            "PLAN-MARK",
+            "BRIEF-MARK",
+            "```\njust pre-review\n```",
+            "```\n+DIFF-MARK\n```",
+            "### Check round 1: the reviewer\n\n```\nFOUND-ONE\n```",
+            "### Check round 2: QA\n\n```\nFail: FOUND-TWO\n```",
+            HANDOVER_FILE,
+            "`loop/12`",
+            "\"Refs #12\"",
+            "## How to run it",
+            "a line starting with \"Checks:\"",
+            "No human reads your final message",
+        ] {
+            assert_eq!(brief.matches(part).count(), 1, "{part:?} in:\n{brief}");
+        }
+        assert!(!brief.contains("cut short"), "{brief}");
+        assert!(!brief.contains("{{"), "a placeholder is left:\n{brief}");
+    }
+
+    #[test]
+    fn a_long_finding_and_diff_are_cut_and_the_fix_builder_told() {
+        let long = format!("{}\n{}", "x".repeat(FINDINGS_CAP - 1), "y".repeat(10));
+        let line = "z".repeat(FINDINGS_CAP + 10);
+        let findings = [
+            Finding {
+                round: 1,
+                checker: Checker::Reviewer,
+                text: &long,
+            },
+            Finding {
+                round: 2,
+                checker: Checker::Reviewer,
+                text: &line,
+            },
+        ];
+        let brief = fix_brief(&FixInput {
+            cut_from: Some("abc123"),
+            ..fix_input(&findings)
+        });
+        let kept = "x".repeat(FINDINGS_CAP - 1);
+        assert!(
+            brief.contains(&format!("```\n{kept}\n\n```\n\nThis finding is cut short")),
+            "{brief}"
+        );
+        assert!(!brief.contains("yyy"));
+        let kept = "z".repeat(FINDINGS_CAP);
+        assert!(brief.contains(&format!("```\n{kept}\n```\n\nThis finding is cut short")));
+        assert!(!brief.contains(&"z".repeat(FINDINGS_CAP + 1)));
+        assert!(
+            brief.contains("The diff above is cut short, at the end of a line. Read the whole of it with `git diff abc123..HEAD`."),
+            "{brief}"
+        );
     }
 
     #[test]

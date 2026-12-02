@@ -114,28 +114,29 @@ pub struct VerdictPark {
     pub recorded: String,
 }
 
+/// How osti parks when `checker` still found something, `text`, after the
+/// second fix round.
+#[must_use]
+pub fn findings_question(checker: Checker, text: &str) -> VerdictPark {
+    let what = match checker {
+        Checker::Reviewer => "found problems",
+        Checker::Qa => "failed a \"Done looks like\" line",
+    };
+    let head = format!(
+        "{} {what} after two fix rounds, so osti opened no draft.",
+        checker.subject()
+    );
+    let tail = "Should the plan change, or should someone take this by hand?";
+    parked(checker, ParkCode::FailedRounds, &head, tail, Some(text))
+}
+
 /// How osti parks `checker`'s `verdict`; `None` when it is clean.
-/// Findings park with `failed_rounds` until the fix rounds (#71) exist.
 #[must_use]
 pub fn verdict_question(checker: Checker, verdict: &Checked) -> Option<VerdictPark> {
     let subject = checker.subject();
     let (code, head, tail, said) = match verdict {
         Checked::Clean => return None,
-        Checked::Found(text) => {
-            let what = match checker {
-                Checker::Reviewer => "found problems",
-                Checker::Qa => "failed a \"Done looks like\" line",
-            };
-            (
-                ParkCode::FailedRounds,
-                format!(
-                    "{subject} {what}, and the loop has no fix round yet, so osti opened no \
-                     draft."
-                ),
-                "Should the plan change, or should someone take this by hand?",
-                Some(text),
-            )
-        }
+        Checked::Found(text) => return Some(findings_question(checker, text)),
         Checked::Miscounted { said, passed, done } => (
             ParkCode::NoDraft,
             format!(
@@ -164,6 +165,18 @@ pub fn verdict_question(checker: Checker, verdict: &Checked) -> Option<VerdictPa
             None,
         ),
     };
+    Some(parked(checker, code, &head, tail, said.map(String::as_str)))
+}
+
+/// The park with `code`, told as `head` then `tail`, the record alone
+/// quoting what `checker` said.
+fn parked(
+    checker: Checker,
+    code: ParkCode,
+    head: &str,
+    tail: &str,
+    said: Option<&str>,
+) -> VerdictPark {
     let told = if said.is_some() {
         format!(
             "{head} The run record on the machine that ran it says what {} said. {tail}",
@@ -172,16 +185,16 @@ pub fn verdict_question(checker: Checker, verdict: &Checked) -> Option<VerdictPa
     } else {
         format!("{head} {tail}")
     };
-    let quote = said.and_then(|text| quoted(text));
+    let quote = said.and_then(quoted);
     let recorded = quote.map_or_else(
         || format!("{head} {tail}"),
         |quote| format!("{head} It said:\n\n{quote}\n\n{tail}"),
     );
-    Some(VerdictPark {
+    VerdictPark {
         code,
         told,
         recorded,
-    })
+    }
 }
 
 /// The question for a session that changed the builder's work: `who`
@@ -286,9 +299,18 @@ mod tests {
         assert_eq!(park.code, ParkCode::FailedRounds);
         assert_eq!(
             park.told,
-            "The reviewer found problems, and the loop has no fix round yet, so osti opened no \
-             draft. The run record on the machine that ran it says what the reviewer said. \
-             Should the plan change, or should someone take this by hand?"
+            "The reviewer found problems after two fix rounds, so osti opened no draft. The run \
+             record on the machine that ran it says what the reviewer said. Should the plan \
+             change, or should someone take this by hand?"
+        );
+        assert_eq!(
+            findings_question(Checker::Reviewer, "src/a.rs:3 drops the error @someone"),
+            park
+        );
+        assert!(
+            findings_question(Checker::Qa, "Fail: x")
+                .told
+                .starts_with("QA failed a \"Done looks like\" line after two fix rounds")
         );
         assert!(
             park.recorded

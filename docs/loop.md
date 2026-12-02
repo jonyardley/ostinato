@@ -101,17 +101,26 @@ One build at a time. For each issue:
    rest (debug builds read `OSTINATO_LOOP_DIFF_CAP` in bytes). osti reads
    each verdict from the session's last message: the reviewer's "No
    findings." or its findings, QA's "Pass:" or "Fail:" line per "Done
-   looks like" line. Findings or a "Fail:" line park with `failed_rounds`
-   until the fix rounds exist. A verdict osti cannot read, no last message,
+   looks like" line. Findings or a "Fail:" line start a fix round (step
+   8); the reviewer's findings start it before QA runs. A verdict osti
+   cannot read, no last message,
    or a checker that commits, moves HEAD or the branch, or leaves anything
    uncommitted in its clone parks with `no_draft`. Each finished session
-   gets a `stage` line (`built`, `reviewed`, `qa`), and `attempt_ended`
-   prices all three.
+   gets a `stage` line (`built`, `reviewed`, `qa`, and `fixed` for a fix
+   session), and `attempt_ended` prices them all.
 8. **Fix rounds.** After the builder's first attempt, up to two fix
    rounds, each a fresh builder session given the plan, all the findings
-   and the current diff, never the old chat and never a resume. If the
-   reviewer, QA or CI still finds something after the second fix round,
-   the issue parks with `failed_rounds`.
+   and the current diff, never the old chat and never a resume. It runs
+   in the builder's worktree and branch, from its own brief: every
+   finding so far, fenced under its round and checker and cut past 32 KB
+   each, and the diff cut as the reviewer's is. osti removes the old
+   hand-over note first, and the fix session writes a new one. The same
+   checks as after the builder then run, and a fix session that makes no
+   new commit parks with `no_draft`. The reviewer and QA run again on the
+   new commit, each in a fresh clone. If either still finds something
+   after the second fix round, the issue parks with `failed_rounds` and
+   one question. CI fix rounds are not built yet: CI failing on the draft
+   parks with `failed_rounds` at once (step 10).
 9. **Retro.** Its own fresh session, after the reviewer and QA and before
    the draft, sorts the lessons by kind, in the same pull request or their
    own.
@@ -418,6 +427,15 @@ What osti does at each limit today:
 - **Spend.** osti checks the spend limit before each issue's session.
   Past it, osti writes `run_ended` with `stopped=spend_cap`, after
   `run_started` when no issue came before, and starts nothing more.
+- **Before each fix round.** One attempt can run up to nine sessions, so
+  osti checks the spend limit again before each fix session, the same
+  run limit it checks before each issue. Once the record's spend plus
+  this attempt's priced sessions reaches it, osti parks with `no_draft`
+  and writes `run_ended` with `stopped=spend_cap`. A session osti could
+  not price adds nothing to that figure. The wall clock limit is per
+  session, so it is not checked here: the fix session gets its own, as
+  every session does. Issues per run is not checked either, since the
+  fix round belongs to an issue already counted.
 - **Issues per run.** Before each issue osti counts the attempts the run
   has made, parks included and skipped issues not. At the limit it writes
   `run_ended` with `stopped=issues_cap`. `osti loop --issue N` makes one
@@ -449,7 +467,7 @@ The old loop's codes:
 | A turn that ended with no draft and no park note, a builder that ended with no hand-over note, a reviewer or QA verdict osti cannot read, or a session that changed the builder's last commit or left work uncommitted | `no_draft` |
 | The worktree could not be made | `no_worktree` |
 | A question, or a plan choice the owner has not made; also a main with no required checks | `needs_decision` |
-| Findings from the reviewer, QA or CI after the second fix round; until the fix rounds exist (lane 10, #71), the reviewer's findings, a QA "Fail:" line or CI failing, once | `failed_rounds` |
+| Findings from the reviewer or QA after the second fix round; until CI fix rounds exist, CI failing once | `failed_rounds` |
 
 `waiting` and `session_failed` are not yet in docs/record-format.md's list;
 lane 3a (#64) adds them there. The old loop also parked with `silence`,
@@ -516,9 +534,18 @@ Starting a session, has both commands and this rule.
 Start here before designing anything that keeps one session's work from
 steering another, or from steering osti. Treat every session, builder or
 checker, as able to write all of the following. What it leaves reaches
-another session or osti only by three routes, each checked: a commit,
-the hand-over note, which feeds the reviewer and QA briefs, and the
+another session or osti only by four routes, each checked: a commit,
+the hand-over note, which feeds the reviewer and QA briefs, a checker's
+last message, which feeds a fix round's brief fenced and capped, and the
 outbox in `.ostinato/`, which osti drains into the record (docs/guards.md).
+
+The findings route relays text the builder controls too: the reviewer
+reads the builder's diff and hand-over note, so its findings can carry
+the builder's words into the fix session's brief. Two things contain
+it. The guard holds the fix session to the builder's sandbox, and the
+next round's check parks any commit that changes a Claude file before
+a checker reads it. The fix brief also tells the session to edit only
+the plan's files, but that is an instruction, and nothing enforces it.
 
 - **Its own folder.** Every file, tracked, untracked or ignored, nested
   repositories, and index flags such as skip-worktree. The checkers never
@@ -608,9 +635,11 @@ review finds goes into this list in the same pull request as its fix.
   parks too. A file a tracked CLAUDE.md imports with `@`, or the target of
   a symbolic link already in the base, is not checked, so editing one
   reaches the checkers.
-- **The diff on Linux.** The brief goes to `claude` as one argument, and
-  Linux refuses one over 128 KB, so a diff near the 200 KB cap would fail
-  to start there. osti runs on macOS today.
+- **Long briefs, macOS only for now.** Each brief goes to `claude` as one
+  argument. Linux refuses one over 128 KB, so a reviewer brief with a diff
+  near the 200 KB cap would fail to start there. The fix brief in round two
+  carries every finding and the diff, about 270 KB at most, which is under
+  macOS's 1 MB limit. osti runs on macOS today.
 - **Ready rules.** Setext headings (a title underlined with `=` or `-`)
   are not read as headings. Anyone can work out the not-ready fingerprint,
   so the agent account could post a mark that keeps osti from commenting;
