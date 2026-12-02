@@ -77,12 +77,13 @@ One build at a time. For each issue:
    removed when its session ends, so nothing one leaves reaches the next.
    osti clones over `file://`, which hashes every object, so a replace ref
    or forged object in the builder's git folder never reaches a checker,
-   and runs its own git there with no replace refs, grafts, hooks,
-   filters, or global and system config. It checks the clone holds the
-   commit, then installs and probes the guard as in the builder's
-   worktree. A clone osti left from an earlier attempt is removed first;
-   anything else at that path, a link included, or a clone that fails or
-   does not hold the commit, parks with `no_draft`.
+   and clones and checks out with no replace refs, grafts, hooks, filters,
+   or global and system config. It checks the clone holds the commit,
+   then installs and probes the guard as in the builder's worktree. A
+   clone osti left from an earlier attempt is removed first; a folder
+   killed before osti marked it as its own stays until the owner removes
+   it by hand. Anything else at that path, a link included, or a clone
+   that fails or does not hold the commit, parks with `no_draft`.
    The reviewer's brief holds the diff from the commit the builder started
    on, cut at a line end past 200 KB with a pointer to `git diff` for the
    rest (debug builds read `OSTINATO_LOOP_DIFF_CAP` in bytes). osti reads
@@ -92,7 +93,8 @@ One build at a time. For each issue:
    until the fix rounds exist. A verdict osti cannot read, no last message,
    or a checker that commits, moves HEAD or the branch, or leaves anything
    uncommitted in its clone parks with `no_draft`. Each finished session
-   gets a `stage` line (`built`, `reviewed`, `qa`), and `attempt_ended` prices all three.
+   gets a `stage` line (`built`, `reviewed`, `qa`), and `attempt_ended`
+   prices all three.
 8. **Fix rounds.** After the builder's first attempt, up to two fix
    rounds, each a fresh builder session given the plan, all the findings
    and the current diff, never the old chat and never a resume. If the
@@ -501,10 +503,11 @@ Starting a session, has both commands and this rule.
   `.claude` folder committed at the builder's last commit as their own
   instructions. Commits that add, change or remove a `CLAUDE*.md` file or
   anything under `.claude`, that add or change any symbolic link, or that
-  touch a submodule or `.gitmodules`, park with `needs_decision`, so an issue that changes them needs a human
-  build. A builder or checker that leaves such a file untracked, ignored
-  or not, still parks with `no_draft`; only the guard's
-  `.claude/settings.local.json` and `.claude/ostinato-session` are allowed.
+  touch a submodule or `.gitmodules`, park with `needs_decision`, so an
+  issue that changes them needs a human build. A builder or checker that
+  leaves such a file untracked, ignored or not, still parks with
+  `no_draft`; only the guard's `.claude/settings.local.json` and
+  `.claude/ostinato-session` are allowed.
   A builder that uses Claude Code's own worktrees under `.claude/worktrees`
   parks too. A file a tracked CLAUDE.md imports with `@`, or the target of
   a symbolic link already in the base, is not checked, so editing one

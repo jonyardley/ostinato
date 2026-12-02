@@ -363,10 +363,10 @@ const NOT_CHECKED: &str = "osti could not read the builder's commits, so it star
 const UNCOMMITTED_COPY: &str = "left uncommitted changes in its fresh checkout of the builder's \
                                 last commit";
 
-const NO_COPY: &str = "osti could not make a fresh checkout of the builder's last commit for \
-                       the reviewer and QA, so it started no reviewer and opened no draft. The \
-                       run record on the machine that ran it says why. Should the loop try \
-                       again?";
+const NO_COPY: &str = "osti could not make a fresh clone of the builder's last commit for \
+                       the reviewer or QA, so it did not start that checker and opened no \
+                       draft. The run record on the machine that ran it says why. Should the \
+                       loop try again?";
 
 const HUMAN_BUILD: &str = "The builder's commits change a CLAUDE.md file, a file under \
                            .claude, a symbolic link or a submodule, which could give the \
