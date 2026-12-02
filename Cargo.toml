@@ -1,4 +1,4 @@
-# The Ostinato workspace. Seven libraries and one binary, osti, plus the
+# The Ostinato workspace. Six libraries and one binary, osti, plus the
 # repo's own safety checks in crates/repo-tools, a binary that never ships
 # to loops. Owned by the foundation: lanes add dependencies to their own
 # crate's Cargo.toml, and shared versions live here so every crate builds
@@ -20,7 +20,6 @@ ostinato-record = { path = "crates/record" }
 ostinato-price = { path = "crates/price" }
 ostinato-guard = { path = "crates/guard" }
 ostinato-github = { path = "crates/github" }
-ostinato-report = { path = "crates/report" }
 ostinato-project = { path = "crates/project" }
 ostinato-loop = { path = "crates/loop" }
 clap = { version = "4", features = ["derive", "env"] }

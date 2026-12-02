@@ -108,12 +108,14 @@ merged, so their areas now belong to the foundation.
 | crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Foundation | `osti spend`, read from the record through crates/record |
 | crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Foundation; fix rounds (#71) and retros (#72) edit them, and #160 changes the `run_started` write in crates/cli/src/cmd/loop_.rs | The loop, in Rust, including the ready rules it picks with |
 | fixtures/session | Foundation; fix rounds (#71) and retros (#72) edit them | Hand-written claude output (agents.json, bg-*.txt, stop*.txt) that crates/loop/src/session.rs and crates/cli/tests/loop.rs read |
-| crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | Lane 16, weekly report (#4) | Stub until phase 3 |
+| crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | Lane 16, weekly report (#4) | Not there yet; the lane starts them from empty |
 | Cargo.lock | Shared, written only by cargo | Every dependency's exact version |
 
 A lane that builds a stubbed command replaces that command's not-built-yet
 test, in its own tests file, with its real tests, and asks the foundation,
-in its pull request, for any new flag in main.rs.
+in its pull request, for any new flag in main.rs. The weekly report lane (#4)
+names its command and crate entries for main.rs, cmd/mod.rs and both
+Cargo.toml files in its pull request, and the foundation adds them.
 
 Cargo.lock is shared and only cargo writes it. A lane that needs a new
 dependency adds it to its own crate's Cargo.toml and commits the Cargo.lock
