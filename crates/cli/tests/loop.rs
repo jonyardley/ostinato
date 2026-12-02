@@ -118,6 +118,8 @@ struct Fakes {
     tell: &'static str,
     label: &'static str,
     list: &'static str,
+    reap: String,
+    close: &'static str,
 }
 
 impl Default for Fakes {
@@ -140,6 +142,8 @@ impl Default for Fakes {
             tell: "true",
             label: "true",
             list: r#"echo '[{"number":7}]'"#,
+            reap: merged(&[]),
+            close: "true",
         }
     }
 }
@@ -163,7 +167,7 @@ fn answer(body: &str, editor: &str, edited: &str, labeller: &str) -> serde_json:
     } else {
         format!("## Done looks like\n\n{body}")
     };
-    serde_json::json!({ "data": { "repository": { "issue": {
+    serde_json::json!({ "data": { "repository": { "merged": { "nodes": [] }, "issue": {
         "body": body,
         "state": "OPEN",
         "createdAt": "2026-11-27T09:00:00Z",
@@ -184,6 +188,7 @@ fn answer(body: &str, editor: &str, edited: &str, labeller: &str) -> serde_json:
         "changes": { "totalCount": 0, "nodes": [] },
         "blockedBy": { "totalCount": 0, "nodes": [] },
         "comments": { "nodes": [] },
+        "reopened": { "nodes": [] },
     } } } })
 }
 
@@ -293,9 +298,10 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
              case \"$3\" in */pulls/13*) b=loop/8;; esac\ncase \"$1 $2\" in\n\
              'api users/ostinato-agent') env > '{d}/gh-env'; {};;\n\
              'repo view') env >> '{d}/gh-env'; {};;\n\
-             'api graphql') env >> '{d}/gh-env'; {};;\n\
+             'api graphql') env >> '{d}/gh-env'; case \"$*\" in *mergedLoop*) {reap};; *) {};; esac;;\n\
              'issue edit') env > '{d}/agent-env'; {tell}; {label};;\n\
              'issue comment') cat > '{d}/comment'; {tell};;\n\
+             'issue close') {close};;\n\
              'pr create') cat > '{d}/pr-body'\n{};;\n\
              'api --method=GET') case \"$3\" in\n\
              */issues) {list};;\n\
@@ -319,7 +325,9 @@ fn stand_ins(dir: &Path, fakes: &Fakes) -> TestResult {
             fakes.runs,
             tell = fakes.tell,
             label = fakes.label,
-            list = fakes.list
+            list = fakes.list,
+            reap = fakes.reap,
+            close = fakes.close
         ),
     )?;
     script(
@@ -735,16 +743,20 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
     let w = run.worktree.display();
     let head = branch_head(&world)?;
     let calls: Vec<&str> = run.calls.lines().collect();
-    assert_eq!(calls.len(), 21, "{}", run.calls);
+    assert_eq!(calls.len(), 22, "{}", run.calls);
     assert_eq!(calls[0], "gh api users/ostinato-agent --jq .id");
     assert_eq!(
         calls[1],
         "gh repo view jonyardley/handwritten-daily-notes --json defaultBranchRef --jq .defaultBranchRef.name"
     );
-    let query = calls[2]
+    assert!(calls[2].contains("mergedLoop: pullRequests(states: MERGED"));
+    assert!(calls[2].ends_with(" -f base=main"), "{}", calls[2]);
+    let query = calls[3]
         .strip_prefix("gh api graphql -f query=query(")
         .and_then(|rest| {
-            rest.strip_suffix(" -f owner=jonyardley -f name=handwritten-daily-notes -F number=7")
+            rest.strip_suffix(
+                " -f owner=jonyardley -f name=handwritten-daily-notes -F number=7 -f head=loop/7 -f base=main",
+            )
         })
         .ok_or("the issue query call has another shape")?;
     for field in [
@@ -756,7 +768,7 @@ fn loop_issue_runs_the_session_until_it_finishes_with_a_note() -> TestResult {
         assert!(query.contains(field), "{field} missing from {query}");
     }
     assert_eq!(
-        calls[3..].join("\n"),
+        calls[4..].join("\n"),
         format!(
             "osti guard install --worktree {w} --ready-label ready-to-build\n\
              osti guard probe --worktree {w}\n\
@@ -3031,7 +3043,7 @@ fn loop_skips_an_issue_that_is_not_ready_and_says_why_on_it() -> TestResult {
     let not_ready = issue(PLAN, "jonyardley", "10:00", "someone-else");
     let ready = issue(PLAN, "jonyardley", "10:00", "jonyardley");
     let fakes = Fakes {
-        plan: format!("case \"$*\" in *number=7) {not_ready};; *) {ready};; esac"),
+        plan: format!("case \"$*\" in *number=7\\ *) {not_ready};; *) {ready};; esac"),
         ..two_ready(&["8:issue-7", "8:issue-8"])
     };
     let (world, run) = ready_run("skip-not-ready", &fakes, TOML)?;
@@ -3280,7 +3292,9 @@ fn loop_ends_the_run_when_an_issue_cannot_be_read() -> TestResult {
     let ready = issue(PLAN, "jonyardley", "10:00", "jonyardley");
     let fakes = Fakes {
         list: r#"echo '[{"number":8},{"number":7}]'"#,
-        plan: format!("case \"$*\" in *number=8) echo 'HTTP 502' >&2; exit 1;; *) {ready};; esac"),
+        plan: format!(
+            "case \"$*\" in *number=8\\ *) echo 'HTTP 502' >&2; exit 1;; *) {ready};; esac"
+        ),
         ..two_ready(BOTH_DRAFT)
     };
     let (world, run) = ready_run("read-fails-ends", &fakes, TOML)?;
@@ -3384,7 +3398,307 @@ fn loop_with_no_ready_issue_writes_nothing() -> TestResult {
         "{}",
         run.stderr
     );
-    assert!(!run.calls.contains("api graphql"), "{}", run.calls);
+    assert!(!run.calls.contains("-F number="), "{}", run.calls);
     assert_eq!(world.lines()?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A merged pull request node by number, head branch and author, merged
+/// at noon on 28 November.
+fn merged_pr(number: u64, head: &str, by: &str) -> serde_json::Value {
+    serde_json::json!({
+        "number": number,
+        "url": format!("https://github.com/jonyardley/handwritten-daily-notes/pull/{number}"),
+        "headRefName": head,
+        "isCrossRepository": false,
+        "mergedAt": "2026-11-28T12:00:00Z",
+        "author": { "__typename": "User", "login": by },
+    })
+}
+
+/// Reopen events at each of `at`, oldest first, by the owner unless an
+/// entry reads `login@time`.
+fn reopens(at: &[&str]) -> serde_json::Value {
+    let nodes: Vec<serde_json::Value> = at
+        .iter()
+        .map(|at| {
+            let (by, at) = at.split_once('@').unwrap_or(("jonyardley", at));
+            serde_json::json!({ "createdAt": at, "actor": { "login": by } })
+        })
+        .collect();
+    serde_json::json!({ "nodes": nodes })
+}
+
+/// GitHub's answer to the merged loop pull request read: open issue
+/// `open`, labelled ready, in flight and bug and reopened at each of
+/// `reopened`, and `prs` as merged pull requests by number, head branch
+/// and author.
+fn merged_open(open: u64, reopened: &[&str], prs: &[(u64, &str, &str)]) -> String {
+    let nodes: Vec<serde_json::Value> = prs
+        .iter()
+        .map(|(number, head, by)| merged_pr(*number, head, by))
+        .collect();
+    let labels =
+        ["ready-to-build", "in-flight", "bug"].map(|name| serde_json::json!({ "name": name }));
+    printed(&serde_json::json!({ "data": { "repository": {
+        "mergedLoop": { "nodes": nodes },
+        "openIssues": { "nodes": [{
+            "number": open,
+            "labels": { "nodes": labels },
+            "reopened": reopens(reopened),
+        }] },
+    } } }))
+}
+
+/// As [`merged_open`] for issue 18, never reopened.
+fn merged(prs: &[(u64, &str, &str)]) -> String {
+    merged_open(18, &[], prs)
+}
+
+const CLOSE_18: &str = "gh issue close 18 --repo jonyardley/handwritten-daily-notes --comment \
+                        osti closed this issue because its loop pull request \
+                        https://github.com/jonyardley/handwritten-daily-notes/pull/20 merged into main.";
+
+#[test]
+fn loop_closes_an_issue_whose_agent_loop_pull_request_merged() -> TestResult {
+    let (_world, run) = run(
+        "reap",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "ostinato-agent")]),
+            ..Fakes::default()
+        },
+    )?;
+    let calls: Vec<&str> = run.calls.lines().collect();
+    let close = calls
+        .iter()
+        .position(|call| *call == CLOSE_18)
+        .ok_or_else(|| run.calls.clone())?;
+    let edit = "gh issue edit 18 --repo jonyardley/handwritten-daily-notes --remove-label=";
+    assert_eq!(
+        calls[close - 2..close],
+        [format!("{edit}ready-to-build"), format!("{edit}in-flight")],
+        "{}",
+        run.calls
+    );
+    assert!(!run.calls.contains("--remove-label=bug"), "{}", run.calls);
+    assert!(
+        run.stderr
+            .contains("closed #18, whose loop pull request #20 merged"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_closes_an_issue_reopened_before_its_loop_pull_request_merged() -> TestResult {
+    let (_world, run) = run(
+        "reap-reopened-before",
+        &Fakes {
+            reap: merged_open(
+                18,
+                &["2026-11-27T12:00:00Z"],
+                &[(20, "loop/18", "ostinato-agent")],
+            ),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(run.calls.contains(CLOSE_18), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_leaves_open_an_issue_reopened_after_its_loop_pull_request_merged() -> TestResult {
+    let (_world, run) = run(
+        "reap-reopened-after",
+        &Fakes {
+            reap: merged_open(
+                18,
+                &["2026-11-27T12:00:00Z", "2026-11-29T12:00:00Z"],
+                &[(20, "loop/18", "ostinato-agent")],
+            ),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(!run.calls.contains("issue close"), "{}", run.calls);
+    assert!(!run.calls.contains("issue edit 18"), "{}", run.calls);
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ignores_a_merged_loop_branch_from_anyone_but_the_agent() -> TestResult {
+    let (_world, run) = run(
+        "reap-other",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "jonyardley")]),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(!run.calls.contains("issue close"), "{}", run.calls);
+    assert!(!run.calls.contains("issue edit 18"), "{}", run.calls);
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_carries_on_when_closing_a_merged_issue_fails() -> TestResult {
+    let (_world, run) = run(
+        "reap-fails",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "ostinato-agent")]),
+            close: "echo 'HTTP 403: Resource not accessible by integration' >&2; exit 1",
+            ..Fakes::default()
+        },
+    )?;
+    assert!(run.calls.contains(CLOSE_18), "{}", run.calls);
+    assert!(
+        run.stderr
+            .contains("could not close #18, whose loop pull request #20 merged"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.calls.contains("claude --bg"), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_leaves_a_merged_issue_open_when_a_label_will_not_come_off() -> TestResult {
+    let (_world, run) = run(
+        "reap-label-fails",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "ostinato-agent")]),
+            label: "echo 'HTTP 502' >&2; exit 1",
+            ..Fakes::default()
+        },
+    )?;
+    assert!(
+        run.calls
+            .contains("gh issue edit 18 --repo jonyardley/handwritten-daily-notes --remove-label=ready-to-build"),
+        "{}",
+        run.calls
+    );
+    assert!(!run.calls.contains("issue close"), "{}", run.calls);
+    assert!(
+        run.stderr
+            .contains("could not take the ready-to-build label off #18, so it stays open"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_ends_without_a_comment_when_it_closed_the_issue_asked_for() -> TestResult {
+    let mut github = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    github["data"]["repository"]["merged"]["nodes"] =
+        serde_json::json!([merged_pr(12, "loop/7", "ostinato-agent")]);
+    let (_world, run) = run(
+        "reap-asked",
+        &Fakes {
+            reap: merged_open(7, &[], &[(12, "loop/7", "ostinato-agent")]),
+            plan: printed(&github),
+            ..Fakes::default()
+        },
+    )?;
+    refused(
+        &run,
+        "#7 is not ready: its loop pull request merged, so osti closed it",
+        "issue comment",
+    );
+    assert!(run.calls.contains("gh issue close 7"), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_refuses_an_open_issue_whose_loop_pull_request_merged() -> TestResult {
+    let mut github = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    github["data"]["repository"]["merged"]["nodes"] =
+        serde_json::json!([merged_pr(12, "loop/7", "ostinato-agent")]);
+    github["data"]["repository"]["issue"]["reopened"] = reopens(&["2026-11-27T12:00:00Z"]);
+    let (_world, run) = run(
+        "merged-not-ready",
+        &Fakes {
+            plan: printed(&github),
+            ..Fakes::default()
+        },
+    )?;
+    refused(
+        &run,
+        "#7 is not ready: its loop pull request #12 already merged, so its work is done",
+        "osti guard",
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_builds_an_issue_reopened_after_its_loop_pull_request_merged() -> TestResult {
+    let mut github = answer(PLAN, "jonyardley", "10:00", "jonyardley");
+    github["data"]["repository"]["merged"]["nodes"] = serde_json::json!([
+        merged_pr(12, "loop/7", "ostinato-agent"),
+        merged_pr(13, "loop/7", "jonyardley"),
+    ]);
+    github["data"]["repository"]["issue"]["reopened"] = reopens(&["2026-11-29T12:00:00Z"]);
+    let (_world, run) = run(
+        "merged-reopened",
+        &Fakes {
+            plan: printed(&github),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(
+        run.stderr.contains("#7 is ready to start"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_refuses_a_loop_pull_request_from_a_bot_named_as_the_agent() -> TestResult {
+    let (_world, run) = run(
+        "reap-bot",
+        &Fakes {
+            reap: merged(&[(20, "loop/18", "ostinato-agent")])
+                .replace("\"__typename\":\"User\"", "\"__typename\":\"Bot\""),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(!run.calls.contains("issue close"), "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_closes_an_issue_reopened_after_the_merge_by_someone_but_the_owner() -> TestResult {
+    let (_world, run) = run(
+        "reap-reopened-by-other",
+        &Fakes {
+            reap: merged_open(
+                18,
+                &["someone@2026-11-29T12:00:00Z"],
+                &[(20, "loop/18", "ostinato-agent")],
+            ),
+            ..Fakes::default()
+        },
+    )?;
+    assert!(run.calls.contains(CLOSE_18), "{}", run.calls);
     Ok(())
 }
