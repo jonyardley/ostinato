@@ -30,8 +30,6 @@ enum Command {
     /// Run as a Claude Code `PreToolUse` hook on Bash, reading the event on
     /// standard input; exit 2 refuses the command.
     Guard(GuardArgs),
-    /// Build the weekly report from the run records.
-    Report(ReportArgs),
     /// Check a run record against the format.
     Check(CheckArgs),
     /// Run the loop on this project's ready issues, from its main checkout.
@@ -336,20 +334,6 @@ pub struct SpendArgs {
     pub hours: u32,
 }
 
-/// `osti report`.
-#[derive(Debug, Args)]
-pub struct ReportArgs {
-    /// The first day covered, as YYYY-MM-DD; seven days ago by default.
-    #[arg(long)]
-    pub since: Option<String>,
-    /// The records folder, in place of the usual one.
-    #[arg(long)]
-    pub records_dir: Option<PathBuf>,
-    /// Write the page here in place of standard output.
-    #[arg(long)]
-    pub out: Option<PathBuf>,
-}
-
 /// `osti check`: one project's record, or one file.
 #[derive(Debug, Args)]
 pub struct CheckArgs {
@@ -465,7 +449,6 @@ fn main() -> ExitCode {
         Command::Write(args) => cmd::write::run(&args),
         Command::Price(args) => cmd::price::run(&args),
         Command::Guard(args) => cmd::guard::run(&args),
-        Command::Report(args) => cmd::report::run(&args),
         Command::Check(args) => cmd::check::run(&args),
         Command::Loop(args) => cmd::loop_::run(&args),
         Command::Project(args) => cmd::project::run(&args),

@@ -244,7 +244,6 @@ dependencies = [
  "ostinato-price",
  "ostinato-project",
  "ostinato-record",
- "ostinato-report",
  "serde_json",
 ]
 
@@ -312,13 +311,6 @@ version = "0.1.0"
 dependencies = [
  "ostinato-guard",
  "serde_json",
-]
-
-[[package]]
-name = "ostinato-report"
-version = "0.1.0"
-dependencies = [
- "thiserror",
 ]
 
 [[package]]
