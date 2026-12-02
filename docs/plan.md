@@ -116,56 +116,37 @@ backstop (#11). The real lock sits on GitHub's side and on the machine.
 
 ## Who owns which files
 
-The build plan page's map, with the foundation's additions in the second table
-folded in. CLAUDE.md carries the same map.
+This is the only copy of the map. A lane edits only the files its issue or
+plan names. If it needs a change in any other file, it says so in its pull
+request and stops. Lanes A, B, C, 2, 3a, 3b, 3c and 6 have merged, so their
+areas now belong to the foundation.
 
 | Path | Owner | Holds |
 | --- | --- | --- |
-| Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github (.github/CODEOWNERS included), .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, ostinato/, docs/plan.md, docs/repo-hooks.md | 0. Foundation | Workspace, rules, checks, hooks, the loop's project folder |
-| crates/cli/src/main.rs, crates/cli/src/cmd/mod.rs, crates/cli/Cargo.toml, crates/cli/tests/entry.rs | 0. Foundation | Argument parsing and the list of commands, all wired to stubs, and their tests; lanes never edit them |
-| crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | A. Record and write; loop lanes 6 (#67), 3a (#64) and 3c (#93) may also change them, and say so in their pull requests | Types, reading and writing lines, checking a record, posting the issue note |
-| crates/price, crates/cli/src/cmd/price.rs, crates/cli/tests/price.rs, fixtures/transcripts | B. Pricing | Pricing one session from its chat log, subagents included |
-| crates/guard, crates/cli/src/cmd/guard.rs, crates/cli/tests/guard.rs, docs/guards.md | C. Guards; loop lanes 1 (#60) and 15 (#56) also edit them | The hook a session runs before each command |
-| crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | F. Weekly report | Stub until phase 3 |
-| docs/loop.md, docs/project-file.md, docs/decisions.md | 0. Foundation | The loop's design, the project's interface and the decisions |
-| crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Loop lanes 3a, 3b, 3c, 10 (#71) and 11 (#72) | The loop, in Rust |
-| fixtures/session | Loop lanes 3a, 3b, 3c, 10 (#71) and 11 (#72) | Hand-written claude output (agents.json, bg-*.txt, stop*.txt) that crates/loop/src/session.rs and crates/cli/tests/loop.rs read |
-| crates/project, crates/cli/src/cmd/project.rs, crates/cli/tests/project.rs | Loop lane 2 | Reading and checking a project's `ostinato/` folder |
-| crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Loop lane 6 | `osti spend`, read from the record through crates/record |
-| crates/project after lane 2 merges, or crates/loop | Loop lane 3b | The ready rules and trusted reads that `osti loop` picks with |
-| crates/repo-tools | 0. Foundation | The repo's own safety checks: the PR description check, the `gh pr ready` hook and the lint escape check |
+| Cargo.toml, clippy.toml, rustfmt.toml, justfile, .github (.github/CODEOWNERS included), .claude, .gitignore, CLAUDE.md, README.md, deny.toml, rust-toolchain.toml, scripts, ostinato/, docs/plan.md, docs/repo-hooks.md | Foundation | Workspace, rules, checks, hooks, the loop's project folder |
+| crates/repo-tools | Foundation | The repo's own safety checks, in Rust: the PR description check, the `gh pr ready` hook and the lint escape check. Never ships to loops |
+| crates/cli/src/main.rs, crates/cli/src/cmd/mod.rs, crates/cli/Cargo.toml, crates/cli/tests/entry.rs | Foundation | Argument parsing and the list of commands, and their tests; lanes never edit them |
+| docs/loop.md, docs/project-file.md, docs/decisions.md | Foundation | The loop's design, the project's interface and the decisions |
+| crates/record, crates/github, crates/cli/src/cmd/write.rs, crates/cli/src/cmd/check.rs, crates/cli/tests/write.rs, crates/cli/tests/check.rs, docs/record-format.md, fixtures/records | Foundation; #160 changes them | The record format, reading and writing lines, checking a record, the issue note |
+| crates/price, crates/cli/src/cmd/price.rs, crates/cli/tests/price.rs, fixtures/transcripts | Foundation | Pricing a session from its chat log, subagents included |
+| crates/guard, crates/cli/src/cmd/guard.rs, crates/cli/tests/guard.rs, docs/guards.md | Foundation | The hook a session runs before each command |
+| crates/project, crates/cli/src/cmd/project.rs, crates/cli/tests/project.rs | Foundation | Reading and checking a project's `ostinato/` folder |
+| crates/cli/src/cmd/spend.rs, crates/cli/tests/spend.rs | Foundation | `osti spend`, read from the record through crates/record |
+| crates/loop, crates/cli/src/cmd/loop_.rs, crates/cli/tests/loop.rs | Foundation; fix rounds (#71) and retros (#72) edit them, and #160 changes the `run_started` write in crates/cli/src/cmd/loop_.rs | The loop, in Rust, including the ready rules it picks with |
+| fixtures/session | Foundation; fix rounds (#71) and retros (#72) edit them | Hand-written claude output (agents.json, bg-*.txt, stop*.txt) that crates/loop/src/session.rs and crates/cli/tests/loop.rs read |
+| crates/report, crates/cli/src/cmd/report.rs, crates/cli/tests/report.rs | Lane F, weekly report | Stub until phase 3 |
 | Cargo.lock | Shared, written only by cargo | Every dependency's exact version |
 
-What the foundation added to the build plan page's map, and why:
-
-| Addition | Owner | Why |
-| --- | --- | --- |
-| .claude, .gitignore, clippy.toml, rustfmt.toml | 0. Foundation | Settings and rules the build plan page names (the hook, test lints, formatting) but gives no row |
-| scripts, all of it, not only scripts/hooks | 0. Foundation | The .jsonl check and the hook scripts sit together |
-| crates/cli/Cargo.toml, crates/cli/src/cmd/mod.rs | 0. Foundation | They wire the commands, like main.rs |
-| crates/cli/tests/entry.rs, and one crates/cli/tests file per lane | Foundation, then each lane | main.rs's own promises are tested through the built osti; each lane tests its command in its own file |
-| crates/cli/src/cmd/check.rs | A. Record and write | The build plan page names `osti check` but no owner; it checks a record, so it sits with the record |
-| Cargo.lock | Shared, written only by cargo | The build plan page gives it no owner; see below |
-| docs/plan.md | 0. Foundation | This file |
-| docs/repo-hooks.md | 0. Foundation | The ready hook's full detail and known limits, moved out of CLAUDE.md so every session loads less |
-| crates/repo-tools | 0. Foundation | The Python safety scripts ported to Rust (#6), so the repo needs no python3. A crate of its own rather than osti subcommands, since osti ships to loops and its main.rs is frozen for lanes. Its ready hook reads commands with the guard crate's shell reader, so the two cannot drift |
-
-Lane A's write command calls pricing at the end of an attempt through the
-price crate's one public function, which the foundation declares with its
-final signature:
-
-```rust
-pub fn price_session(query: &SessionQuery) -> Result<SessionCost, PriceError>
-```
-
-Lane A codes against the stub, treating any error from `price_session`,
-not only `PriceError::NotBuilt`, as "leave the cost out"; lane B fills it in.
+A lane that builds a stubbed command replaces that command's not-built-yet
+test, in its own tests file, with its real tests, and asks the foundation,
+in its pull request, for any new flag in main.rs.
 
 Cargo.lock is shared and only cargo writes it. A lane that needs a new
 dependency adds it to its own crate's Cargo.toml and commits the Cargo.lock
-that cargo writes as a result, in the same pull request. When two pull
-requests both change Cargo.lock, the one merging second rebases onto main
-in merge order and reruns cargo (`cargo check` or `cargo update -w`) to
+that cargo writes as a result, in the same pull request. A shared version in
+the workspace Cargo.toml belongs to the foundation: ask for it. When two
+pull requests both change Cargo.lock, the one merging second rebases onto
+main in merge order and reruns cargo (`cargo check` or `cargo update -w`) to
 write it again, rather than merging the conflict by hand. Every cargo step
 in `just check` runs with `--locked`, so a Cargo.lock that does not match
 the manifests fails the check.
