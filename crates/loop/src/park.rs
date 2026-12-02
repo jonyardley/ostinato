@@ -1,6 +1,6 @@
 //! Why an attempt parked, and the question for the owner.
 
-use ostinato_record::Outcome;
+use ostinato_record::{Outcome, format_utc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParkCode {
@@ -18,10 +18,11 @@ pub enum ParkCode {
     FailedRounds,
     Silence,
     TimeCap,
+    UsageLimit,
 }
 
 impl ParkCode {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::PermissionPrompt,
         Self::InputNeeded,
         Self::SandboxRequest,
@@ -36,6 +37,7 @@ impl ParkCode {
         Self::FailedRounds,
         Self::Silence,
         Self::TimeCap,
+        Self::UsageLimit,
     ];
 
     #[must_use]
@@ -55,6 +57,7 @@ impl ParkCode {
             Self::FailedRounds => "failed_rounds",
             Self::Silence => "silence",
             Self::TimeCap => "time_cap",
+            Self::UsageLimit => "usage_limit",
         }
     }
 
@@ -116,6 +119,10 @@ impl ParkCode {
                 "The session reached the wall clock limit, so osti stopped it and the run.",
                 "Should the plan be split into smaller issues?",
             ),
+            Self::UsageLimit => (
+                "Claude's usage limit stopped the session, so osti stopped the run and left the issue ready.",
+                "Should the loop run again once the limit resets?",
+            ),
         }
     }
 
@@ -151,7 +158,8 @@ impl ParkCode {
             | Self::NoWorktree
             | Self::NeedsDecision
             | Self::Silence
-            | Self::TimeCap => true,
+            | Self::TimeCap
+            | Self::UsageLimit => true,
             Self::InputNeeded
             | Self::WorkerRequest
             | Self::DialogOpen
@@ -165,9 +173,27 @@ impl ParkCode {
     pub fn outcome(self) -> Outcome {
         match self {
             Self::Silence => Outcome::Stalled,
-            Self::TimeCap => Outcome::Capped,
+            Self::TimeCap | Self::UsageLimit => Outcome::Capped,
             _ => Outcome::Parked,
         }
+    }
+
+    /// Whether a park with this code leaves the issue ready for a later
+    /// run, so it gets no needs-owner label.
+    #[must_use]
+    pub fn keeps_ready(self) -> bool {
+        self == Self::UsageLimit
+    }
+}
+
+/// The question for a `usage_limit` park, naming when the limit resets
+/// when Claude Code said so.
+#[must_use]
+pub fn usage_limit_question(resets_at: Option<i64>) -> String {
+    let (situation, ask) = ParkCode::UsageLimit.parts();
+    match resets_at {
+        Some(at) => format!("{situation} It resets at {}. {ask}", format_utc(at)),
+        None => format!("{situation} {ask}"),
     }
 }
 
@@ -308,6 +334,7 @@ mod tests {
                 "failed_rounds",
                 "silence",
                 "time_cap",
+                "usage_limit",
             ]
         );
     }
@@ -329,6 +356,7 @@ mod tests {
             (ParkCode::FailedRounds, false),
             (ParkCode::Silence, true),
             (ParkCode::TimeCap, true),
+            (ParkCode::UsageLimit, true),
         ];
         assert_eq!(expected.map(|(code, _)| code), ParkCode::ALL);
         for (code, ends) in expected {
@@ -340,8 +368,13 @@ mod tests {
     fn outcomes_follow_the_record_format() {
         assert_eq!(ParkCode::Silence.outcome(), Outcome::Stalled);
         assert_eq!(ParkCode::TimeCap.outcome(), Outcome::Capped);
+        assert_eq!(ParkCode::UsageLimit.outcome(), Outcome::Capped);
         for code in ParkCode::ALL {
-            if !matches!(code, ParkCode::Silence | ParkCode::TimeCap) {
+            assert_eq!(code.keeps_ready(), code == ParkCode::UsageLimit);
+            if !matches!(
+                code,
+                ParkCode::Silence | ParkCode::TimeCap | ParkCode::UsageLimit
+            ) {
                 assert_eq!(code.outcome(), Outcome::Parked, "{}", code.as_str());
             }
         }
@@ -510,8 +543,23 @@ mod tests {
             Some(ParkCode::NeedsDecision) => Some(ParkCode::FailedRounds),
             Some(ParkCode::FailedRounds) => Some(ParkCode::Silence),
             Some(ParkCode::Silence) => Some(ParkCode::TimeCap),
-            Some(ParkCode::TimeCap) => None,
+            Some(ParkCode::TimeCap) => Some(ParkCode::UsageLimit),
+            Some(ParkCode::UsageLimit) => None,
         }
+    }
+
+    #[test]
+    fn a_usage_limit_question_names_the_reset_in_utc() {
+        assert_eq!(
+            usage_limit_question(Some(1_800_003_600)),
+            "Claude's usage limit stopped the session, so osti stopped the run and left the \
+             issue ready. It resets at 2027-01-15T09:00:00Z. Should the loop run again once \
+             the limit resets?"
+        );
+        assert_eq!(
+            usage_limit_question(None),
+            ParkCode::UsageLimit.question(None, &DraftAt::None)
+        );
     }
 
     #[test]

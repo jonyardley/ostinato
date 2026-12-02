@@ -178,7 +178,7 @@ use:
 | `no_process` | the item shows as being worked on, but no process is behind it |
 | `no_worktree` | the worktree for the attempt could not be made |
 | `failed_rounds` | the reviewer, QA or CI still had findings after the second fix round |
-| `usage_limit` | a session hit the plan's usage limit, for a loop that parks the item there. Intrada's loop ends the run instead (see below). osti's loop does not yet watch for it |
+| `usage_limit` | a session hit the plan's usage limit, for a loop that parks the item there. Intrada's loop ends the run instead (see below). osti's loop parks and ends the run (see below) |
 | `input_needed` | a session is waiting for input |
 | `sandbox_request` | a session is waiting on a request to go outside its sandbox |
 | `worker_request` | a session is waiting on a request from one of its workers |
@@ -195,7 +195,9 @@ is a field the format names, so `osti write` refuses it there.
 osti's loop does both for a session that reaches its silence or wall clock
 limit: it writes `parked` with `silence` or `time_cap`, then
 `attempt_ended` with outcome `stalled` or `capped`, then `run_ended` with
-`stopped=silence` or `stopped=time_cap`. Any other park that ends the run,
+`stopped=silence` or `stopped=time_cap`. At Claude's usage limit it
+writes `parked` with `usage_limit`, `attempt_ended` with outcome
+`capped`, then `run_ended` with `stopped=usage_limit`. Any other park that ends the run,
 because every later issue would meet its cause too, writes its own code
 the same way, such as `stopped=sandbox_request`. At the spend limit it starts no
 session and writes `run_ended` with `stopped=spend_cap` and no `parked`

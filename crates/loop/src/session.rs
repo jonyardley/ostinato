@@ -488,6 +488,41 @@ pub fn final_said(dirs: &ClaudeDirs, cwd: &Path, transcript_id: &str) -> Option<
     assistant_text(last)
 }
 
+/// Claude's usage limit stopped the session; `resets_at` is in seconds since 1970.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageLimit {
+    pub resets_at: Option<i64>,
+}
+
+/// Whether Claude's usage limit stopped session `transcript_id`, run in
+/// `cwd`: its very last assistant entry that is not a subagent's is the
+/// usage limit's API error, so a limit retried past does not count.
+#[must_use]
+pub fn usage_limit(dirs: &ClaudeDirs, cwd: &Path, transcript_id: &str) -> Option<UsageLimit> {
+    usage_limit_in(&transcript_lines(dirs, cwd, transcript_id)?)
+}
+
+// Seen on Claude Code 2.1.325 to 2.1.333; the message text varies by limit, so it is not read.
+fn usage_limit_in(lines: &[Value]) -> Option<UsageLimit> {
+    let last = lines.iter().rev().find(|line| {
+        line.get("type").and_then(Value::as_str) == Some("assistant")
+            && line.get("isSidechain").and_then(Value::as_bool) != Some(true)
+    })?;
+    let text = |key: &str| last.get(key).and_then(Value::as_str);
+    let limited = match text("apiError") {
+        Some(error) => error == "usage_limit_reached",
+        None => {
+            text("error") == Some("rate_limit")
+                && last.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
+        }
+    };
+    limited.then(|| UsageLimit {
+        resets_at: last
+            .pointer("/apiErrorParams/rate_limit_info/resetsAt")
+            .and_then(Value::as_i64),
+    })
+}
+
 /// Each JSON line of session `transcript_id`'s transcript, run in `cwd`;
 /// `None` when there is no such file.
 fn transcript_lines(dirs: &ClaudeDirs, cwd: &Path, transcript_id: &str) -> Option<Vec<Value>> {
@@ -1406,6 +1441,77 @@ mod tests {
         assert_eq!(
             last_said(&dirs, cwd, "s-1").as_deref(),
             Some("Pass: it works.")
+        );
+    }
+
+    fn fixture_lines(name: &str) -> Vec<Value> {
+        let text = fs::read_to_string(fixture(name)).unwrap();
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_usage_limit_is_read_from_the_last_main_assistant_entry() {
+        let limit = |at| Some(UsageLimit { resets_at: at });
+        let five = fixture_lines("usage-limit-five-hour.jsonl");
+        assert_eq!(usage_limit_in(&five), limit(Some(1_800_003_600)));
+        let weekly = fixture_lines("usage-limit-weekly.jsonl");
+        assert_eq!(usage_limit_in(&weekly), limit(Some(1_800_400_000)));
+        let ended = fixture_lines("ended-no-note.jsonl");
+        assert_eq!(usage_limit_in(&ended), None);
+
+        let hit = five.last().unwrap().clone();
+        let mut retried = five.clone();
+        retried.push(ended.last().unwrap().clone());
+        assert_eq!(usage_limit_in(&retried), None);
+        let mut side = hit.clone();
+        side["isSidechain"] = Value::Bool(true);
+        assert_eq!(usage_limit_in(&[ended[1].clone(), side]), None);
+        let mut then_side = five.clone();
+        then_side.push(ended[1].clone());
+        then_side.last_mut().unwrap()["isSidechain"] = Value::Bool(true);
+        assert_eq!(usage_limit_in(&then_side), limit(Some(1_800_003_600)));
+
+        for other in [
+            "connection_failed",
+            "computer_slept",
+            "authentication_failed",
+            "server_error",
+        ] {
+            let mut line = hit.clone();
+            line["apiError"] = Value::from(other);
+            assert_eq!(usage_limit_in(&[line]), None, "{other}");
+        }
+        let mut bare = hit.clone();
+        bare.as_object_mut().unwrap().remove("apiError");
+        bare.as_object_mut().unwrap().remove("apiErrorParams");
+        assert_eq!(usage_limit_in(&[bare.clone()]), limit(None));
+        bare["isApiErrorMessage"] = Value::Bool(false);
+        assert_eq!(usage_limit_in(&[bare]), None);
+    }
+
+    #[test]
+    fn the_usage_limit_is_read_where_the_session_ran() {
+        let root = scratch("usage-limit");
+        let dirs = ClaudeDirs {
+            projects: root.join("projects"),
+            temp: root.join("temp"),
+        };
+        let cwd = Path::new("/work/repo-7");
+        assert_eq!(usage_limit(&dirs, cwd, "s-1"), None);
+        let project = dirs.projects.join("-work-repo-7");
+        fs::create_dir_all(&project).unwrap();
+        fs::copy(
+            fixture("usage-limit-weekly.jsonl"),
+            project.join("s-1.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(
+            usage_limit(&dirs, cwd, "s-1"),
+            Some(UsageLimit {
+                resets_at: Some(1_800_400_000)
+            })
         );
     }
 }

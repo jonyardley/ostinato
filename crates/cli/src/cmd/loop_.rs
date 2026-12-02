@@ -30,7 +30,9 @@ use ostinato_loop::lines::{
     AttemptRef, Stamp, Stop, attempt_ended, park_lines, picked, run_ended, run_started,
     stage as stage_line,
 };
-use ostinato_loop::park::{DraftAt, ParkCode, no_commit_question, no_commit_record};
+use ostinato_loop::park::{
+    DraftAt, ParkCode, no_commit_question, no_commit_record, usage_limit_question,
+};
 use ostinato_loop::price::price_sessions;
 use ostinato_loop::ready::{self, Rules, Tell};
 use ostinato_loop::reap::{self, REAP_QUERY};
@@ -1772,6 +1774,11 @@ fn unresolved(id: &SessionId, why: &str) {
 /// local path. A draft that may be open keeps its branch on GitHub, since
 /// deleting the branch would close an unreviewed draft.
 fn leftovers(worktree: &Worktree, opened: Opened) -> String {
+    leftovers_before(worktree, opened, "Before adding the ready label again")
+}
+
+/// [`leftovers`], led by `before` in place of re-adding the ready label.
+fn leftovers_before(worktree: &Worktree, opened: Opened, before: &str) -> String {
     let folder = worktree
         .path
         .strip_prefix(&worktree.checkout)
@@ -1780,23 +1787,22 @@ fn leftovers(worktree: &Worktree, opened: Opened) -> String {
     let branch = &worktree.branch;
     match opened {
         Opened::Draft(pr) => format!(
-            "The draft pull request #{pr} is left open for review. Before adding the ready \
-             label again, close the draft, delete the branch `{branch}` on GitHub, and remove \
+            "The draft pull request #{pr} is left open for review. {before}, close the draft, delete the branch `{branch}` on GitHub, and remove \
              the worktree `{folder}` and the branch `{branch}` in the checkout, or the next run \
              cannot start."
         ),
         Opened::Unknown => format!(
-            "Before adding the ready label again, remove the worktree `{folder}` and the branch \
+            "{before}, remove the worktree `{folder}` and the branch \
              `{branch}` in the checkout, or the next run cannot start."
         ),
         Opened::Not => format!(
-            "Before adding the ready label again, remove the worktree `{folder}` in the checkout \
+            "{before}, remove the worktree `{folder}` in the checkout \
              and the branch `{branch}`, there and on GitHub, or the next run cannot start."
         ),
         Opened::NotUncommitted => format!(
             "{} {}",
             uncommitted_work(worktree),
-            leftovers(worktree, Opened::Not)
+            leftovers_before(worktree, Opened::Not, before)
         ),
     }
 }
@@ -2880,17 +2886,26 @@ impl ParkIn<'_> {
             }
         }
         let asked = asked.map_or_else(|| code.question(None, &at), |(told, _)| told.to_owned());
+        let (before, label) = if code.keeps_ready() {
+            ("Before the next run", None)
+        } else {
+            (
+                "Before adding the ready label again",
+                Some(self.settings.labels.needs_owner.as_str()),
+            )
+        };
+        let left = |opened| leftovers_before(self.worktree, opened, before);
         let left = match (open, opened) {
             (Some(pr), Opened::NotUncommitted) => format!(
                 "{} {}",
                 uncommitted_work(self.worktree),
-                leftovers(self.worktree, Opened::Draft(pr))
+                left(Opened::Draft(pr))
             ),
-            (Some(pr), _) => leftovers(self.worktree, Opened::Draft(pr)),
-            (None, _) => leftovers(self.worktree, opened),
+            (Some(pr), _) => left(Opened::Draft(pr)),
+            (None, _) => left(opened),
         };
         let question = format!("{asked}\n\n{left}");
-        let untold = self.tell(Some(&self.settings.labels.needs_owner), &question);
+        let untold = self.tell(label, &question);
         if !untold.reached {
             for line in &mut lines {
                 if matches!(line.event, Event::Parked { .. }) {
@@ -2930,6 +2945,10 @@ impl ParkIn<'_> {
         sessions: &[String],
         priced: &BTreeMap<String, f64>,
     ) -> String {
+        if code == ParkCode::UsageLimit {
+            let asked = detail.map(|asked| (asked, asked));
+            return self.park(code, Opened::Not, asked, None, sessions, priced);
+        }
         let transcript = (dirs, own.first().map(String::as_str));
         let (asked, opened) = (code == ParkCode::Waiting)
             .then(|| no_commit(self.worktree, cut, transcript, detail))
@@ -3122,18 +3141,32 @@ impl Watch<'_> {
             if self.interrupt.raised() {
                 return Watched::Interrupted;
             }
-            match look.said {
-                Ok(Verdict::Running) => misses = 0,
-                Ok(Verdict::Finished) => return Watched::Finished,
-                Ok(Verdict::Park(code)) => return Watched::Park(code, look.waiting_for),
+            let ended = match look.said {
+                Ok(Verdict::Running) => {
+                    misses = 0;
+                    None
+                }
+                Ok(Verdict::Finished) => Some(Watched::Finished),
+                Ok(Verdict::Park(code)) => Some(Watched::Park(code, look.waiting_for)),
                 Err((code, why)) => {
                     misses += 1;
-                    if misses > POLL_ERRORS_TOLERATED {
-                        return Watched::Park(code, Some(why));
-                    }
+                    (misses > POLL_ERRORS_TOLERATED).then_some(Watched::Park(code, Some(why)))
                 }
+            };
+            if let Some(ended) = ended {
+                return self.limited(sessions).unwrap_or(ended);
             }
         }
+    }
+
+    /// A `usage_limit` park, with its question, when Claude's usage limit
+    /// stopped the session; checked whenever the session stops, before
+    /// what its state says.
+    fn limited(&self, sessions: &[String]) -> Option<Watched> {
+        let id = sessions.first()?;
+        let limit = session::usage_limit(self.dirs, self.worktree, id)?;
+        let asked = usage_limit_question(limit.resets_at);
+        Some(Watched::Park(ParkCode::UsageLimit, Some(asked)))
     }
 
     fn pause(&self) {

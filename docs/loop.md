@@ -189,7 +189,7 @@ One build at a time. For each issue:
 12. **Next.** After a draft, or a park caused by the builder's own work,
     the loop takes the next ready issue, inside the caps. Anything that
     would hit every later issue too ends the whole run instead: a park at
-    a limit (`silence`, `time_cap`); a `permission_prompt`,
+    a limit (`silence`, `time_cap`, `usage_limit`); a `permission_prompt`,
     `sandbox_request`, `no_worktree`, `needs_decision`, `session_failed`
     or `no_process` park; a `no_draft` park because osti
     could not act as the agent, push the branch or open the draft; a
@@ -502,7 +502,17 @@ What osti does at each limit today:
   has made, parks included and skipped issues not. At the limit it writes
   `run_ended` with `stopped=issues_cap`. `osti loop --issue N` makes one
   attempt.
-- **The usage limit.** Not detected yet.
+- **The usage limit.** Whenever a session stops, osti reads its
+  transcript first. When the last assistant entry that is not a
+  subagent's is Claude Code's usage limit error (`apiError` is
+  `usage_limit_reached`, or with no `apiError`, `error` is `rate_limit`
+  and `isApiErrorMessage` is true), osti parks with `usage_limit` and
+  ends the run with `stopped=usage_limit`; the attempt ends `capped`. The
+  issue keeps its ready label and gets no needs-owner label, and its one
+  comment says when the limit resets, in UTC, when Claude Code said so.
+  As after a signal, the worktree and the branch stay, and the comment
+  says to remove them before the next run. A limit that stops the retro
+  is ignored like any retro park, so the run ends at the next session.
 
 A run writes `run_started` once its first issue passes the ready rules,
 and one `run_ended` holding how many attempts it made. A run that finds
@@ -530,6 +540,7 @@ The old loop's codes:
 | The worktree could not be made | `no_worktree` |
 | A question, or a plan choice the owner has not made; also a main with no required checks, or a change to `.github/` | `needs_decision` |
 | Findings from the reviewer or QA, or CI failing, after the second fix round | `failed_rounds` |
+| Claude's usage limit stopped a session | `usage_limit` |
 
 The old loop also parked with `silence`,
 `time_cap` and `sensitive_diff`, which stay in docs/record-format.md's
