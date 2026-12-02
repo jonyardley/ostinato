@@ -715,6 +715,29 @@ fn changed_at(dir: &Path, head: &str) -> Option<Changed> {
     stray_claude_files(dir).then_some(Changed::ClaudeFiles)
 }
 
+/// Moves the worktree's branch back to `head` from where it is now, so a
+/// racing writer makes it fail, then resets the index and working tree to
+/// `head`; fails unless the worktree is then exactly `head` again.
+fn put_back(worktree: &Worktree, head: &str) -> Result<(), String> {
+    let dir = &worktree.path;
+    let branch = format!("refs/heads/{}", worktree.branch);
+    let moved = checked(
+        git_untrusted(dir, &["rev-parse", "--verify", "--quiet", &branch]),
+        "git rev-parse",
+    )?;
+    checked(
+        git_untrusted(dir, &["update-ref", &branch, head, &moved]),
+        "git update-ref",
+    )?;
+    let settings = plain_settings(dir).ok_or("could not read the worktree's filters")?;
+    let reset = plain(dir, &["read-tree", "--reset", "-u", head], &settings).output();
+    checked(reset, "git read-tree")?;
+    match changed(worktree, head) {
+        Some(left) => Err(format!("afterwards it still {}", left.what())),
+        None => Ok(()),
+    }
+}
+
 fn sha_of(dir: &Path, name: &str) -> Result<String, String> {
     let name = format!("{name}^{{commit}}");
     checked(
@@ -1095,13 +1118,9 @@ impl ParkIn<'_> {
                 "osti loop: ignored the retro for #{issue}: it {}",
                 change.what()
             );
-            let put_back = ["update-ref", branch.as_str(), head.as_str()];
-            let back = checked(git_untrusted(&worktree.path, &put_back), "git update-ref")
-                .and_then(|_| sha_of(&worktree.path, &branch));
-            if back.as_deref() != Ok(head.as_str()) {
+            if let Err(err) = put_back(worktree, &head) {
                 let why = format!(
-                    "the retro moved the branch and osti could not put it back at {head}: {}",
-                    back.err().unwrap_or_default()
+                    "the retro changed the work and osti could not put it back at {head}: {err}"
                 );
                 let code = ParkCode::NoDraft;
                 return Err(self.park(code, Opened::Not, None, Some(&why), sessions, priced));
@@ -1115,36 +1134,47 @@ impl ParkIn<'_> {
             );
             return Ok(None);
         }
-        if let Some(text) = self.lessons(LOOP_FILE) {
-            self.file_lessons(&text);
-        }
-        Ok(self
-            .lessons(PRODUCT_FILE)
-            .map(|text| format!("## Retro\n\nThe retro's product lessons, with links and mentions turned off:\n\n{text}")))
+        Ok(self.post_lessons())
     }
 
-    /// The retro's file `name`, cleaned; `None`, said on standard error
-    /// where it matters, when it is missing, unreadable, empty or holds
-    /// what looks like a secret.
-    fn lessons(&self, name: &str) -> Option<String> {
+    /// Files the retro's loop lessons and returns its product lessons for
+    /// the draft, posting nothing when either file looks like it holds a
+    /// secret.
+    fn post_lessons(&self) -> Option<String> {
         let issue = self.log.issue;
-        let raw = match read_retro(&self.worktree.path, name) {
-            Ok(raw) => raw,
-            Err(HandoverError::Missing(_)) => return None,
+        let (product, lessons) = (self.lessons(PRODUCT_FILE), self.lessons(LOOP_FILE));
+        let text = |file: Cleaned| match file {
+            Cleaned::Text(text) => Some(text),
+            Cleaned::Empty | Cleaned::Secret => None,
+        };
+        if product == Cleaned::Secret || lessons == Cleaned::Secret {
+            eprintln!(
+                "osti loop: the retro's files for #{issue} look like they hold a secret, so osti \
+                 posts nothing from either"
+            );
+            return None;
+        }
+        if let Some(text) = text(lessons) {
+            self.file_lessons(&text);
+        }
+        text(product).map(|text| {
+            format!(
+                "## Retro\n\nThe retro's product lessons, with links and mentions turned \
+                 off:\n\n{text}"
+            )
+        })
+    }
+
+    /// The retro's file `name`, cleaned; empty, said on standard error
+    /// where it matters, when it is missing or unreadable.
+    fn lessons(&self, name: &str) -> Cleaned {
+        let issue = self.log.issue;
+        match read_retro(&self.worktree.path, name) {
+            Ok(raw) => cleaned(&raw),
+            Err(HandoverError::Missing(_)) => Cleaned::Empty,
             Err(err) => {
                 eprintln!("osti loop: ignored the retro's {name} for #{issue}: {err}");
-                return None;
-            }
-        };
-        match cleaned(&raw) {
-            Cleaned::Text(text) => Some(text),
-            Cleaned::Empty => None,
-            Cleaned::Secret => {
-                eprintln!(
-                    "osti loop: the retro's {name} for #{issue} looks like it holds a secret, so \
-                     osti posts nothing from it"
-                );
-                None
+                Cleaned::Empty
             }
         }
     }
@@ -1638,7 +1668,12 @@ fn plain_settings(dir: &Path) -> Option<Vec<(String, &'static str)>> {
         .filter_map(|key| Some(key.strip_prefix("filter.")?.rsplit_once('.')?.0.to_owned()))
         .collect();
     for name in names {
-        for (key, value) in [("clean", ""), ("process", ""), ("required", "false")] {
+        for (key, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
             settings.push((format!("filter.{name}.{key}"), value));
         }
     }

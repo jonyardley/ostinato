@@ -3754,6 +3754,22 @@ fn loop_issue_files_nothing_from_an_empty_linked_oversized_or_secret_retro() -> 
                 lesson("product", &format!("key {key}"))
             ),
         ),
+        (
+            "retro-secret-loop",
+            format!(
+                "{}\n{}",
+                lesson("loop", &format!("token {token}")),
+                lesson("product", "PRODUCT-LESSON")
+            ),
+        ),
+        (
+            "retro-secret-product",
+            format!(
+                "{}\n{}",
+                lesson("loop", "LOOP-LESSON"),
+                lesson("product", &format!("key {key}"))
+            ),
+        ),
     ];
     for (name, retro) in cases {
         let (world, run) = retro_run(name, retro, "true")?;
@@ -3829,7 +3845,197 @@ fn loop_issue_ignores_a_retro_that_commits_or_edits_a_file() -> TestResult {
         clear_git_vars(&mut log);
         let subjects = String::from_utf8(log.output()?.stdout)?;
         assert!(!subjects.contains("Retro commit"), "{name}: {subjects}");
+        git(&run.worktree, &["diff", "--quiet", "HEAD"])?;
+        assert!(!run.worktree.join("r.txt").exists(), "{name}");
     }
+    Ok(())
+}
+
+/// Shell, run first in a retro, that keeps the commit the checkers passed.
+const REVIEWED: &str = "mkdir -p .ostinato && git rev-parse HEAD > .ostinato/reviewed";
+
+#[test]
+fn loop_issue_pushes_the_reviewed_commit_when_the_retro_commits() -> TestResult {
+    let fakes = Fakes {
+        retro: format!("{REVIEWED}\necho r > r.txt\ngit add r.txt\n{COMMIT} -m 'Retro commit'"),
+        ..Fakes::default()
+    };
+    let world = bare_origin("retro-commits-pushed", &fakes)?;
+    transcript(&world)?;
+    let run = run_in(&world, &[])?;
+    drafted(&world, &run)?;
+    let reviewed = std::fs::read_to_string(run.worktree.join(".ostinato/reviewed"))?;
+    assert_eq!(origin_head(&world)?.as_deref(), Some(reviewed.trim()));
+    assert_eq!(branch_head(&world)?, reviewed.trim());
+    Ok(())
+}
+
+/// Checks the run parked with `no_draft` once the retro's change could
+/// not be put back, and opened no draft.
+fn not_put_back(world: &World, run: &Run) -> TestResult {
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("parked with no_draft")
+            && run
+                .stderr
+                .contains("the retro changed the work and osti could not put it back"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("gh pr create"), "{}", run.calls);
+    assert!(!run.calls.contains("gh issue create"), "{}", run.calls);
+    let lines = world.lines()?;
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("parked attempt=1 reason=no_draft")),
+        "{lines:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_when_the_retro_s_branch_cannot_be_put_back() -> TestResult {
+    let retro = format!(
+        "{}\n{COMMIT} -m 'Retro commit'\n\
+         touch \"$(git rev-parse --git-common-dir)/refs/heads/loop/7.lock\"",
+        lesson("loop", "LOOP")
+    );
+    let (world, run) = retro_run("retro-locked", retro, "true")?;
+    not_put_back(&world, &run)?;
+    assert!(
+        run.stderr.contains("git update-ref failed"),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_when_the_retro_leaves_a_claude_file_after_the_put_back() -> TestResult {
+    let retro = format!("{COMMIT} -m 'Retro commit'\necho obey > CLAUDE.md");
+    let (world, run) = retro_run("retro-claude-file", retro, "true")?;
+    not_put_back(&world, &run)?;
+    assert!(run.stderr.contains("afterwards it still"), "{}", run.stderr);
+    assert!(run.worktree.join("CLAUDE.md").exists());
+    Ok(())
+}
+
+#[test]
+fn loop_issue_ignores_a_retro_its_watch_stopped_and_puts_its_change_back() -> TestResult {
+    let retro = format!(
+        "{REVIEWED}\n{}\n{}\n{COMMIT} -m 'Retro commit'",
+        lesson("loop", "LOOP-LESSON"),
+        lesson("product", "PRODUCT-LESSON")
+    );
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\necho DIFF-MARK > a.txt\ngit add a.txt\n{COMMIT} -m 'Add the thing'\n{STARTED}"
+        ),
+        retro,
+        ..Fakes::default()
+    };
+    let world = bare_origin("retro-watched", &fakes)?;
+    transcript(&world)?;
+    let last = world.dir.join("agents-last.json");
+    let mut listed: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&last)?)?;
+    let retro = listed
+        .iter_mut()
+        .filter_map(serde_json::Value::as_object_mut)
+        .find(|entry| entry.get("sessionId").and_then(serde_json::Value::as_str) == Some(RETRO))
+        .ok_or("no retro listed")?;
+    retro.insert("state".into(), "pondering".into());
+    std::fs::write(&last, serde_json::to_string(&listed)?)?;
+    let run = run_in(&world, &[])?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stderr.contains("ignored the retro"), "{}", run.stderr);
+    assert!(!run.calls.contains("gh issue create"), "{}", run.calls);
+    let body = std::fs::read_to_string(world.dir.join("pr-body"))?;
+    assert!(
+        body.contains("Built it.") && !body.contains("## Retro") && !body.contains("PRODUCT"),
+        "{body}"
+    );
+    let reviewed = std::fs::read_to_string(run.worktree.join(".ostinato/reviewed"))?;
+    assert_eq!(branch_head(&world)?, reviewed.trim());
+    assert_eq!(origin_head(&world)?.as_deref(), Some(reviewed.trim()));
+    let lines = world.lines()?;
+    assert!(
+        lines.iter().any(|line| line.starts_with("draft attempt=1"))
+            && !lines
+                .iter()
+                .any(|line| line.contains("stage=retro") || line.contains("parked")),
+        "{lines:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_retro_that_cannot_start() -> TestResult {
+    let (world, run) = retro_run("retro-no-start", "echo nope >&2; exit 3".to_owned(), "true")?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("parked with session_failed"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("gh pr create"), "{}", run.calls);
+    assert!(
+        world
+            .lines()?
+            .iter()
+            .any(|line| line.starts_with("parked attempt=1 reason=session_failed")),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_ends_the_attempt_when_the_retro_cannot_be_stopped() -> TestResult {
+    let fakes = Fakes {
+        stop: "[ \"$2\" = 3d4e5f6a ] && { echo 'no such session' >&2; exit 3; }; ",
+        ..Fakes::default()
+    };
+    let (world, run) = checked_run("retro-unstoppable", &fakes, &[])?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains(
+            "#7's retro ended, but osti opened no draft; osti could not stop session 3d4e5f6a"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("gh pr create"), "{}", run.calls);
+    assert!(
+        world
+            .lines()?
+            .iter()
+            .any(|line| line.starts_with("attempt_ended attempt=1 outcome=failed")),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_cancels_the_attempt_when_stopped_during_the_retro() -> TestResult {
+    let (world, run) = retro_run("retro-interrupted", "kill -TERM $PPID".to_owned(), "true")?;
+    assert!(
+        run.stderr
+            .contains("osti loop was stopped while #7's retro ran"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.calls.contains("gh pr create"), "{}", run.calls);
+    assert!(
+        world
+            .lines()?
+            .iter()
+            .any(|line| line.starts_with("attempt_ended attempt=1 outcome=cancelled")),
+        "{}",
+        run.stderr
+    );
     Ok(())
 }
 
