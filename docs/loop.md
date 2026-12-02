@@ -515,34 +515,46 @@ Starting a session, has both commands and this rule.
 
 Start here before designing anything that keeps one session's work from
 steering another, or from steering osti. Treat every session, builder or
-checker, as able to write all of the following, and let nothing it
-leaves reach another session except a commit osti has checked.
+checker, as able to write all of the following. What it leaves reaches
+another session or osti only by three routes, each checked: a commit,
+the hand-over note, which feeds the reviewer and QA briefs, and the
+outbox in `.ostinato/`, which osti drains into the record (docs/guards.md).
 
 - **Its own folder.** Every file, tracked, untracked or ignored, nested
   repositories, and index flags such as skip-worktree. The checkers never
   run there: each gets its own clone of the checked commit.
 - **Its commits.** Anything committed, Claude files, `.claude`, links and
   submodules included. The diff check parks these `needs_decision`.
-- **Git's shared storage.** A worktree shares refs and objects with the
-  main checkout, and the sandbox leaves both writable so commits work; it
-  denies only config, hooks and commondir. A replace ref or a forged
-  object there changes what git shows without changing any hash, so osti
-  reads it with replace refs off and copies from it only by a clone over
-  `file://`, which hashes every object.
+- **Git's shared storage.** A worktree shares the main checkout's `.git`,
+  and the sandbox leaves refs, objects, HEAD, the index, logs,
+  `packed-refs` and `info/` writable so commits work. It denies config,
+  `config.worktree` and hooks there, and `commondir`, `gitdir` and
+  `config.worktree` in every admin folder. A replace ref, a graft, a
+  commit graph or a forged object changes what git shows without changing
+  any hash, so osti reads with replace refs, grafts and the commit graph
+  off, and copies only by a clone over `file://`, which hashes every
+  object.
 - **Programs it starts.** One may outlive the session and keep writing
-  wherever the sandbox let it. A path one session used is never reused
-  for another, which is why the reviewer and QA have separate clones.
+  wherever the sandbox let it. The reviewer and QA have separate clones
+  so that one cannot write into the other's. A later attempt reuses a
+  checker's path once osti has removed the old folder, so a program left
+  running from an earlier attempt could still write there.
 - **Programs it wrote.** QA runs the builder's code, and that code can
   write files during QA's session and remove them before osti looks.
+- **The temporary folder** and `~/.cargo/advisory-dbs`, both writable
+  and shared between sessions, so no design trusts a file there.
 - **Claude's memory.** Claude Code keys its memory folder to the main
   checkout, so every session would share one file. Loop sessions start
   with it off.
 
-What a session cannot reach: the GitHub API or any token, the owner's
-main checkout outside its own folder, `ostinato/` on origin/main, and the
-state folders osti does its GitHub work in, as Identity and the sandbox
-says. A new route a review finds goes into this list in the same pull
-request as its fix.
+A session can also read the owner's main checkout and `~/.claude`, apart
+from `settings.json`, as docs/guards.md says. It cannot write the main
+checkout outside `.git`, `ostinato/` on origin/main, the record files,
+the session marker, or the state folders osti does its GitHub work in,
+and cannot reach the GitHub API. It holds no token, but an older
+session's token left in `~/.claude/session-env` is readable, as
+docs/guards.md, Env files written before #101, says. A new route a
+review finds goes into this list in the same pull request as its fix.
 
 ## Known limits
 
