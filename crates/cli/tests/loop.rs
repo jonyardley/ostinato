@@ -1798,6 +1798,15 @@ fn ended(code: &str, outcome: &str, stopped: Option<&str>) -> Vec<String> {
     ]
 }
 
+/// `lines` with the run's end saying the park `code` stopped the run.
+fn stopped_by(mut lines: Vec<String>, code: &str) -> Vec<String> {
+    if let Some(end) = lines.last_mut() {
+        end.push_str(" stopped=");
+        end.push_str(code);
+    }
+    lines
+}
+
 /// The lines of attempt 1 once its builder, reviewer and QA finished, then
 /// `events` for all three sessions, then the run's end.
 fn checked_then(events: &[&str]) -> Vec<String> {
@@ -1905,7 +1914,7 @@ fn loop_issue_parks_a_session_that_fails_to_start() -> TestResult {
             "picked attempt=1",
             "parked attempt=1 reason=session_failed",
             "attempt_ended attempt=1 outcome=parked",
-            "run_ended attempts=1",
+            "run_ended attempts=1 stopped=session_failed",
         ],
     )?;
     assert!(run.stderr.contains("it broke"), "{}", run.stderr);
@@ -2067,7 +2076,11 @@ fn loop_issue_parks_a_session_waiting_at_a_prompt() -> TestResult {
         &world,
         &run,
         ParkCode::PermissionPrompt,
-        &as_strs(&ended("permission_prompt", "parked", None)),
+        &as_strs(&ended(
+            "permission_prompt",
+            "parked",
+            Some("permission_prompt"),
+        )),
     )?;
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert_eq!(comment, question(ParkCode::PermissionPrompt));
@@ -2169,7 +2182,7 @@ fn loop_issue_rides_out_three_missing_looks_then_parks_with_no_process() -> Test
         &world,
         &run,
         ParkCode::NoProcess,
-        &as_strs(&ended("no_process", "parked", None)),
+        &as_strs(&ended("no_process", "parked", Some("no_process"))),
     )?;
     assert!(!run.stderr.contains("full id"), "{}", run.stderr);
     Ok(())
@@ -2187,7 +2200,7 @@ fn loop_issue_keeps_the_short_id_and_says_so_when_it_never_finds_the_full_one() 
             "picked attempt=1",
             "parked attempt=1 reason=no_process sessions=[0a1b2c3d]",
             "attempt_ended attempt=1 outcome=parked sessions=[0a1b2c3d]",
-            "run_ended attempts=1",
+            "run_ended attempts=1 stopped=no_process",
         ],
     )?;
     assert!(
@@ -2258,7 +2271,7 @@ fn loop_issue_parks_with_no_worktree_when_git_cannot_make_it() -> TestResult {
             "picked attempt=1",
             "parked attempt=1 reason=no_worktree",
             "attempt_ended attempt=1 outcome=parked",
-            "run_ended attempts=1",
+            "run_ended attempts=1 stopped=no_worktree",
         ]
     );
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
@@ -2416,14 +2429,15 @@ fn ci_parks(
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert!(run.calls.contains("gh pr create"), "{}", run.calls);
     let parked = format!("parked attempt=1 reason={}", code.as_str());
-    assert_eq!(
-        world.lines()?,
-        checked_then(&[
-            "draft attempt=1",
-            &parked,
-            "attempt_ended attempt=1 outcome=parked"
-        ])
-    );
+    let mut lines = checked_then(&[
+        "draft attempt=1",
+        &parked,
+        "attempt_ended attempt=1 outcome=parked",
+    ]);
+    if code.ends_run() {
+        lines = stopped_by(lines, code.as_str());
+    }
+    assert_eq!(world.lines()?, lines);
     let asked = format!("osti opened the draft pull request #12. {asked}");
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert!(comment.starts_with(&asked), "{comment}");
@@ -2755,7 +2769,8 @@ fn loop_issue_parks_a_fix_that_changes_the_ci_workflows() -> TestResult {
     let parked = "parked attempt=1 reason=needs_decision";
     let events = [parked, "attempt_ended attempt=1 outcome=parked"];
     let fixed = [("fixed", FIX[0])];
-    assert_eq!(world.lines()?, ci_rounds_then(&BEFORE_CI, &fixed, &events));
+    let lines = ci_rounds_then(&BEFORE_CI, &fixed, &events);
+    assert_eq!(world.lines()?, stopped_by(lines, "needs_decision"));
     assert_eq!(count(&run, "claude --bg reviewer"), 1, "{}", run.calls);
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert!(comment.contains("under .github"), "{comment}");
@@ -2784,7 +2799,8 @@ fn loop_issue_parks_a_builder_commit_that_changes_the_ci_workflows() -> TestResu
         "parked attempt=1 reason=needs_decision",
         "attempt_ended attempt=1 outcome=parked",
     ];
-    assert_eq!(world.lines()?, rounds_then(&staged, &parked));
+    let lines = rounds_then(&staged, &parked);
+    assert_eq!(world.lines()?, stopped_by(lines, "needs_decision"));
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert!(
         comment.starts_with("The builder's commits change a file under .github"),
@@ -2968,6 +2984,12 @@ fn loop_issue_parks_after_the_draft_when_ci_does_not_finish_in_time() -> TestRes
 /// before any draft, asking `asked`.
 fn no_draft(world: &World, run: &Run, asked: &str) -> TestResult {
     parked_with(world, run, asked, &checked_park("no_draft"))
+}
+
+/// [`no_draft`] for a park whose cause, GitHub or the agent, ends the run.
+fn no_draft_stops(world: &World, run: &Run, asked: &str) -> TestResult {
+    let lines = stopped_by(checked_park("no_draft"), "no_draft");
+    parked_with(world, run, asked, &lines)
 }
 
 /// [`no_draft`] for a park on QA's verdict, before the retro ran.
@@ -3231,7 +3253,7 @@ fn loop_issue_parks_before_the_draft_when_its_push_fails() -> TestResult {
     let run = run_in(&world, &[]);
     std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o755))?;
     let run = run?;
-    no_draft(
+    no_draft_stops(
         &world,
         &run,
         "osti could not push the builder's last commit to `loop/7` on GitHub",
@@ -3270,7 +3292,7 @@ fn loop_issue_parks_before_the_draft_in_a_shallow_checkout() -> TestResult {
         ..Fakes::default()
     };
     let (world, run) = run("shallow", &fakes)?;
-    no_draft(&world, &run, "osti could not open the draft pull request")?;
+    no_draft_stops(&world, &run, "osti could not open the draft pull request")?;
     assert!(run.stderr.contains("shallow"), "{}", run.stderr);
     Ok(())
 }
@@ -3299,14 +3321,12 @@ fn loop_issue_reads_closing_keywords_past_a_planted_remote_main() -> TestResult 
 fn draft_parks(world: &World, run: &Run, asked: &str, read_ci: bool) -> TestResult {
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert_eq!(run.calls.contains("check-runs"), read_ci, "{}", run.calls);
-    assert_eq!(
-        world.lines()?,
-        checked_then(&[
-            "draft attempt=1",
-            "parked attempt=1 reason=needs_decision",
-            "attempt_ended attempt=1 outcome=parked"
-        ])
-    );
+    let lines = checked_then(&[
+        "draft attempt=1",
+        "parked attempt=1 reason=needs_decision",
+        "attempt_ended attempt=1 outcome=parked",
+    ]);
+    assert_eq!(world.lines()?, stopped_by(lines, "needs_decision"));
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert!(comment.starts_with(asked), "{comment}");
     assert!(comment.contains("#12"), "{comment}");
@@ -3424,7 +3444,8 @@ fn loop_issue_says_a_draft_may_be_open_when_gh_answers_without_a_link() -> TestR
     };
     let (world, run) = run("no-link", &fakes)?;
     assert_eq!(run.code, Some(1), "{}", run.stderr);
-    assert_eq!(world.lines()?, checked_park("no_draft"));
+    let lines = stopped_by(checked_park("no_draft"), "no_draft");
+    assert_eq!(world.lines()?, lines);
     let comment = std::fs::read_to_string(world.dir.join("comment"))?;
     assert!(
         comment.starts_with("osti asked GitHub to open the draft pull request for this issue"),
@@ -4014,7 +4035,7 @@ fn loop_issue_parks_a_fix_round_that_changes_a_claude_file() -> TestResult {
         &run,
         "The commits from the fix session in round 1 change a CLAUDE.md file, a file under \
          .claude",
-        &rounds_then(&staged, &events),
+        &stopped_by(rounds_then(&staged, &events), "needs_decision"),
     )?;
     assert_eq!(count(&run, "claude --bg reviewer"), 1, "{}", run.calls);
     Ok(())
@@ -5175,7 +5196,7 @@ fn loop_issue_needs_a_human_build_when_the_builder_changes_claude_files() -> Tes
              link or a submodule, which could give the reviewer and QA instructions of their own, so osti \
              started no reviewer and opened no draft. An issue that changes them needs a human \
              build",
-            &built_parked("needs_decision"),
+            &stopped_by(built_parked("needs_decision"), "needs_decision"),
         )?;
     }
     Ok(())
@@ -5288,23 +5309,63 @@ fn loop_takes_a_second_ready_issue_after_a_draft() -> TestResult {
     Ok(())
 }
 
+/// [`ready_run`] with issue 7's builder waiting on `on`, as Claude Code
+/// says it, where the fixture has it at a permission prompt.
+fn ready_run_waiting(name: &str, fakes: &Fakes, on: &str) -> Result<(World, Run), Box<dyn Error>> {
+    let world = world(name, fakes, TOML)?;
+    for entry in std::fs::read_dir(&world.dir)? {
+        let path = entry?.path();
+        let file = path.file_name().and_then(|file| file.to_str());
+        let json = path.extension().is_some_and(|ext| ext == "json");
+        if json && file.is_some_and(|file| file.starts_with("agents-")) {
+            let list = std::fs::read_to_string(&path)?;
+            let waiting = format!("\"waitingFor\": \"{on}\"");
+            std::fs::write(
+                &path,
+                list.replace("\"waitingFor\":\"permission prompt\"", &waiting),
+            )?;
+        }
+    }
+    transcript(&world)?;
+    checkers_pass_eight(&world)?;
+    let run = run_ready(&world, &[])?;
+    Ok((world, run))
+}
+
 #[test]
 fn loop_takes_the_next_ready_issue_after_a_park() -> TestResult {
     let fakes = two_ready(&["7:issue-12", "8:issue-7", "8:issue-8"]);
-    let (world, run) = ready_run("next-after-park", &fakes, TOML)?;
+    let (world, run) = ready_run_waiting("next-after-park", &fakes, "input needed")?;
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    let parked = "handwritten-daily-notes#7 parked with permission_prompt";
+    let parked = "handwritten-daily-notes#7 parked with input_needed";
     assert!(run.stderr.contains(parked), "{}", run.stderr);
     let drafted = "handwritten-daily-notes#8's draft pull request #13 passed CI";
     assert!(run.stderr.contains(drafted), "{}", run.stderr);
     let mut want = vec![
         "run_started".to_owned(),
         "picked attempt=1".to_owned(),
-        format!("parked attempt=1 reason=permission_prompt sessions=[{SESSION}]"),
+        format!("parked attempt=1 reason=input_needed sessions=[{SESSION}]"),
         format!("attempt_ended attempt=1 outcome=parked sessions=[{SESSION}]"),
     ];
     want.extend(draft_lines("1"));
     want.push("run_ended attempts=2".to_owned());
+    assert_eq!(world.lines()?, want);
+    Ok(())
+}
+
+#[test]
+fn loop_ends_the_run_at_a_sandbox_park_and_leaves_the_next_issue() -> TestResult {
+    let fakes = two_ready(&["7:issue-12", "8:issue-7", "8:issue-8"]);
+    let (world, run) = ready_run_waiting("sandbox-ends", &fakes, "sandbox request")?;
+    ended_at_seven(&world, &run, "parked with sandbox_request");
+    assert!(!run.calls.contains("loop/8"), "{}", run.calls);
+    let want = [
+        "run_started".to_owned(),
+        "picked attempt=1".to_owned(),
+        format!("parked attempt=1 reason=sandbox_request sessions=[{SESSION}]"),
+        format!("attempt_ended attempt=1 outcome=parked sessions=[{SESSION}]"),
+        "run_ended attempts=1 stopped=sandbox_request".to_owned(),
+    ];
     assert_eq!(world.lines()?, want);
     Ok(())
 }
@@ -5435,7 +5496,7 @@ fn loop_ends_the_run_at_a_park_every_later_draft_would_meet() -> TestResult {
     assert_eq!(lines.first().map(String::as_str), Some("run_started"));
     assert_eq!(
         lines.last().map(String::as_str),
-        Some("run_ended attempts=1")
+        Some("run_ended attempts=1 stopped=needs_decision")
     );
     assert_eq!(lines.iter().filter(|l| l.starts_with("picked")).count(), 1);
     Ok(())
@@ -5460,7 +5521,7 @@ fn loop_ends_the_run_when_a_session_fails_to_start() -> TestResult {
     let lines = world.lines()?;
     assert_eq!(
         lines.last().map(String::as_str),
-        Some("run_ended attempts=1")
+        Some("run_ended attempts=1 stopped=session_failed")
     );
     Ok(())
 }
@@ -5653,7 +5714,7 @@ fn loop_fails_a_run_whose_attempts_all_parked() -> TestResult {
         agents: &["issue-12"],
         ..Fakes::default()
     };
-    let (world, run) = ready_run("all-parked", &fakes, TOML)?;
+    let (world, run) = ready_run_waiting("all-parked", &fakes, "input needed")?;
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert!(
         error_line(&run).contains("the run made 1 attempts and none ended in a draft"),

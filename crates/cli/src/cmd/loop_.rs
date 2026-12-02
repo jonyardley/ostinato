@@ -258,10 +258,9 @@ impl Setup<'_> {
                     drafts += 1;
                     None
                 }
-                Some(End::NoAttempt) => None,
                 Some(End::SpendCapped) => Some(Some(Stop::SpendCap)),
-                Some(End::Parked(code)) if !ends_run(code) => None,
-                Some(End::Parked(code) | End::Halted(code)) => Some(Stop::after_park(code)),
+                Some(End::NoAttempt | End::Parked) => None,
+                Some(End::Halted(code)) => Some(Some(Stop::Park(code))),
                 Some(End::Failed) | None => Some(None),
             };
             if let Some(stop) = ends {
@@ -303,19 +302,21 @@ impl Unready {
     }
 }
 
-/// Whether a park ends the whole run rather than going on to the next
-/// issue: a limit, a worktree osti could not make, a session that could
-/// not start or vanished, or a decision that every later draft would need
-/// too.
-fn ends_run(code: ParkCode) -> bool {
-    code.stops_run()
-        || matches!(
+/// A park's code, and whether this time its cause would meet every later
+/// issue too, as a failure to reach GitHub or act as the agent does.
+#[derive(Clone, Copy)]
+struct Cause {
+    code: ParkCode,
+    whole_run: bool,
+}
+
+impl From<ParkCode> for Cause {
+    fn from(code: ParkCode) -> Self {
+        Self {
             code,
-            ParkCode::NoWorktree
-                | ParkCode::NeedsDecision
-                | ParkCode::SessionFailed
-                | ParkCode::NoProcess
-        )
+            whole_run: false,
+        }
+    }
 }
 
 /// What every attempt in one run shares.
@@ -636,18 +637,9 @@ impl ParkIn<'_> {
         let opened = Opened::Draft(pr);
         if let Err((asked, why, whole_run)) = self.push_ff(agent, Some(pushed), &checked) {
             let asked = Some((asked.as_str(), asked.as_str()));
-            let said = self.park(
-                ParkCode::NoDraft,
-                opened,
-                asked,
-                Some(&why),
-                sessions,
-                priced,
-            );
-            if whole_run {
-                self.log.halt();
-            }
-            return Err(said);
+            let code = ParkCode::NoDraft;
+            let cause = Cause { code, whole_run };
+            return Err(self.park(cause, opened, asked, Some(&why), sessions, priced));
         }
         if let Err(why) = self.github_caught_up(agent, pr, &checked, watch.interrupt) {
             let asked = unconfirmed(pr);
@@ -1211,7 +1203,7 @@ impl ParkIn<'_> {
         let asked = Some((asked.as_str(), asked.as_str()));
         let code = ParkCode::NoDraft;
         let said = self.park(code, Opened::Not, asked, Some(&why), sessions, priced);
-        if let Some(End::Parked(_)) = self.log.end.get() {
+        if let Some(End::Parked) = self.log.end.get() {
             self.log.end.set(Some(End::SpendCapped));
         }
         Some(said)
@@ -2089,12 +2081,12 @@ impl ParkIn<'_> {
         built: &Built<'_>,
         interrupt: &Interrupt,
         opened: Opened,
-        (code, asked, detail): (ParkCode, &str, &str),
+        (cause, asked, detail): (impl Into<Cause>, &str, &str),
     ) -> Box<dyn Error> {
         if !interrupt.raised() {
             return self
                 .park(
-                    code,
+                    cause,
                     opened,
                     Some((asked, asked)),
                     Some(detail),
@@ -2139,24 +2131,25 @@ impl ParkIn<'_> {
         interrupt: &Interrupt,
     ) -> Result<(AgentGh, u64), Box<dyn Error>> {
         let (log, settings) = (self.log, self.settings);
-        let park = |opened, code, asked: &str, detail: &str| {
+        let park = |opened, code: ParkCode, asked: &str, detail: &str| {
             self.stop_or_park(built, interrupt, opened, (code, asked, detail))
+        };
+        let no_draft = |opened, whole_run, asked: &str, detail: &str| {
+            let cause = Cause {
+                code: ParkCode::NoDraft,
+                whole_run,
+            };
+            self.stop_or_park(built, interrupt, opened, (cause, asked, detail))
         };
         let agent = match self.agent() {
             Ok(agent) => agent,
             Err(err) => {
                 let why = format!("could not act as the agent: {err}");
-                let parked = park(Opened::Not, ParkCode::NoDraft, NOT_OPENED, &why);
-                log.halt();
-                return Err(parked);
+                return Err(no_draft(Opened::Not, true, NOT_OPENED, &why));
             }
         };
         if let Err((asked, detail, whole_run)) = self.push_branch(&agent, checked) {
-            let parked = park(Opened::Not, ParkCode::NoDraft, &asked, &detail);
-            if whole_run {
-                log.halt();
-            }
-            return Err(parked);
+            return Err(no_draft(Opened::Not, whole_run, &asked, &detail));
         }
         let head = checked;
         let branches = Branches {
@@ -2173,9 +2166,7 @@ impl ParkIn<'_> {
             Ok(draft) => draft,
             Err(err) => {
                 let why = format!("could not open the draft: {err}");
-                let parked = park(Opened::Unknown, ParkCode::NoDraft, MAY_BE_OPEN, &why);
-                log.halt();
-                return Err(parked);
+                return Err(no_draft(Opened::Unknown, true, MAY_BE_OPEN, &why));
             }
         };
         let pr = draft.pr.number;
@@ -2722,7 +2713,7 @@ impl RunLog {
 #[derive(Clone, Copy)]
 enum End {
     Draft,
-    Parked(ParkCode),
+    Parked,
     Halted(ParkCode),
     SpendCapped,
     NoAttempt,
@@ -2813,9 +2804,9 @@ impl Log {
         Ok(())
     }
 
-    /// Marks a park as one whose cause would meet every later issue too.
-    fn halt(&self) {
-        if let Some(End::Parked(code)) = self.end.get() {
+    /// Marks a park as one that ends the run, with its code.
+    fn halt(&self, code: ParkCode) {
+        if let Some(End::Parked) = self.end.get() {
             self.end.set(Some(End::Halted(code)));
         }
     }
@@ -2866,7 +2857,7 @@ impl ParkIn<'_> {
     /// code's. `opened` is where the draft stands.
     fn park(
         &self,
-        code: ParkCode,
+        cause: impl Into<Cause>,
         opened: Opened,
         asked: Option<(&str, &str)>,
         detail: Option<&str>,
@@ -2874,8 +2865,12 @@ impl ParkIn<'_> {
         priced: &BTreeMap<String, f64>,
     ) -> String {
         let log = self.log;
-        log.end.set(Some(End::Parked(code)));
-        let (mut lines, _) = park_lines(log.stamp(), log.attempt(sessions), code, detail, priced);
+        let Cause { code, whole_run } = cause.into();
+        log.end.set(Some(End::Parked));
+        if whole_run || code.ends_run() {
+            log.halt(code);
+        }
+        let mut lines = park_lines(log.stamp(), log.attempt(sessions), code, detail, priced);
         let (open, at) = (self.draft.get(), self.at());
         let recorded =
             asked.map_or_else(|| code.question(detail, &at), |(_, kept)| kept.to_owned());

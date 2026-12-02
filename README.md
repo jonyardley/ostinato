@@ -204,10 +204,15 @@ corrections from you, a lower cost per merge.
 ## When it stops
 
 A session parks when it needs something only you have (a key, a sign-in,
-a device), when the plan does not say, when it is stuck twice, or when
-it meets a permission prompt. The issue gets the needs-owner label and
-one plain question, and the loop takes the next ready issue. Answer, add
-the ready label again, and the loop picks it back up.
+a device), when the plan does not say, or when it is stuck twice. The
+issue gets the needs-owner label and one plain question, and the loop
+takes the next ready issue. Answer, add the ready label again, and the
+loop picks it back up.
+
+A park that every later issue would meet too ends the run instead: a
+permission prompt, a sandbox request, a session that failed or vanished,
+a worktree osti could not make, or a decision every draft would need.
+The run record names the park that stopped it.
 
 A limit stops the whole run: 3 hours in one session, 45 minutes of
 silence, 3 issues, $150 of spend in 24 hours at API prices, or the

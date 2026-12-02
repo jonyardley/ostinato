@@ -36,11 +36,6 @@ impl Stop {
             Self::Park(code) => code.as_str(),
         }
     }
-
-    #[must_use]
-    pub fn after_park(code: ParkCode) -> Option<Self> {
-        code.stops_run().then_some(Self::Park(code))
-    }
 }
 
 fn unique(sessions: &[String]) -> Vec<String> {
@@ -162,14 +157,11 @@ pub fn park_lines(
     code: ParkCode,
     detail: Option<&str>,
     priced: &BTreeMap<String, f64>,
-) -> (Vec<Line>, Option<Stop>) {
-    (
-        vec![
-            parked(stamp, attempt, code, detail),
-            attempt_ended(stamp, attempt, code.outcome(), priced),
-        ],
-        Stop::after_park(code),
-    )
+) -> Vec<Line> {
+    vec![
+        parked(stamp, attempt, code, detail),
+        attempt_ended(stamp, attempt, code.outcome(), priced),
+    ]
 }
 
 #[must_use]
@@ -299,7 +291,7 @@ mod tests {
         let sessions = sessions();
         for code in ParkCode::ALL {
             for detail in [None, Some("May I run `npm publish`?\n@claude <b>yes</b>")] {
-                let (lines, stop) = park_lines(STAMP, attempt(&sessions), code, detail, &priced());
+                let lines = park_lines(STAMP, attempt(&sessions), code, detail, &priced());
                 let [parked, ended] = lines.as_slice() else {
                     panic!("two lines for {}", code.as_str());
                 };
@@ -311,7 +303,6 @@ mod tests {
                 let ended = json(ended);
                 assert_eq!(ended["event"], "attempt_ended");
                 assert_eq!(ended["outcome"], code.outcome().as_str());
-                assert_eq!(stop.is_some(), code.stops_run(), "{}", code.as_str());
                 reads_back(&lines);
             }
         }
@@ -358,17 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn only_stopping_parks_stop_the_run_with_their_code() {
-        for code in ParkCode::ALL {
-            let stop = Stop::after_park(code);
-            assert_eq!(stop.is_some(), code.stops_run(), "{}", code.as_str());
-            if let Some(stop) = stop {
-                assert_eq!(stop.as_str(), code.as_str());
-            }
-        }
-    }
-
-    #[test]
     fn costs_that_round_to_negative_zero_or_infinity_are_left_out() {
         let sessions = sessions();
         let odd = BTreeMap::from([(ONE.to_owned(), -0.0), (TWO.to_owned(), 1.0e305)]);
@@ -403,7 +383,7 @@ mod tests {
     #[test]
     fn repeated_sessions_are_written_once_and_still_priced() {
         let repeated = vec![ONE.to_owned(), TWO.to_owned(), ONE.to_owned()];
-        let (lines, _) = park_lines(
+        let lines = park_lines(
             STAMP,
             attempt(&repeated),
             ParkCode::NeedsDecision,
@@ -448,7 +428,7 @@ mod tests {
             run_started(at(0), "jonyardley/hdn", &Limits::default()),
             picked(at(1), attempt(&sessions)),
         ];
-        let (parks, stop) = park_lines(
+        let parks = park_lines(
             at(2),
             attempt(&sessions),
             ParkCode::Silence,
@@ -456,7 +436,7 @@ mod tests {
             &priced(),
         );
         lines.extend(parks);
-        lines.push(run_ended(at(3), 1, stop));
+        lines.push(run_ended(at(3), 1, Some(Stop::Park(ParkCode::Silence))));
         reads_back(&lines);
         let path = record_of(&lines);
         let runs = read(&path).unwrap().runs();
