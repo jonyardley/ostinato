@@ -164,6 +164,6 @@ jobs:
           fi
           id=${found%% *}
           check "repos/$GH_REPO/releases/$id"
-          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false > /dev/null
           trap - EXIT
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false > /dev/null
           check "repos/$GH_REPO/releases/tags/$TAG"
