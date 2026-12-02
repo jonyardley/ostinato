@@ -27,25 +27,32 @@ that stops a merge.
   view` in the command's folder, with the same pull request and `-R`. It
   refuses a ready that names no pull request number or URL, one whose
   command changes folder (`cd`, `pushd`, `popd`, `chdir`, `env -C`) or
-  sets `GH_REPO` and does not name the repo,
-  and one whose description gh cannot fetch within 20 seconds. `gh pr
+  sets `GH_REPO`, `GH_HOST`, `GIT_DIR` or `GIT_WORK_TREE` and does not
+  name the repo, and one whose description gh cannot fetch within 20
+  seconds. `gh pr
   ready --undo` always passes.
 - A GitHub API call, through gh, curl or anything else, that marks a pull
   request ready or merges one: the GraphQL mutations
   markPullRequestReadyForReview, mergePullRequest,
   enablePullRequestAutoMerge and enqueuePullRequest, `pulls/N/merge`, and
-  `pulls/N` with `draft=`. Also `gh api graphql` reading its query from a
-  file, always, and in a command that mentions ready or merge, a `gh api`
-  call with a variable or substitution in it.
+  `pulls/N` with `draft=`, with or without a query string. Also `gh api
+  graphql` reading its query from a file or with a variable or
+  substitution anywhere in the command, always, and in a command that
+  mentions ready or merge, any `gh api` call with a variable or
+  substitution in it.
 - A pr subcommand or gh command the shell computes, such as `gh pr $x` or
   `gh pr {mer,}ge`, and gh or `gh pr` run with no command the hook can
   see, as under `xargs` or `find -exec`.
 - zsh's `=gh` counts as gh, and `hash -p` in a command that mentions gh is
   refused, since it gives gh another name.
-- In a command that mentions ready or merge (or uses `$'...'` or
-  `$"..."`), anything that could name a command the hook cannot see:
+- In a command that mentions ready or merge (or opens a `$'...'` or
+  `$"..."` quote; a `$` inside another quote, as in `grep '^$'`, does not
+  count), anything that could name a command the hook cannot see:
   - a variable, backtick or pattern where a command's name goes, past
     any redirects and `time`'s options;
+  - a variable, backtick, pattern or brace in a word with `pr` or `api`
+    later in the same simple command, whatever comes before it, as in
+    `arch -arm64 $g pr merge 5`;
   - a variable or backtick in what a wrapper runs, such as `bash -c`,
     `env`, `xargs`, `timeout` or `find -exec`;
   - `eval`, `$'...'` and `$"..."`;
@@ -140,6 +147,11 @@ even in a message or comment, so pass long text by file (`git commit -F`,
   `printf 'g%sh' ... | sh`, is not caught, nor other shell expansion
   beyond variables and braces, such as `${x:-mer}ge` reading its default
   or arithmetic building a word.
+- `>| o $g pr merge 5` is not caught, because the hook reads the `|`
+  after `>` as the start of a new command.
+- `hash` with its flags run together, such as `hash -dp`, is not caught.
+- Further shell puzzles of this kind go on this list as known limits;
+  the hook does not grow to catch each one.
 - curl, or any HTTP client, given a token saved earlier can call the API
   with nothing the hook recognises, beyond the paths and mutation names
   above.

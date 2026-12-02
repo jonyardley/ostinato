@@ -19,7 +19,7 @@
 //! finds them. A pr subcommand or gh command the shell computes is refused,
 //! and when the command mentions ready or merge, so is anything that could
 //! name a command the hook cannot see: a variable or pattern where a
-//! command's name goes, an argument a wrapper such as `xargs` or `bash -c`
+//! command's name goes or before a pr or api word, an argument a wrapper such as `xargs` or `bash -c`
 //! runs, `eval`, `$'...'`, and, beside gh, `$(...)`, backticks, process
 //! substitution and git aliases. Scripts, existing aliases and extensions,
 //! and string building piped into a shell are known limits
@@ -174,6 +174,27 @@ fn is_assignment(text: &str) -> bool {
     name_end > 0
         && !text.starts_with(|c: char| c.is_ascii_digit())
         && (tail.starts_with('=') || tail.starts_with("+="))
+}
+
+/// `$'` or `$"` opening a quote in the command as written. Inside another
+/// quote, as in `'^$'` or `"cost 5$"`, the `$` is plain text.
+fn opens_dollar_quote(command: &str) -> bool {
+    let mut quote = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (None | Some('"'), '\\') => {
+                chars.next();
+            }
+            (None, '$') if chars.peek().is_some_and(|n| matches!(n, '\'' | '"')) => {
+                return true;
+            }
+            (None, '\'' | '"') => quote = Some(c),
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_computed(word: &str) -> bool {
@@ -374,9 +395,10 @@ fn ready_call(args: &[&str], moved: bool) -> Result<Option<ReadyCall>, Refusal> 
     }))
 }
 
-/// Reads one gh run, `args` its arguments to the end of the segment,
-/// adding any `gh pr ready` to `readies`.
+/// Reads one gh run, `args` its arguments to the end of the segment and
+/// `text` the whole command, adding any `gh pr ready` to `readies`.
 fn check_gh(
+    text: &str,
     args: &[&str],
     strict: bool,
     moved: bool,
@@ -423,6 +445,10 @@ fn check_gh(
             "a gh api call in a command that mentions ready or merge uses a variable or a \
              substitution, so the hook cannot see what it does.",
         ),
+        ("api", _) if words.contains(&"graphql") && text.contains(['$', '`']) => refuse(
+            "a gh api graphql call uses a variable or a substitution, so the hook cannot see \
+             whether it marks a pull request ready or merges one. Pass the query inline.",
+        ),
         _ => Ok(()),
     }
 }
@@ -441,14 +467,16 @@ fn after_pulls(token: &str) -> impl Iterator<Item = &str> {
         .match_indices("pulls/")
         .filter(move |&(at, _)| at == 0 || token.get(..at).is_some_and(|b| b.ends_with('/')))
         .filter_map(move |(at, _)| token.get(at + "pulls/".len()..))
+        .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest))
         .map(|rest| rest.strip_suffix('/').unwrap_or(rest))
 }
 
-/// `pulls/N/merge`, with an optional `/` after it.
+/// `pulls/N/merge`, with an optional `/` after it. The id may be empty, as
+/// `pulls/$n/mer${z}ge` reads once its expansions are taken out.
 fn is_merge_path(token: &str) -> bool {
     after_pulls(token).any(|rest| {
         rest.strip_suffix("/merge")
-            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            .is_some_and(|id| !id.contains('/'))
     })
 }
 
@@ -500,7 +528,7 @@ fn check_hiding(raw: &str, text: &str, segs: &[Vec<&str>]) -> Result<(), Refusal
              -F)."
         ))
     };
-    if raw.contains("$'") || raw.contains("$\"") {
+    if opens_dollar_quote(raw) {
         return hidden("`$'...'` or `$\"...\"` quoting");
     }
     if let Some(head) = heads(text)
@@ -515,6 +543,16 @@ fn check_hiding(raw: &str, text: &str, segs: &[Vec<&str>]) -> Result<(), Refusal
         }
         if seg.contains(&"alias") {
             return hidden("a shell alias");
+        }
+        let computed = seg.iter().enumerate().find(|(at, w)| {
+            is_computed(w)
+                && !matches!(**w, "{" | "[" | "[[")
+                && seg.iter().skip(at + 1).any(|w| matches!(*w, "pr" | "api"))
+        });
+        if let Some((_, word)) = computed {
+            return hidden(&format!(
+                "`{word}`, which the shell computes, before pr or api"
+            ));
         }
         let wrapper = seg.iter().position(|w| {
             let base = w.rsplit('/').next().unwrap_or(w);
@@ -542,8 +580,7 @@ pub fn check(command: &str) -> Result<Vec<ReadyCall>, Refusal> {
     let strict = [&text, &joined]
         .iter()
         .any(|t| t.contains("ready") || t.contains("merge"))
-        || command.contains("$'")
-        || command.contains("$\"");
+        || opens_dollar_quote(command);
     let segs = segments(&text);
     let words: Vec<&str> = segs.iter().flatten().copied().collect();
     let moved = words.iter().any(|w| MOVES.contains(w))
@@ -564,7 +601,7 @@ pub fn check(command: &str) -> Result<Vec<ReadyCall>, Refusal> {
         for (at, word) in seg.iter().enumerate() {
             if *word == "gh" || *word == "=gh" || word.ends_with("/gh") {
                 let args = seg.get(at + 1..).unwrap_or_default();
-                check_gh(args, strict, moved, &mut readies)?;
+                check_gh(&text, args, strict, moved, &mut readies)?;
             }
         }
     }
@@ -777,6 +814,15 @@ mod tests {
         ("time -p cargo build; echo ready", Pass),
         ("gh api graphql -f query='{ viewer { login } }'", Pass),
         ("gh api repos/o/r/pulls/$n/comments --jq .[].body", Pass),
+        (
+            "curl https://api.github.com/repos/o/r/pulls/$n/comments # merge",
+            Pass,
+        ),
+        ("grep -c '^$' file", Pass),
+        ("rg '^## Review$' docs/", Pass),
+        ("echo \"cost 5$\"", Pass),
+        ("grep -c '^$' file; echo merged", Pass),
+        ("{ gh pr view 5; }; echo merged", Pass),
         // gh pr ready: checked, with the PR and repo it names.
         ("gh pr ready 5", Ready("5", None)),
         ("gh pr ready 5 -R A/B", Ready("5", Some("a/b"))),
@@ -859,6 +905,13 @@ mod tests {
         ("2> e $g pr merge 5", Refuse),
         ("2>&1 $g pr merge 5", Refuse),
         ("time -p $g pr merge 5", Refuse),
+        // A computed word before pr or api, after any prefix.
+        ("arch -arm64 $g pr merge 5", Refuse),
+        ("caffeinate -i $g pr merge 5", Refuse),
+        ("noglob $g pr merge 5", Refuse),
+        ("nohup {gh,} pr merge 5", Refuse),
+        ("env /opt/homebrew/bin/g[h] pr merge 5", Refuse),
+        ("arch -arm64 $g api -X PUT repos/o/r/pulls/5/merge", Refuse),
         // gh under another name.
         ("=gh pr merge 5", Refuse),
         ("hash -p /opt/homebrew/bin/gh x; x pr merge 5", Refuse),
@@ -881,6 +934,19 @@ mod tests {
             Refuse,
         ),
         ("gh api -X PUT repos/o/r/pulls/5/merge", Refuse),
+        ("gh api -X PUT 'repos/o/r/pulls/5/merge?a=1'", Refuse),
+        ("gh api -X PUT repos/o/r/pulls/5/merge#x", Refuse),
+        (
+            "gh api -X PATCH 'repos/o/r/pulls/5?a=1' -F draft=false",
+            Refuse,
+        ),
+        (
+            "curl -X PUT https://api.github.com/repos/o/r/pulls/$n/mer${z}ge",
+            Refuse,
+        ),
+        ("gh api graphql -f query=\"$(cat q.graphql)\"", Refuse),
+        ("gh api graphql -f query=\"`cat q.graphql`\"", Refuse),
+        ("gh api graphql -f query=\"$q\"", Refuse),
         ("gh api -X PATCH repos/o/r/pulls/5 -F draft=false", Refuse),
         ("gh api graphql -F query=@q.graphql # merge", Refuse),
         ("gh api graphql --input q.json # ready", Refuse),
