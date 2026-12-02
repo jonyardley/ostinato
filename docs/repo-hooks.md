@@ -1,11 +1,11 @@
 # The repository's ready hook
 
 This repository runs a hook before every Bash and Monitor command a Claude
-Code session makes here. Its job is to stop a session marking a pull request
-ready before its review is done, and to stop it hiding a `gh pr ready` or a
-merge where the hook cannot read it. It is set in .claude/settings.json and
-runs `ostinato-repo-tools ready-hook` (crates/repo-tools), from the copy
-`just install-hooks` puts outside every checkout.
+Code session makes here. Its job is to stop a session merging a pull
+request, marking one ready before its review is done, or hiding either
+where the hook cannot read it. It is set in .claude/settings.json and runs
+`ostinato-repo-tools ready-hook` (crates/repo-tools), from the copy `just
+install-hooks` puts outside every checkout.
 
 This is not `osti guard`, the hook that unattended loops run; that one is
 documented in docs/guards.md.
@@ -14,56 +14,48 @@ CLAUDE.md keeps what a session needs to act. This page holds the detail.
 
 ## What it refuses
 
-- `gh pr ready` while the pull request's "## Look at" or "## Review" section
-  is empty or a placeholder ("pending", "not run yet" and the like count as
-  placeholders). CI's PR description job, .github/workflows/pr-body.yml,
-  checks the same on every event once the pull request leaves draft.
-- In a command that mentions gh and ready or merge, anything that hides
-  what runs:
-  - `$(...)`, backticks and subshells;
-  - every place bash reads arithmetic: `((`, `[[`, `$[`, array subscripts,
-    `${v:x}`, `${!y}`, and `declare` and its kin. Single-quoted arguments
-    of echo, grep, egrep, fgrep, osti and jq, the single-quoted value
-    of gh's `--jq`, `-q`, `--template` or `-t` under gh api, cache, issue,
-    label, pr, project, release, repo, run, search or workflow, and quoted
-    heredocs fed to cat, jq, grep or one of those gh commands are not read
-    as arithmetic; everything else still is;
-  - text holding `$(`;
-  - `bash -c`, `eval`, `let`, `xargs` and other wrappers;
-  - variables where gh's subcommand goes.
-- A wrapper with a computed argument, or a pattern word, in a command that
-  mentions only ready or merge. A pattern word such as `rea?y` counts as a
-  mention, except as the next section says.
+An interactive session runs gh as the owner, an admin whom main's branch
+protection lets through, so for those sessions this hook is the only thing
+that stops a merge.
 
-It reads Monitor commands as it reads Bash ones. Pass long text by file
-(`git commit -F`, `--body-file`) instead.
+- `gh pr merge`, always, in any repo, whatever its flags.
+- `gh pr ready` while the pull request's "## Look at" or "## Review"
+  section is empty or a placeholder ("pending", "not run yet" and the like
+  count as placeholders), in any repo. CI's PR description job,
+  .github/workflows/pr-body.yml, checks the same on every event once the
+  pull request leaves draft. The hook reads the description with `gh pr
+  view` in the command's folder, with the same pull request and `-R`. It
+  refuses a ready that names no pull request number or URL, one whose
+  command changes folder or sets `GH_REPO` and does not name the repo,
+  and one whose description gh cannot fetch within 20 seconds. `gh pr
+  ready --undo` always passes.
+- A GitHub API call, through gh, curl or anything else, that marks a pull
+  request ready or merges one: the GraphQL mutations
+  markPullRequestReadyForReview, mergePullRequest,
+  enablePullRequestAutoMerge and enqueuePullRequest, `pulls/N/merge`, and
+  `pulls/N` with `draft=`. In a command that mentions ready or merge, also
+  `gh api graphql` reading its query from a file, and a `gh api` call with
+  a variable or substitution in it.
+- A pr subcommand or gh command the shell computes, such as `gh pr $x` or
+  `gh pr {mer,}ge`, and gh or `gh pr` run with no command the hook can
+  see, as under `xargs` or `find -exec`.
+- In a command that mentions ready or merge (or uses `$'...'` or
+  `$"..."`), anything that could name a command the hook cannot see:
+  - a variable, backtick or pattern where a command's name goes;
+  - a variable or backtick in what a wrapper runs, such as `bash -c`,
+    `env`, `xargs`, `timeout` or `find -exec`;
+  - `eval`, `$'...'` and `$"..."`;
+  - setting a gh alias;
+  - beside gh, `$(...)`, backticks, process substitution and a git alias
+    (`alias.`).
 
-## What does not count as a mention
-
-Two harmless shapes do not count as mentioning ready or merge, so the
-strict checks above do not run on them:
-
-- Ready or merge only in a value gh reads as data: the value of `--json`,
-  `--jq`, `-q`, `--template` or `-t` under gh api, cache, issue, label, pr,
-  project, release, repo, run, search or workflow, such as
-  `gh pr list --json number,mergeable --jq .number`. This holds only when
-  all of these are true:
-  - the line expands nothing (no `$` or backtick) and holds no `((` or
-    `[[`;
-  - every command in it is gh under one of those commands, or one of cat,
-    echo, jq, grep, egrep, fgrep, head, tail, wc, uniq, cut, tr, column,
-    ls, pwd and true, named without a path;
-  - gh's second word is a plain subcommand that is not ready or merge, or
-    the command is `gh api`, and no `--` comes before the value;
-  - the value is not `--json` under `gh workflow run`, where `--json`
-    takes no value;
-  - the hook finds nothing hidden, such as a subshell or a function, and
-    ready or merge stands nowhere else in the text, assignments and heredoc
-    bodies included.
-- A pattern word that is only an argument of a plain command, such as the
-  `*foo*` in `ls *foo*; find "$d" -name x`, in a line that never mentions gh
-  and names no command by a variable. A pattern given to gh, git, a
-  wrapper, a declaring builtin, `function`, `for` or `case` still counts.
+The hook reads the command as text, not with a shell parser: quotes and
+backslashes are dropped and case is ignored, so `g"h" pr mer\ge` reads as
+gh. It finds gh's command and subcommand the way gh does, so a flag before
+the subcommand takes the next word as its value. It reads Monitor commands
+as it reads Bash ones. It refuses a mention of gh, pr and merge together
+even in a message or comment, so pass long text by file (`git commit -F`,
+`--body-file`) instead.
 
 ## Where it runs from
 
@@ -96,13 +88,17 @@ strict checks above do not run on them:
   `just install-hooks` runs again; settings expecting the installed
   version or an older one pass. A test checks the settings never expect
   more than `HOOK_VERSION` in crates/repo-tools/src/ready.rs.
-- A version bump takes two pull requests. Raising both numbers in one
-  would lock that pull request's own worktree out, since its settings
-  would expect a version no installed copy has yet.
+- A version bump usually takes two pull requests, since raising both
+  numbers in one locks out any session that starts in that pull request's
+  worktree: its settings expect a version no installed copy has yet.
   1. Raise `HOOK_VERSION` with the rule change and leave the settings'
      number alone. Merge it and run `just install-hooks` on main.
   2. In a later pull request, raise the settings' number to match, so
      any older install refuses until it is reinstalled.
+
+  When the old copy lets through something it must not, raise both in
+  one pull request and accept the lockout until it merges. Version 2 did
+  this, because version 1 let `gh pr merge` through.
 
 ## How it fails
 
@@ -112,7 +108,7 @@ strict checks above do not run on them:
   `onFailure: "block"`. A missing install says to run `just install-hooks`.
 - `onFailure` needs Claude Code 2.1.295 or later; before that, a hook that
   times out (after 600 seconds) lets the command through. CI's PR
-  description job is the backstop.
+  description job is the backstop for ready; nothing backs up a merge.
 
 ## Known limits
 
@@ -127,14 +123,16 @@ strict checks above do not run on them:
   The owner's commit in a session's worktree runs the session's code, as
   any build or test of that branch would.
 - A session without the sandbox can still write anywhere the owner can,
-  `~/.local/share/ostinato` included. CI's PR description job is the
-  backstop; the real lock is issue #11, a GitHub identity for agents that
-  cannot merge.
-- The hook cannot see inside a gh alias set up earlier, a gh extension, a
-  just recipe or a script file; it reads only the command in front of it.
-- A pattern that builds a command name passes once it is only an argument
-  of a plain command: `ls rea?y | xargs $TOOL pr` is let through. This was
-  accepted with the pattern exemption above, since a pattern free
-  equivalent, `printf %s%s rea dy | xargs $TOOL pr`, already passed.
-- A gh data value written to a file and run by a later command, and string
-  building such as `printf 'gh pr rea%sy 5' d | sed e`, are not caught.
+  `~/.local/share/ostinato` included, and so can replace the hook. For an
+  interactive session nothing else stops a merge. Loops run gh as the
+  agent account, under `osti guard` (docs/guards.md).
+- The hook reads only the command in front of it. It cannot see inside a
+  script file, a just recipe, a gh alias or git alias set up earlier, or a
+  gh extension, nor a copy or link of gh under another name.
+- String building piped into a shell, such as `base64 -d | sh` or
+  `printf 'g%sh' ... | sh`, is not caught.
+- curl, or any HTTP client, given a token saved earlier can call the API
+  with nothing the hook recognises, beyond the paths and mutation names
+  above.
+- `gh pr create` without `--draft` is not refused; CI's PR description
+  job catches an unfinished description once the pull request is ready.
