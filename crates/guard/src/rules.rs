@@ -1663,9 +1663,13 @@ impl Walk<'_> {
 /// could build such a command from its input; and a wrapper that sets a
 /// session variable for the command it runs (`env OSTINATO_GUARD_OSTI=...
 /// osti ...`). The hook is the guard; a session that rewrote it would
-/// choose its own. Wrappers (`timeout 60 osti guard install`) are read
+/// choose its own. `osti answer` is refused on the same routes, since it
+/// gives a parked issue back to the queue. Wrappers (`timeout 60 osti guard install`) are read
 /// through by the walk, so the command they run comes here too.
 fn repoints_hook(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
+    if let Some(reason) = answers_parked(name, args, raw_lower) {
+        return Some(reason);
+    }
     if is_wrapper(name)
         && let Some(var) = args
             .iter()
@@ -1798,6 +1802,84 @@ fn runs_guard_launch(given: &[Word]) -> bool {
         .and_then(|at| given.get(..at))
         .is_some_and(|before| before.iter().any(|w| w.dynamic));
     guard_then || computed_then
+}
+
+/// The osti subcommand that gives a parked issue back to the queue. If
+/// `osti answer` gains an alias, it belongs here too.
+const ANSWER: &str = "answer";
+
+fn is_answer(w: &Word) -> bool {
+    !w.dynamic && w.text == ANSWER
+}
+
+fn answer_reason(how: &str) -> String {
+    format!(
+        "{how} gives a parked issue back to the queue. That is the owner's \
+         call, not a session's, which could requeue its own work. Leave \
+         `osti answer` to the owner."
+    )
+}
+
+/// A command that could run `osti answer`, on the routes
+/// [`repoints_hook`] refuses `osti guard install` on. Wrappers are read
+/// through by [`repoints_hook`], which calls this for the command they run.
+fn answers_parked(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
+    if is_wrapper(name)
+        && args
+            .iter()
+            .enumerate()
+            .any(|(at, w)| w.dynamic && runs_answer(args.get(at + 1..).unwrap_or_default()))
+    {
+        return Some(answer_reason("a computed command running answer"));
+    }
+    if matches!(name, "xargs" | "parallel")
+        && has_word(raw_lower, "osti")
+        && has_word(raw_lower, ANSWER)
+    {
+        return Some(answer_reason(&format!(
+            "{name} builds a command from its input, which the guard cannot \
+             see, and this line names osti and answer, so it could run osti \
+             answer, which"
+        )));
+    }
+    if let Some(given) = osti_args(name, args) {
+        // cargo's own flags come first (`cargo run -p ostinato-cli --
+        // answer`), so on that route `answer` anywhere after `run` counts.
+        let answers = if name == "cargo" {
+            given.iter().any(is_answer)
+        } else {
+            runs_answer(given)
+        };
+        return answers.then(|| answer_reason(&format!("{name} running answer")));
+    }
+    if TEXT_ONLY.contains(&name) {
+        return None;
+    }
+    match args {
+        [first, second, ..] if first.dynamic && first.active() && is_answer(second) => {
+            Some(answer_reason(&format!(
+                "{name} given a computed word before answer (it could be osti \
+                 under another name)"
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the words osti is given could run `answer`: its first word not
+/// starting with `-` (osti takes no flags of its own, so that is the
+/// subcommand), or `answer` after a computed word.
+fn runs_answer(given: &[Word]) -> bool {
+    let first = given
+        .iter()
+        .find(|w| !w.text.starts_with('-'))
+        .is_some_and(is_answer);
+    let computed_then = given
+        .iter()
+        .position(is_answer)
+        .and_then(|at| given.get(..at))
+        .is_some_and(|before| before.iter().any(|w| w.dynamic));
+    first || computed_then
 }
 
 fn repoint_reason(how: &str) -> String {

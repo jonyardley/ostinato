@@ -537,6 +537,19 @@ Keeping the guard in place:
   refuse running `claude` directly. A sandboxed command could not reach
   Anthropic's API anyway, since its hosts are not on the sandbox's host
   list.
+- `osti answer`, which gives a parked issue back to the queue: that is
+  the owner's call, and a session that ran it could requeue its own work.
+  It is refused by any path or name ending in osti, through a wrapper or
+  `bash -c`, through `cargo run` (where `answer` anywhere after `run`
+  counts, since cargo's own flags come first), with a computed word
+  before `answer` (`$o answer`, `/tmp/x $v answer`), and through `xargs`
+  or `parallel` on a line naming osti and answer. Plain words still run
+  (`echo answer`, `git commit -m 'osti answer'`, `cargo test answer`).
+  The limits are the ones above: a copy of osti under another name, an
+  alias set on another line, a runner the guard does not list, and a
+  script the session writes. `cargo nextest run answer` is refused too,
+  though it runs no osti. If `osti answer` gains an alias, the guard must
+  list it as well.
 
 Keeping the agent's GitHub identity (see "The agent's identity"):
 

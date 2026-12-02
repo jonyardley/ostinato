@@ -3835,6 +3835,74 @@ fn a_session_cannot_probe_or_print_launch_settings() -> TestResult {
     Ok(())
 }
 
+const ANSWER_REFUSED: [&str; 11] = [
+    "osti answer --issue 44",
+    "./target/debug/osti answer",
+    "timeout 60 osti answer",
+    "cargo run -p ostinato-cli -- answer --issue 44",
+    "bash -c 'osti answer'",
+    "f(){ osti answer; }; f",
+    "$o answer",
+    "env $o answer",
+    "/tmp/x $v answer",
+    "echo 44 | xargs osti answer --issue",
+    "printf 'osti answer' | xargs env",
+];
+
+const ANSWER_ALLOWED: [&str; 5] = [
+    "echo answer",
+    "grep answer f",
+    "git log --grep answer",
+    "git commit -m 'osti answer'",
+    "cargo test answer",
+];
+
+#[test]
+fn a_session_cannot_answer_a_parked_issue() -> TestResult {
+    let dir = scratch("answer-refused")?;
+    for command in ANSWER_REFUSED {
+        let out = hook(command, &dir, true)?;
+        assert_eq!(code(&out), Some(2), "{command}");
+        let out = hook(command, &dir, false)?;
+        assert_eq!(code(&out), Some(0), "{command}");
+    }
+    let out = hook("echo 44 | xargs osti answer --issue", &dir, true)?;
+    assert!(String::from_utf8(out.stderr)?.contains("parked issue"));
+    for command in ANSWER_ALLOWED {
+        let out = hook(command, &dir, true)?;
+        assert_eq!(
+            code(&out),
+            Some(0),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_session_marked_by_its_file_cannot_answer_a_parked_issue() -> TestResult {
+    let dir = scratch("answer-refused-marker")?;
+    std::fs::create_dir_all(dir.join(".claude"))?;
+    std::fs::write(dir.join(".claude/ostinato-session"), "")?;
+    for command in ANSWER_REFUSED {
+        let out = hook(command, &dir, false)?;
+        assert_eq!(code(&out), Some(2), "{command}");
+    }
+    for command in ANSWER_ALLOWED {
+        let out = hook(command, &dir, false)?;
+        assert_eq!(
+            code(&out),
+            Some(0),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
 /// Runs `osti guard install` on `worktree` with `extra` flags.
 fn install_with(worktree: &Path, extra: &[&str], dir: &Path) -> Result<Output, Box<dyn Error>> {
     let worktree = worktree.to_string_lossy().into_owned();
