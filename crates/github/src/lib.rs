@@ -3068,7 +3068,7 @@ exec "$REAL" -c protocol.file.allow=always "$@"
 
     #[test]
     fn failed_checks_cuts_long_text_on_a_char_boundary() {
-        let long = format!("start{}end", "é".repeat(3000));
+        let long = format!("starts{}ends", "é".repeat(3000));
         let runs = serde_json::json!({"total_count": 1, "check_runs": [{
             "id": 7, "name": "check", "status": "completed", "conclusion": "failure",
             "output": {"title": long, "summary": long}
@@ -3082,13 +3082,13 @@ exec "$REAL" -c protocol.file.allow=always "$@"
         let check = &failed.checks[0];
         let title = check.title.as_deref().unwrap();
         assert!(title.len() <= MAX_TEXT_BYTES, "{}", title.len());
-        assert!(title.starts_with("startéé") && title.ends_with(CUT_AFTER));
+        assert!(title.starts_with("startséé") && title.ends_with(CUT_AFTER));
         let summary = check.summary.as_deref().unwrap();
         assert!(summary.len() <= MAX_TEXT_BYTES, "{}", summary.len());
-        assert!(summary.starts_with(CUT_BEFORE) && summary.ends_with("éend"));
+        assert!(summary.starts_with(CUT_BEFORE) && summary.ends_with("éends"));
         let message = check.annotations[0].strip_prefix("a.rs:1: ").unwrap();
         assert!(message.len() <= MAX_TEXT_BYTES, "{}", message.len());
-        assert!(message.starts_with(CUT_BEFORE) && message.ends_with("éend"));
+        assert!(message.starts_with(CUT_BEFORE) && message.ends_with("éends"));
         assert_eq!(head("short"), "short");
         assert_eq!(tail("short"), "short");
     }
