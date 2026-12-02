@@ -1664,8 +1664,9 @@ impl Walk<'_> {
 /// session variable for the command it runs (`env OSTINATO_GUARD_OSTI=...
 /// osti ...`). The hook is the guard; a session that rewrote it would
 /// choose its own. `osti answer` is refused on the same routes, since it
-/// gives a parked issue back to the queue. Wrappers (`timeout 60 osti guard install`) are read
-/// through by the walk, so the command they run comes here too.
+/// gives a parked issue back to the queue. Wrappers (`timeout 60 osti
+/// guard install`) are read through by the walk, so the command they run
+/// comes here too.
 fn repoints_hook(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     if let Some(reason) = answers_parked(name, args, raw_lower) {
         return Some(reason);
@@ -1804,8 +1805,7 @@ fn runs_guard_launch(given: &[Word]) -> bool {
     guard_then || computed_then
 }
 
-/// The osti subcommand that gives a parked issue back to the queue. If
-/// `osti answer` gains an alias, it belongs here too.
+// osti answer. If it gains an alias, the alias belongs here too.
 const ANSWER: &str = "answer";
 
 fn is_answer(w: &Word) -> bool {
@@ -1820,37 +1820,34 @@ fn answer_reason(how: &str) -> String {
     )
 }
 
-/// A command that could run `osti answer`, on the routes
-/// [`repoints_hook`] refuses `osti guard install` on. Wrappers are read
-/// through by [`repoints_hook`], which calls this for the command they run.
 fn answers_parked(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     if is_wrapper(name)
         && args
             .iter()
             .enumerate()
-            .any(|(at, w)| w.dynamic && runs_answer(args.get(at + 1..).unwrap_or_default()))
+            .any(|(at, w)| w.dynamic && names_answer(args.get(at + 1..).unwrap_or_default()))
     {
         return Some(answer_reason("a computed command running answer"));
     }
     if matches!(name, "xargs" | "parallel")
-        && has_word(raw_lower, "osti")
         && has_word(raw_lower, ANSWER)
+        && xargs_command(args)
+            .and_then(|at| args.get(at))
+            .is_some_and(could_be_osti)
     {
         return Some(answer_reason(&format!(
             "{name} builds a command from its input, which the guard cannot \
-             see, and this line names osti and answer, so it could run osti \
-             answer, which"
+             see, and here its command could be osti and the line names \
+             answer, so it could run osti answer, which"
         )));
     }
-    if let Some(given) = osti_args(name, args) {
-        // cargo's own flags come first (`cargo run -p ostinato-cli --
-        // answer`), so on that route `answer` anywhere after `run` counts.
-        let answers = if name == "cargo" {
-            given.iter().any(is_answer)
-        } else {
-            runs_answer(given)
-        };
-        return answers.then(|| answer_reason(&format!("{name} running answer")));
+    if name == "cargo"
+        && let Some(after_run) = osti_args(name, args)
+    {
+        return cargo_runs_answer(after_run).then(|| answer_reason("cargo running answer"));
+    }
+    if name.ends_with("osti") {
+        return runs_answer(args).then(|| answer_reason(&format!("{name} running answer")));
     }
     if TEXT_ONLY.contains(&name) {
         return None;
@@ -1866,10 +1863,26 @@ fn answers_parked(name: &str, args: &[Word], raw_lower: &str) -> Verdict {
     }
 }
 
-/// Whether the words osti is given could run `answer`: its first word not
-/// starting with `-` (osti takes no flags of its own, so that is the
-/// subcommand), or `answer` after a computed word.
+fn could_be_osti(command: &Word) -> bool {
+    let name = command.base();
+    let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    command.dynamic
+        || SHELL_STRINGS.contains(&bare)
+        || name.ends_with("osti")
+        || name == "cargo"
+        || is_wrapper(&name)
+}
+
+// osti takes no flags of its own, so its first other word is the subcommand.
 fn runs_answer(given: &[Word]) -> bool {
+    let first = given
+        .iter()
+        .find(|w| w.dynamic || !w.text.starts_with('-'))
+        .is_some_and(|w| w.dynamic || is_answer(w));
+    first || names_answer(given)
+}
+
+fn names_answer(given: &[Word]) -> bool {
     let first = given
         .iter()
         .find(|w| !w.text.starts_with('-'))
@@ -1880,6 +1893,46 @@ fn runs_answer(given: &[Word]) -> bool {
         .and_then(|at| given.get(..at))
         .is_some_and(|before| before.iter().any(|w| w.dynamic));
     first || computed_then
+}
+
+// From `cargo run --help`, cargo 1.100.
+const CARGO_RUN_VALUE_FLAGS: &[&str] = &[
+    "-p",
+    "--package",
+    "--bin",
+    "--example",
+    "-F",
+    "--features",
+    "-j",
+    "--jobs",
+    "--profile",
+    "--target",
+    "--target-dir",
+    "-m",
+    "--manifest-path",
+    "--message-format",
+    "--color",
+    "--config",
+    "-Z",
+];
+
+// A computed word among cargo's flags could split into a flag and the
+// program's first argument, so it counts as that argument.
+fn cargo_runs_answer(after_run: &[Word]) -> bool {
+    let mut at = 0;
+    while let Some(w) = after_run.get(at) {
+        if !w.dynamic && w.text == "--" {
+            return runs_answer(after_run.get(at + 1..).unwrap_or_default());
+        }
+        if w.dynamic || !w.text.starts_with('-') {
+            return runs_answer(after_run.get(at..).unwrap_or_default());
+        }
+        if CARGO_RUN_VALUE_FLAGS.contains(&w.text.as_str()) {
+            at += 1;
+        }
+        at += 1;
+    }
+    false
 }
 
 fn repoint_reason(how: &str) -> String {
