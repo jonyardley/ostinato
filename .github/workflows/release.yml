@@ -166,4 +166,6 @@ jobs:
           check "repos/$GH_REPO/releases/$id"
           trap - EXIT
           gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false > /dev/null
+          trap cleanup EXIT
           check "repos/$GH_REPO/releases/tags/$TAG"
+          trap - EXIT
