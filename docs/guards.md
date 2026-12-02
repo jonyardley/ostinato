@@ -586,8 +586,8 @@ says these rules also cover file commands it recognises in Bash (`sed`,
 `tee`) and redirections; that was not tried live.
 
 It also writes 25 `Read` deny rules, six more `Edit` rules and the
-`sandbox` block (see "The sandbox"). A settings file that is not valid JSON, or not
-of the expected shape, is left alone and the install fails.
+`sandbox` block (see "The sandbox"). A settings file that is not valid
+JSON, or not of the expected shape, is left alone and the install fails.
 
 The install always marks the worktree: when `PATH/.claude/ostinato-session`
 is missing it creates it, empty or seeded from a marker above; an existing
@@ -684,8 +684,9 @@ the install"), fails with `OSTINATO_AGENT=none`, and reads
 `ostinato/project.toml` from the local copy of origin/main, as `osti loop`
 does, taking the repository from its `project` setting (a plain
 `owner/name` of letters, digits, `.`, `-` and `_`, neither part only dots).
-It fails, printing nothing, when that file cannot be read or the setting
-is not of that form. If that copy is behind, the repository may be an old one. It runs
+It fails with `osti: probe failed:` and the reason on stderr when that
+file cannot be read or the setting is not of that form. If that copy is
+behind, the repository may be an old one. It runs
 
     claude -p <prompt> --setting-sources project,local --settings <value> \
       --strict-mcp-config --permission-mode auto --model haiku --output-format stream-json --verbose
