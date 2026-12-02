@@ -5479,6 +5479,52 @@ fn loop_keeps_the_builders_work_when_the_usage_limit_stops_it() -> TestResult {
 }
 
 #[test]
+fn loop_keeps_the_worktree_when_a_limited_session_cannot_be_stopped() -> TestResult {
+    let fakes = Fakes {
+        start: STARTED.to_owned(),
+        stop: "[ \"$2\" = 0a1b2c3d ] && { echo 'no such session' >&2; exit 3; }; ",
+        ..two_ready(&["7:issue-8"])
+    };
+    let world = world("usage-unstoppable", &fakes, TOML)?;
+    session_transcript(&world, "usage-limit-five-hour.jsonl")?;
+    let run = run_ready(&world, &[])?;
+    ended_at_seven(&world, &run, "parked with usage_limit");
+    let unstopped = "osti could not stop session 0a1b2c3d";
+    assert!(run.stderr.contains(unstopped), "{}", run.stderr);
+    assert!(
+        !run.stderr.contains("removed the worktree"),
+        "{}",
+        run.stderr
+    );
+    assert!(worktree_of(&world, 7).exists(), "{}", run.stderr);
+    assert!(has_branch(&world.checkout()), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    let kept = "Before the next run, remove the worktree \
+                `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch \
+                `loop/7`, there and on GitHub, or the next run cannot start.";
+    assert!(comment.ends_with(&format!("\n\n{kept}")), "{comment}");
+    Ok(())
+}
+
+#[test]
+fn loop_finishes_a_builder_that_wrote_its_note_before_the_usage_limit() -> TestResult {
+    let world = world("usage-after-note", &Fakes::default(), TOML)?;
+    session_transcript(&world, "usage-limit-five-hour.jsonl")?;
+    let run = run_in(&world, &OWNER_ENV)?;
+    drafted(&world, &run)?;
+    assert!(!run.stderr.contains("usage_limit"), "{}", run.stderr);
+    assert!(
+        !world
+            .lines()?
+            .iter()
+            .any(|line| line.contains("usage_limit")),
+        "{}",
+        run.stderr
+    );
+    Ok(())
+}
+
+#[test]
 fn loop_issue_still_parks_a_session_that_ended_normally_with_no_note() -> TestResult {
     let world = world("usage-control", &session(&["issue-8"]), TOML)?;
     session_transcript(&world, "ended-no-note.jsonl")?;
