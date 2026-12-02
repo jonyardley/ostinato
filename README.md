@@ -275,9 +275,13 @@ A project supplies one folder, `ostinato/`, at its root.
 1. Add `ostinato/project.toml` (settings, labels, limits, the osti version
    range) and `ostinato/brief.md` (the project's commands and order of
    work). Add `ostinato/risk.md`, the risk policy, before any auto-merge.
-2. Install osti at a version the project names. Until v0.1.0 is tagged,
-   run `just install` in a clone of this repo. After it:
-   `cargo install --locked --git https://github.com/jonyardley/ostinato --tag v0.1.0 ostinato-cli`.
+2. Install osti at a version the project names: download that release's
+   archive for your machine, check it with `gh attestation verify`, and
+   unpack `osti` onto your PATH. Never install from the latest release.
+   [docs/project-file.md, Pinning](docs/project-file.md#pinning) has the
+   commands, and the `cargo install` line to build from source instead.
+   The first tag, v0.1.0, is still cut at the milestone run (#66); until
+   then, run `just install` in a clone of this repo.
 3. Give the loop the agent account, `ostinato-agent`, with its token in
    the Keychain under the service and account `project.toml` names. osti
    reads it outside every session; sessions get no token.

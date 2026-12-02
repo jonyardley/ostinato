@@ -1,0 +1,171 @@
+name: Release
+
+# A version tag builds, attests and publishes. A hand run or a pull request
+# that changes this file only builds, keeping the archives on the run.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/release.yml]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Actions are pinned to commit SHAs, since a tag can be moved under us. No
+# job uses a cache, so a tag build never restores files another ref wrote.
+jobs:
+  # Before anything is built or attested, so a tag on a branch commit gets
+  # no attestation either.
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git rev-parse --verify origin/main
+      - name: Check the tag is on main and matches the version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$TAG is not on main"
+            exit 1
+          fi
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p;}' Cargo.toml)
+          if [ -z "$version" ] || [ "$TAG" != "v$version" ]; then
+            echo "::error::$TAG does not match the workspace version, $version"
+            exit 1
+          fi
+
+  build:
+    needs: tag
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      aarch64-apple-darwin: ${{ steps.pack.outputs.aarch64-apple-darwin }}
+      x86_64-unknown-linux-gnu: ${{ steps.pack.outputs.x86_64-unknown-linux-gnu }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Check the runner builds the target
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          if [ "$host" != "$TARGET" ]; then
+            echo "::error::Runner builds $host, not $TARGET"
+            exit 1
+          fi
+      - run: cargo build --release --locked -p ostinato-cli
+      - run: target/release/osti --version
+      - name: Pack
+        id: pack
+        run: |
+          archive="osti-$TARGET.tar.gz"
+          mkdir -p dist stage
+          cp target/release/osti LICENSE stage/
+          tar -czf "dist/$archive" -C stage osti LICENSE
+          cd dist
+          shasum -a 256 "$archive" > "$archive.sha256"
+          echo "$TARGET=$(cut -d ' ' -f 1 "$archive.sha256")" >> "$GITHUB_OUTPUT"
+      - if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/osti-${{ matrix.target }}.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: osti-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  # Runs gh only, on the downloaded archives, and never checks out the repo.
+  publish:
+    needs: [tag, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: osti-*
+          path: dist
+          merge-multiple: true
+      - name: Check the archives are the ones built
+        working-directory: dist
+        env:
+          MAC: ${{ needs.build.outputs.aarch64-apple-darwin }}
+          LINUX: ${{ needs.build.outputs.x86_64-unknown-linux-gnu }}
+        run: |
+          test -n "$MAC" && test -n "$LINUX"
+          printf '%s  %s\n' "$MAC" osti-aarch64-apple-darwin.tar.gz \
+            "$LINUX" osti-x86_64-unknown-linux-gnu.tar.gz | sha256sum -c -
+          test "$(find . -type f | wc -l)" -eq 4
+      - name: Publish
+        run: |
+          expected=$(cd dist && sha256sum -- * | awk '{print $2 " sha256:" $1}' | sort)
+          # A digest can be missing for a moment after upload.
+          check() {
+            for _ in 1 2 3 4 5 6; do
+              got=$(gh api "$1" --jq '.assets[] | .name + " " + (.digest // "")' | sort)
+              if [ "$got" = "$expected" ]; then return 0; fi
+              sleep 5
+            done
+            echo "::error::Release assets differ from the build"
+            return 1
+          }
+          existing=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == $ENV.TAG) | .id')
+          if [ -n "$existing" ]; then
+            echo "::error::A release for $TAG already exists"
+            exit 1
+          fi
+          # Delete the draft on failure, so a rerun is not refused by it.
+          id=
+          cleanup() {
+            if [ -n "$id" ]; then gh api -X DELETE "repos/$GH_REPO/releases/$id" || true; fi
+          }
+          trap cleanup EXIT
+          gh release create "$TAG" dist/* --draft --verify-tag --title "$TAG" \
+            --notes "Check an archive with gh attestation verify before use; docs/project-file.md, Pinning, has the command."
+          # gh release view can pick another release for the tag, so require exactly one, a draft.
+          found=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == $ENV.TAG) | "\(.id) \(.draft)"')
+          if [ "$(printf '%s\n' "$found" | grep -c .)" -ne 1 ] || [ "${found#* }" != "true" ]; then
+            echo "::error::Expected one draft release for $TAG, found: $found"
+            exit 1
+          fi
+          id=${found%% *}
+          check "repos/$GH_REPO/releases/$id"
+          trap - EXIT
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false > /dev/null
+          trap cleanup EXIT
+          check "repos/$GH_REPO/releases/tags/$TAG"
+          trap - EXIT

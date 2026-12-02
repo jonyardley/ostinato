@@ -87,12 +87,51 @@ the list says. docs/loop.md, Risk, says how the policy is used.
 Ostinato has no release tags yet. The first, `v0.1.0`, is cut at lane 5's
 milestone run (#66). A project names the versions it works with in
 `osti = "..."`, and `osti loop` refuses to start when the installed osti is
-outside that range. Install a tagged osti with the package name,
-`ostinato-cli`, which builds the `osti` command:
+outside that range.
+
+Each release carries a ready-built osti for Apple silicon Macs
+(`aarch64-apple-darwin`) and GitHub's Linux machines
+(`x86_64-unknown-linux-gnu`), with a GitHub build attestation. Download
+the archive for your machine from the version you pin, never from the
+latest release, and check the attestation before you unpack it. The check
+needs gh signed in, and passes only for an archive that release.yml built
+from that version's tag.
+
+```sh
+version=vX.Y.Z
+target=aarch64-apple-darwin
+gh release download "$version" --repo jonyardley/ostinato --pattern "osti-$target.tar.gz"
+gh attestation verify "osti-$target.tar.gz" --repo jonyardley/ostinato \
+  --cert-identity "https://github.com/jonyardley/ostinato/.github/workflows/release.yml@refs/tags/$version" \
+  --deny-self-hosted-runners
+tar -xzf "osti-$target.tar.gz" osti
+mkdir -p ~/.local/bin
+install -m 755 osti ~/.local/bin/osti
+```
+
+On Linux, set `target=x86_64-unknown-linux-gnu`. `~/.local/bin` must be on
+your PATH.
+
+The archive's `.sha256` file only catches a broken download; the
+attestation is the check that the program is ours.
+
+To build from source instead, install the package `ostinato-cli`, which
+builds the `osti` command; this needs Rust 1.100:
 
 ```sh
 cargo install --locked --git https://github.com/jonyardley/ostinato --tag vX.Y.Z ostinato-cli
 ```
+
+A known limit: the agent account has write access, so it can delete a
+release or race the release workflow with one of its own. That spoils the
+version number for good, since it cannot be reused. It cannot get a
+swapped program accepted while the tag ruleset is on, because only the
+owner can create tags, and the attestation check refuses anything
+release.yml did not build from the tag. The tag ruleset is what stops a
+tag at an unreviewed commit. Without it, the agent could tag a commit on
+its own branch, and that commit's release.yml would attest under the
+identity the check accepts. So the ruleset must be on before any release
+workflow is on main.
 
 ## Starting
 
