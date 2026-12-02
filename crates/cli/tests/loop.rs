@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
-use ostinato_loop::park::ParkCode;
+use ostinato_loop::park::{DraftAt, ParkCode};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -895,7 +895,7 @@ fn question(code: ParkCode) -> String {
         "{}\n\nBefore adding the ready label again, remove the worktree \
          `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch `loop/7`, \
          there and on GitHub, or the next run cannot start.",
-        code.question(None)
+        code.question(None, &DraftAt::None)
     )
 }
 
@@ -2436,19 +2436,491 @@ fn ci_parks(
     no_token(&world, &run)
 }
 
+// CI fix rounds
+
+/// Check runs that fail, with what the check said, on the first commit CI
+/// is read for, and pass on any other.
+fn first_fails() -> String {
+    let failed = r#"echo '{"total_count":1,"check_runs":[{"name":"check","status":"completed","conclusion":"failure","app":{"id":15368},"output":{"title":"1 test failed","summary":"test sorts ... FAILED"}}]}'"#;
+    format!(
+        "s=${{3#*/commits/}}; s=${{s%%/*}}\n\
+         [ -f \"$D/first-sha\" ] || echo \"$s\" > \"$D/first-sha\"\n\
+         if [ \"$s\" = \"$(cat \"$D/first-sha\")\" ]; then {failed}; else {}; fi",
+        runs("completed", "success")
+    )
+}
+
+/// What the fix sessions, and the reviewer and QA after them, end by saying.
+const CI_ROUNDS: [(&str, &str); 6] = [
+    (FIX[0], "Fixed."),
+    (FIX[1], "Fixed."),
+    (REVIEWERS[1], "No findings."),
+    (REVIEWERS[2], "No findings."),
+    (QAS[1], "Pass: the thing works."),
+    (QAS[2], "Pass: the thing works."),
+];
+
+/// A world for `fakes`, its origin bare when `bare` is `Some` with the
+/// shell its git runs first, with every session's last message written,
+/// and one run in it.
+fn ci_run(
+    name: &str,
+    fakes: &Fakes,
+    bare: Option<&str>,
+    said: &[(&str, &str)],
+) -> Result<(World, Run), Box<dyn Error>> {
+    let world = match bare {
+        Some(first) => bare_origin_with(name, fakes, first)?,
+        None => world(name, fakes, TOML)?,
+    };
+    transcript(&world)?;
+    for (session, text) in CI_ROUNDS.iter().chain(said) {
+        said_by(&world, session, text)?;
+    }
+    let run = run_in(&world, &[])?;
+    Ok((world, run))
+}
+
+/// Attempt 1's lines: the stages `before` the draft, the draft for their
+/// sessions, the stages `after` it, then `events` for every session.
+fn ci_rounds_then(before: &[(&str, &str)], after: &[(&str, &str)], events: &[&str]) -> Vec<String> {
+    let drafted: Vec<&str> = before.iter().map(|(_, session)| *session).collect();
+    let mut lines = rounds_then(&[before, after].concat(), events);
+    lines.insert(
+        2 + before.len(),
+        format!("draft attempt=1 sessions=[{}]", drafted.join(",")),
+    );
+    lines
+}
+
+const BEFORE_CI: [(&str, &str); 4] = [
+    ("built", SESSION),
+    ("reviewed", REVIEWER),
+    ("qa", QA),
+    ("retro", RETRO),
+];
+const CI_ROUND: [(&str, &str); 3] = [
+    ("fixed", FIX[0]),
+    ("reviewed", REVIEWERS[1]),
+    ("qa", QAS[1]),
+];
+
+/// Checks the run parked after one CI fix round with `code`, asking
+/// `asked` with the draft left open, and that origin still holds the
+/// first commit CI failed on.
+fn ci_round_parks(world: &World, run: &Run, code: &str, asked: &str) -> TestResult {
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let parked = format!("parked attempt=1 reason={code}");
+    let events = [parked.as_str(), "attempt_ended attempt=1 outcome=parked"];
+    assert_eq!(
+        world.lines()?,
+        ci_rounds_then(&BEFORE_CI, &CI_ROUND, &events)
+    );
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(comment.contains(asked), "{comment}");
+    assert!(
+        comment.contains("The draft pull request #12 is left open for review."),
+        "{comment}"
+    );
+    let first = std::fs::read_to_string(world.dir.join("first-sha"))?;
+    assert_eq!(origin_head(world)?.as_deref(), Some(first.trim()));
+    no_token(world, run)
+}
+
 #[test]
-fn loop_issue_parks_after_the_draft_when_ci_fails() -> TestResult {
+fn loop_issue_fixes_a_ci_failure_and_fast_forwards_the_draft_to_the_checked_commit() -> TestResult {
+    let fakes = Fakes {
+        runs: first_fails(),
+        ..Fakes::default()
+    };
+    let (world, run) = ci_run("ci-fixed", &fakes, Some(""), &[])?;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("draft pull request #12 passed CI"),
+        "{}",
+        run.stderr
+    );
+    let ended = ["attempt_ended attempt=1 outcome=draft"];
+    assert_eq!(
+        world.lines()?,
+        ci_rounds_then(&BEFORE_CI, &CI_ROUND, &ended)
+    );
+    assert_eq!(
+        costed(&world)?,
+        [SESSION, REVIEWER, QA, FIX[0], REVIEWERS[1], QAS[1], RETRO]
+    );
+    let first = std::fs::read_to_string(world.dir.join("first-sha"))?;
+    assert_eq!(commit_of(&world, "refs/heads/loop/7~1")?, first.trim());
+    assert_eq!(origin_head(&world)?, Some(branch_head(&world)?));
+    for (role, runs) in [("fix", 1), ("reviewer", 2), ("qa", 2)] {
+        let call = format!("claude --bg {role}");
+        assert_eq!(count(&run, &call), runs, "{}", run.calls);
+    }
+    let brief = std::fs::read_to_string(world.dir.join("fix-brief-1"))?;
+    assert!(brief.starts_with("You are the builder for issue #7, in fix round 1 of 2."));
+    for part in [
+        "None from the reviewer or QA.",
+        "## CI output",
+        "produced by running this branch's code",
+        "### Check round 1: CI\n\n```\nCheck: check\nTitle: 1 test failed\nSummary:\ntest sorts ... FAILED\n```",
+    ] {
+        assert!(brief.contains(part), "{part:?} missing from:\n{brief}");
+    }
+    copy_gone(&world)
+}
+
+#[test]
+fn loop_issue_parks_a_ci_round_when_github_moved_the_branch() -> TestResult {
+    let fakes = Fakes {
+        runs: first_fails(),
+        fix: format!(
+            "{FIXED}\n{COMMIT} -m 'Elsewhere'\ngit push --quiet origin HEAD:refs/heads/loop/7\n\
+             git reset --quiet --hard HEAD~1\n{COMMIT} -m 'Fix the findings'"
+        ),
+        ..Fakes::default()
+    };
+    let (world, run) = ci_run("ci-origin-moved", &fakes, Some(""), &[])?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        comment.contains("`loop/7` on GitHub is at another commit"),
+        "{comment}"
+    );
+    let parked = "parked attempt=1 reason=no_draft";
+    let events = [parked, "attempt_ended attempt=1 outcome=parked"];
+    assert_eq!(
+        world.lines()?,
+        ci_rounds_then(&BEFORE_CI, &CI_ROUND, &events)
+    );
+    assert_ne!(origin_head(&world)?, Some(branch_head(&world)?));
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_ci_round_whose_branch_moved_after_the_checks() -> TestResult {
+    let fakes = Fakes {
+        runs: first_fails(),
+        ..Fakes::default()
+    };
+    let d = std::env::temp_dir().join(format!(
+        "osti-loop-test-{}-ci-local-moved",
+        std::process::id()
+    ));
+    let d = d.display();
+    let moves = format!(
+        "case \"$*\" in *ls-remote*) if [ -f '{d}/fix-brief-1' ] && [ ! -f '{d}/moved' ]; then \
+         touch '{d}/moved'; \"$REAL\" -C '{d}/checkout' update-ref refs/heads/loop/7 \
+         refs/heads/loop/7~1; fi;; esac"
+    );
+    let (world, run) = ci_run("ci-local-moved", &fakes, Some(&moves), &[])?;
+    assert!(world.dir.join("moved").exists(), "{}", run.stderr);
+    ci_round_parks(
+        &world,
+        &run,
+        "no_draft",
+        "`loop/7` moved after the reviewer and QA checked it",
+    )
+}
+
+#[test]
+fn loop_issue_pushes_nothing_when_the_branch_moved_before_the_first_push() -> TestResult {
+    let d = std::env::temp_dir().join(format!(
+        "osti-loop-test-{}-first-push-moved",
+        std::process::id()
+    ));
+    let d = d.display();
+    let moves = format!(
+        "case \"$*\" in *ls-remote*) if [ ! -f '{d}/moved' ]; then touch '{d}/moved'; \
+         \"$REAL\" -C '{d}/checkout' update-ref refs/heads/loop/7 refs/heads/main; fi;; esac"
+    );
+    let world = bare_origin_with("first-push-moved", &Fakes::default(), &moves)?;
+    let run = run_in(&world, &[])?;
+    assert!(world.dir.join("moved").exists(), "{}", run.stderr);
+    no_draft(
+        &world,
+        &run,
+        "`loop/7` moved after the reviewer and QA checked it",
+    )?;
+    assert_eq!(origin_head(&world)?, None);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_pushes_no_ci_fix_that_would_close_an_issue() -> TestResult {
+    let fakes = Fakes {
+        runs: first_fails(),
+        fix: format!("{FIXED}\n{COMMIT} -m 'Fix it' -m 'Fixes #7'"),
+        ..Fakes::default()
+    };
+    let (world, run) = ci_run("ci-closing", &fakes, Some(""), &[])?;
+    ci_round_parks(&world, &run, "no_draft", "hold a closing keyword")
+}
+
+#[test]
+fn loop_issue_says_the_draft_is_left_open_when_a_ci_fix_amends_the_pushed_commit() -> TestResult {
+    let fakes = Fakes {
+        runs: first_fails(),
+        fix: format!("{FIXED}\n{COMMIT} --amend -m 'Add the thing again'"),
+        ..Fakes::default()
+    };
+    let (world, run) = ci_run("ci-amended", &fakes, Some(""), &[])?;
+    ci_round_parks(
+        &world,
+        &run,
+        "no_draft",
+        "so it left the draft as it was, open at \
+         https://github.com/jonyardley/handwritten-daily-notes/pull/12.",
+    )?;
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(!comment.contains("could not open the draft"), "{comment}");
+    assert!(!comment.contains("no draft"), "{comment}");
+    Ok(())
+}
+
+/// Checks a run that ended with `outcome` during the first CI fix round
+/// told the issue, with the needs-owner label, that draft #12 is left open.
+fn told_after_the_draft(world: &World, run: &Run, outcome: &str, told: &str) -> TestResult {
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let ended = format!("attempt_ended attempt=1 outcome={outcome}");
+    let lines = world.lines()?;
+    let last = format!(
+        "{ended} sessions=[{SESSION},{REVIEWER},{QA},{RETRO},{}]",
+        FIX[0]
+    );
+    assert_eq!(
+        lines.get(lines.len().saturating_sub(2)),
+        Some(&last),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("draft attempt=1")),
+        "{lines:?}"
+    );
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(comment.starts_with(told), "{comment}");
+    assert!(
+        comment.contains("The draft pull request #12 is left open for review."),
+        "{comment}"
+    );
+    assert!(run.calls.contains("issue edit"), "{}", run.calls);
+    no_token(world, run)
+}
+
+#[test]
+fn loop_issue_tells_the_issue_when_stopped_during_a_ci_fix_session() -> TestResult {
+    let fakes = Fakes {
+        runs: first_fails(),
+        fix: format!("kill -TERM $PPID\n{FIXED}\n{COMMIT} -m 'Fix the findings'"),
+        ..Fakes::default()
+    };
+    let (world, run) = ci_run("ci-fix-stopped", &fakes, Some(""), &[])?;
+    assert_eq!(count(&run, "claude --bg fix"), 1, "{}", run.calls);
+    told_after_the_draft(
+        &world,
+        &run,
+        "cancelled",
+        "osti loop was stopped after it opened the draft pull request #12",
+    )
+}
+
+#[test]
+fn loop_issue_tells_the_issue_when_a_ci_fix_session_fails() -> TestResult {
+    let fakes = Fakes {
+        runs: first_fails(),
+        stop: "[ \"$2\" = 0a1b2c4e ] && exit 1; ",
+        ..Fakes::default()
+    };
+    let (world, run) = ci_run("ci-fix-failed", &fakes, Some(""), &[])?;
+    assert_eq!(count(&run, "claude --bg fix"), 1, "{}", run.calls);
+    told_after_the_draft(
+        &world,
+        &run,
+        "failed",
+        "A session failed after osti opened the draft pull request #12",
+    )
+}
+
+#[test]
+fn loop_issue_parks_a_fix_that_changes_the_ci_workflows() -> TestResult {
+    let fakes = Fakes {
+        runs: first_fails(),
+        fix: format!(
+            "{FIXED}\nmkdir -p .GitHub/workflows && echo x > .GitHub/workflows/ci.yml\n\
+             git add .GitHub\n{COMMIT} -m 'Mend CI'"
+        ),
+        ..Fakes::default()
+    };
+    let (world, run) = ci_run("ci-workflows", &fakes, None, &[])?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let parked = "parked attempt=1 reason=needs_decision";
+    let events = [parked, "attempt_ended attempt=1 outcome=parked"];
+    let fixed = [("fixed", FIX[0])];
+    assert_eq!(world.lines()?, ci_rounds_then(&BEFORE_CI, &fixed, &events));
+    assert_eq!(count(&run, "claude --bg reviewer"), 1, "{}", run.calls);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(comment.contains("under .github"), "{comment}");
+    assert!(
+        comment.contains("The draft pull request #12 is left open"),
+        "{comment}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_a_builder_commit_that_changes_the_ci_workflows() -> TestResult {
+    let fakes = Fakes {
+        start: format!(
+            "{NOTE}\nmkdir -p .github && echo x > .github/ci.yml && git add .github\n\
+             {COMMIT} -m 'Add the thing'\n{STARTED}"
+        ),
+        ..Fakes::default()
+    };
+    let (world, run) = run("builder-workflows", &fakes)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(!run.calls.contains("claude --bg reviewer"), "{}", run.calls);
+    assert!(!run.calls.contains("gh pr create"), "{}", run.calls);
+    let staged = [("built", SESSION)];
+    let parked = [
+        "parked attempt=1 reason=needs_decision",
+        "attempt_ended attempt=1 outcome=parked",
+    ];
+    assert_eq!(world.lines()?, rounds_then(&staged, &parked));
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        comment.starts_with("The builder's commits change a file under .github"),
+        "{comment}"
+    );
+    Ok(())
+}
+
+#[test]
+fn loop_issue_stops_before_a_ci_round_at_the_spend_limit() -> TestResult {
+    let toml = format!("{TOML}\n[limits]\nspend_24h_usd = 0.0001\n");
+    let fakes = Fakes {
+        runs: first_fails(),
+        ..Fakes::default()
+    };
+    let (world, run) = checked_run_with("ci-spend", &fakes, &[], (&toml, &[]))?;
+    let parked = "parked attempt=1 reason=no_draft";
+    let mut lines = ci_rounds_then(
+        &BEFORE_CI[..3],
+        &[],
+        &[parked, "attempt_ended attempt=1 outcome=parked"],
+    );
+    lines.pop();
+    lines.push("run_ended attempts=1 stopped=spend_cap".to_owned());
+    assert_eq!(world.lines()?, lines);
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    for part in [
+        "The loop reached its spend limit before fix round 1",
+        "left the draft as it was",
+        "The draft pull request #12 is left open",
+    ] {
+        assert!(comment.contains(part), "{part:?} missing from:\n{comment}");
+    }
+    assert_eq!(count(&run, "claude --bg fix"), 0, "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_parks_ci_failing_after_a_review_round_and_a_ci_round() -> TestResult {
     let fakes = Fakes {
         runs: runs("completed", "failure"),
         ..Fakes::default()
     };
-    ci_parks(
-        "ci-fails",
-        &fakes,
-        &[],
-        ParkCode::FailedRounds,
-        "CI failed on its last commit",
-    )
+    let said = [(REVIEWER, "src/a.rs:3 drops the error")];
+    let (world, run) = ci_run("ci-shared-rounds", &fakes, None, &said)?;
+    let before = [
+        ("built", SESSION),
+        ("reviewed", REVIEWER),
+        ("fixed", FIX[0]),
+        ("reviewed", REVIEWERS[1]),
+        ("qa", QA),
+        ("retro", RETRO),
+    ];
+    let after = [
+        ("fixed", FIX[1]),
+        ("reviewed", REVIEWERS[2]),
+        ("qa", QAS[1]),
+    ];
+    assert_eq!(world.lines()?, ci_rounds_then(&before, &after, &PARKED));
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(
+        comment.starts_with(
+            "osti opened the draft pull request #12. CI failed on its last commit after two \
+             fix rounds."
+        ),
+        "{comment}"
+    );
+    let brief = std::fs::read_to_string(world.dir.join("fix-brief-2"))?;
+    for part in ["### Check round 1: the reviewer", "### Check round 2: CI"] {
+        assert!(brief.contains(part), "{part:?} missing from:\n{brief}");
+    }
+    assert_eq!(count(&run, "claude --bg fix"), 2, "{}", run.calls);
+    Ok(())
+}
+
+#[test]
+fn loop_issue_runs_no_second_retro_when_a_ci_round_s_review_parks_after_the_draft() -> TestResult {
+    let fakes = Fakes {
+        runs: runs("completed", "failure"),
+        retro: lesson("loop", "LOOP-LESSON"),
+        ..Fakes::default()
+    };
+    let said = [
+        (REVIEWER, "src/a.rs:3 drops the error"),
+        (REVIEWERS[2], "src/a.rs:9 still drops the error"),
+    ];
+    let (world, run) = ci_run("ci-no-second-retro", &fakes, None, &said)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let before = [
+        ("built", SESSION),
+        ("reviewed", REVIEWER),
+        ("fixed", FIX[0]),
+        ("reviewed", REVIEWERS[1]),
+        ("qa", QA),
+        ("retro", RETRO),
+    ];
+    let after = [("fixed", FIX[1]), ("reviewed", REVIEWERS[2])];
+    assert_eq!(world.lines()?, ci_rounds_then(&before, &after, &PARKED));
+    assert_eq!(count(&run, "claude --bg retro"), 1, "{}", run.calls);
+    let filed = run
+        .calls
+        .lines()
+        .filter(|line| line.starts_with("gh issue create"))
+        .count();
+    assert_eq!(filed, 1, "{}", run.calls);
+    no_token(&world, &run)
+}
+
+#[test]
+fn loop_issue_parks_after_the_draft_when_ci_fails_after_two_fix_rounds() -> TestResult {
+    let fakes = Fakes {
+        runs: runs("completed", "failure"),
+        ..Fakes::default()
+    };
+    let (world, run) = ci_run("ci-fails", &fakes, None, &[])?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let after = [
+        ("fixed", FIX[0]),
+        ("reviewed", REVIEWERS[1]),
+        ("qa", QAS[1]),
+        ("fixed", FIX[1]),
+        ("reviewed", REVIEWERS[2]),
+        ("qa", QAS[2]),
+    ];
+    assert_eq!(world.lines()?, ci_rounds_then(&BEFORE_CI, &after, &PARKED));
+    let asked = "osti opened the draft pull request #12. CI failed on its last commit after two \
+                 fix rounds. Should the plan change, or should someone take this by hand?";
+    let comment = std::fs::read_to_string(world.dir.join("comment"))?;
+    assert!(comment.starts_with(asked), "{comment}");
+    let record = std::fs::read_to_string(world.record())?;
+    assert!(record.contains(asked), "{record}");
+    let brief = std::fs::read_to_string(world.dir.join("fix-brief-2"))?;
+    for part in ["### Check round 1: CI", "### Check round 2: CI"] {
+        assert!(brief.contains(part), "{part:?} missing from:\n{brief}");
+    }
+    no_token(&world, &run)
 }
 
 #[test]
@@ -2642,6 +3114,12 @@ fn loop_issue_drafts_from_a_note_with_every_line() -> TestResult {
 
 /// A world whose origin is a bare clone of its checkout, taken before the run.
 fn bare_origin(name: &str, fakes: &Fakes) -> Result<World, Box<dyn Error>> {
+    bare_origin_with(name, fakes, "")
+}
+
+/// [`bare_origin`], its git running the shell `first` before each call,
+/// with the real git as `$REAL`.
+fn bare_origin_with(name: &str, fakes: &Fakes, first: &str) -> Result<World, Box<dyn Error>> {
     let world = world(name, fakes, TOML)?;
     let checkout = world.checkout();
     let bare = world.dir.join("origin.git");
@@ -2681,10 +3159,10 @@ fn bare_origin(name: &str, fakes: &Fakes) -> Result<World, Box<dyn Error>> {
     script(
         &world.dir.join("bin/git.sh"),
         &format!(
-            "for a do shift; case \"$a\" in https://github.com/*) a='{}';; esac; \
-             set -- \"$@\" \"$a\"; done\nexec '{}' -c protocol.file.allow=always \"$@\"",
+            "REAL='{}'\n{first}\nfor a do shift; case \"$a\" in https://github.com/*) a='{}';; esac; \
+             set -- \"$@\" \"$a\"; done\nexec \"$REAL\" -c protocol.file.allow=always \"$@\"",
+            real.display(),
             bare.display(),
-            real.display()
         ),
     )?;
     Ok(world)
@@ -3559,7 +4037,12 @@ fn loop_issue_reads_no_stale_hand_over_note_after_a_fix_round() -> TestResult {
         format!("attempt_ended attempt=1 outcome=parked sessions=[{all}]"),
         "run_ended attempts=1".to_owned(),
     ]);
-    parked_with(&world, &run, &ParkCode::NoDraft.question(None), &lines)?;
+    parked_with(
+        &world,
+        &run,
+        &ParkCode::NoDraft.question(None, &DraftAt::None),
+        &lines,
+    )?;
     assert_eq!(count(&run, "claude --bg reviewer"), 1, "{}", run.calls);
     Ok(())
 }
@@ -5114,10 +5597,32 @@ fn record_locked(name: &str, conclusion: &str) -> Result<(World, Run), Box<dyn E
             "chmod a-w \"$D\"/records/*.jsonl\n{}",
             runs("completed", conclusion)
         ),
-        ..two_ready(BOTH_DRAFT)
+        ..two_ready(SEVEN_FIXED_TWICE)
     };
-    ready_run(name, &fakes, TOML)
+    let world = world(name, &fakes, TOML)?;
+    transcript(&world)?;
+    checkers_pass_eight(&world)?;
+    for (session, text) in CI_ROUNDS {
+        said_by(&world, session, text)?;
+    }
+    let run = run_ready(&world, &[])?;
+    Ok((world, run))
 }
+
+/// Issue 7's builder looks twice, then each of its eight later sessions
+/// once: the reviewer, QA, and two CI fix rounds each with both again.
+const SEVEN_FIXED_TWICE: &[&str] = &[
+    "7:issue-7",
+    "7:issue-8",
+    "7:issue-8",
+    "7:issue-8",
+    "7:issue-8",
+    "7:issue-8",
+    "7:issue-8",
+    "7:issue-8",
+    "7:issue-8",
+    "7:issue-8",
+];
 
 #[test]
 fn loop_ends_the_run_when_it_cannot_record_a_pass() -> TestResult {

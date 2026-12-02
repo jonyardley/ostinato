@@ -67,7 +67,7 @@ pub fn cleaned(raw: &str) -> Cleaned {
 
 /// Unicode's format characters (category Cf): soft hyphens, zero-width
 /// characters, bidi overrides and isolates, and tag characters.
-fn is_format(c: char) -> bool {
+pub(crate) fn is_format(c: char) -> bool {
     matches!(
         c,
         '\u{AD}'

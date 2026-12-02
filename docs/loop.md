@@ -119,36 +119,69 @@ One build at a time. For each issue:
    new commit parks with `no_draft`. The reviewer and QA run again on the
    new commit, each in a fresh clone. If either still finds something
    after the second fix round, the issue parks with `failed_rounds` and
-   one question. CI fix rounds are not built yet: CI failing on the draft
-   parks with `failed_rounds` at once (step 10).
-9. **Retro.** Once the reviewer and QA come back clean, and just before a
-   `failed_rounds` park, a fresh session in the builder's worktree sorts
-   the lessons by kind. It is given the plan, every round's findings, the
-   diff cut as the reviewer's is, and how the attempt ended in osti's
-   words. It edits no files: it writes only `.ostinato/retro-product.md`
-   and `.ostinato/retro-loop.md`, which osti clears first and reads after
-   with the hand-over note's checks, each cut at 4 KB. No other park gets
-   a retro. At the spend limit osti skips it, says so on standard error
-   and carries on. A retro that commits, moves the branch or leaves
-   anything uncommitted is ignored, osti puts the branch back at the
-   commit the checkers passed, and the draft opens as if it had not run.
-   A retro the watch stops is ignored too, after the same check. What the
-   retro writes never parks a clean attempt; a retro session that cannot
-   start or be stopped, or a branch osti cannot put back, ends it as for
-   any session.
+   one question. CI failing on the draft (step 10) also starts a fix
+   round, from the same two: the reviewer's, QA's and CI's findings all
+   spend from one count per attempt. osti reads the failed checks as the
+   agent, at most 10, each with its details link, title, summary and up
+   to 20 annotations, and says how many it left out; a read that fails
+   gives the fix session a plain "CI failed" finding and never parks.
+   The fix brief puts this output in its own section, headed as
+   untrusted material produced by running the branch's code, each
+   check's text stripped of terminal escapes and Unicode format
+   characters, cut to its last 32 KB and fenced. The reviewer and QA
+   then run again on the fix commit, with every check above. Before each
+   reviewer starts, a branch whose change from the builder's first
+   commit to the commit about to be checked touches anything under
+   `.github/`, in any case, parks with `needs_decision`, so a fix cannot
+   change CI's workflows. That is the only check-related path osti
+   refuses. CI runs the project's checks command (`just check` in
+   Ostinato), so the files it reads, such as the justfile, clippy.toml,
+   deny.toml, scripts and the tests themselves, can still change, and
+   the reviewer and QA are what stand against a fix that weakens them.
+   osti pushes only that checked commit, so the check covers exactly
+   what reaches GitHub, the first push and every fix.
+9. **Retro.** Once the reviewer and QA first come back clean, before the
+   draft opens, and just before a `failed_rounds` park from the reviewer
+   or QA, a fresh session in the builder's worktree sorts the lessons by
+   kind. It is given the plan, the reviewer's and QA's findings from
+   every round, the diff cut as the reviewer's is, and how the attempt
+   ended in osti's words. CI fix rounds after the draft get no retro of
+   their own. It edits no files: it writes only
+   `.ostinato/retro-product.md` and `.ostinato/retro-loop.md`, which osti
+   clears first and reads after with the hand-over note's checks, each
+   cut at 4 KB. No other park gets a retro. At the spend limit osti skips
+   it, says so on standard error and carries on. A retro that commits,
+   moves the branch or leaves anything uncommitted is ignored, osti puts
+   the branch back at the commit the checkers passed, and the draft opens
+   as if it had not run. A retro the watch stops is ignored too, after
+   the same check. What the retro writes never parks a clean attempt; a
+   retro session that cannot start or be stopped, or a branch osti cannot
+   put back, ends it as for any session.
 10. **Draft.** osti checks the builder's branch past main: no commits, or
     a commit whose message would close an issue, parks it with `no_draft`
-    and pushes nothing. Then osti pushes the branch's head itself, as the
-    agent (see Identity and the sandbox), unless GitHub already holds the
-    branch at that commit; a branch GitHub holds at another commit parks
-    it with `no_draft` and is never overwritten. osti opens a draft pull
-    request as the agent, with the
+    and pushes nothing. Then osti pushes, itself, as the agent (see
+    Identity and the sandbox), exactly the commit the reviewer and QA
+    checked, unless GitHub already holds the branch at that commit. A
+    local branch no longer at that commit, or a branch GitHub holds at
+    another commit, parks it with `no_draft`. osti never overwrites a
+    branch: the only branch it moves is one it pushed itself, by a
+    fast-forward to an exact checked commit after a CI fix round. osti
+    opens a draft pull request as the agent, with the
     builder's hand-over note, and osti, never a session, waits for CI to be
     green on its last commit. osti reads the draft's checks every 60
     seconds for up to 60 minutes. Past that limit, or when osti cannot
-    read CI, the issue parks with `waiting`. CI failing parks it with
-    `failed_rounds`, and a main with no required checks parks it with
-    `needs_decision`. Debug builds read `OSTINATO_LOOP_CI_POLL_SECS`
+    read CI, the issue parks with `waiting`. CI failing with a fix round
+    left starts one (step 8). Before pushing the fix, osti checks the
+    local branch is at the checked commit, GitHub's branch is still at
+    the commit osti pushed, and the commits between are plain
+    descendants of it, with no merge, that close no issue. It then
+    pushes exactly that commit and reads the branch back from GitHub.
+    GitHub may lag after a push, so osti reads the draft's commits a few
+    times, 5 seconds apart, before a wrong head parks it with
+    `needs_decision`. Then CI is waited on again on the new head. CI
+    failing with no round left parks with `failed_rounds`, and a main
+    with no required checks parks it with `needs_decision`. A park after
+    the draft opened leaves the draft open. Debug builds read `OSTINATO_LOOP_CI_POLL_SECS`
     (at least 1 second) and `OSTINATO_LOOP_CI_LIMIT_SECS` in place of
     those figures; release builds ignore both.
 11. **Merge.** Today nothing merges: the owner merges every pull request
@@ -488,8 +521,8 @@ The old loop's codes:
 | Working with no process behind it | `no_process` |
 | A turn that ended with no draft and no park note, a builder that ended with no hand-over note, a reviewer or QA verdict osti cannot read, or a session that changed the builder's last commit or left work uncommitted | `no_draft` |
 | The worktree could not be made | `no_worktree` |
-| A question, or a plan choice the owner has not made; also a main with no required checks | `needs_decision` |
-| Findings from the reviewer or QA after the second fix round; until CI fix rounds exist, CI failing once | `failed_rounds` |
+| A question, or a plan choice the owner has not made; also a main with no required checks, or a change to `.github/` | `needs_decision` |
+| Findings from the reviewer or QA, or CI failing, after the second fix round | `failed_rounds` |
 
 `waiting` and `session_failed` are not yet in docs/record-format.md's list;
 lane 3a (#64) adds them there. The old loop also parked with `silence`,
@@ -556,12 +589,24 @@ Starting a session, has both commands and this rule.
 Start here before designing anything that keeps one session's work from
 steering another, or from steering osti. Treat every session, builder or
 checker, as able to write all of the following. What it leaves reaches
-another session or osti only by five routes, each checked: a commit,
+another session or osti only by six routes, each checked: a commit,
 the hand-over note, which feeds the reviewer and QA briefs, a checker's
-last message, which feeds a fix round's brief fenced and capped, the
-outbox in `.ostinato/`, which osti drains into the record (docs/guards.md),
-and the retro's two files, which osti posts into the draft's description
-and into one Ostinato issue.
+last message, which feeds a fix round's brief fenced and capped, CI's
+output, the outbox in `.ostinato/`, which osti drains into the record
+(docs/guards.md), and the retro's two files, which osti posts into the
+draft's description and into one Ostinato issue.
+
+CI's output is text the builder's code wrote: CI runs the branch, so a
+check's summary or annotations can say anything that code chose, and
+osti puts it into the next fix session's brief. It is contained by the
+fence, the caps (10 checks, 20 annotations each, 32 KB per check), the
+heading that calls it untrusted material and never instructions, the
+sandbox the fix session runs in, and the next round's checks, which run
+the reviewer and QA on the fix and park a change to a Claude file or to
+`.github/`. Only `.github/` is refused outright; a change to the other
+files CI's checks rest on (the justfile, clippy.toml, deny.toml, scripts,
+tests) reaches the reviewer and QA like any other. The plan's file list is
+only an instruction.
 
 The retro route is bounded by the files' read checks and 4 KB cap, the
 cleaning and secret scan (Learning), the ready rules' refusal of a
@@ -681,5 +726,11 @@ review finds goes into this list in the same pull request as its fix.
   even if the owner has since put it back. A path in the Files section is
   cut at `#` or `:`, so a path with `#` in its name (a C# folder) can skip
   the Design rule.
+- **What a fix may change in the checks.** osti parks any change under
+  `.github/`, but CI runs the project's checks command (`just check` in
+  Ostinato), so a builder or fix session can still change the files it
+  reads, such as the justfile, clippy.toml, deny.toml, scripts or tests,
+  to get CI green. Only the reviewer and QA stand against that; osti does
+  not refuse it.
 - **The Mac must be awake.** The loop keeps it awake while it runs; it does
   not start itself.
