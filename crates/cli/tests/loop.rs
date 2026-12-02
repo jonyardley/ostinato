@@ -5421,11 +5421,13 @@ fn loop_ends_the_run_at_the_usage_limit_and_leaves_the_issue_ready() -> TestResu
             format!(
                 "Claude's usage limit stopped the session, so osti stopped the run and left the \
                  issue ready. It resets at {resets}. Should the loop run again once the limit \
-                 resets?\n\nBefore the next run, remove the worktree \
-                 `.claude/worktrees/handwritten-daily-notes-7` in the checkout and the branch \
-                 `loop/7`, there and on GitHub, or the next run cannot start."
+                 resets?"
             )
         );
+        assert!(!worktree_of(&world, 7).exists(), "{}", run.stderr);
+        assert!(!has_branch(&world.checkout()), "{}", run.stderr);
+        let removed = "removed the worktree";
+        assert!(run.stderr.contains(removed), "{}", run.stderr);
     }
     Ok(())
 }

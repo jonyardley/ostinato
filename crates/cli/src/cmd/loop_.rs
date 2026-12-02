@@ -2904,7 +2904,12 @@ impl ParkIn<'_> {
             (Some(pr), _) => left(Opened::Draft(pr)),
             (None, _) => left(opened),
         };
-        let question = format!("{asked}\n\n{left}");
+        // A fresh start needs no worktree or branch; an open draft keeps both for its review.
+        let cleared = (code.keeps_ready() && open.is_none()).then(|| unmake_all(self.worktree));
+        let question = match &cleared {
+            Some((true, _)) => asked,
+            _ => format!("{asked}\n\n{left}"),
+        };
         let untold = self.tell(label, &question);
         if !untold.reached {
             for line in &mut lines {
@@ -2919,6 +2924,8 @@ impl ParkIn<'_> {
         }
         let mut said = if code == ParkCode::NoWorktree {
             format!("{} parked with {}", log.item, code.as_str())
+        } else if let Some((_, removed)) = cleared {
+            format!("{} parked with {}; {removed}", log.item, code.as_str())
         } else {
             format!(
                 "{} parked with {}; the worktree {} and the branch {} are left for the owner to read",
@@ -3631,6 +3638,11 @@ fn is_login(name: &str) -> bool {
 /// Removes the worktree and its branch after a later step stopped, and
 /// says what was removed or what is left.
 fn unmake(worktree: &Worktree) -> String {
+    unmake_all(worktree).1
+}
+
+/// [`unmake`], first saying whether both the worktree and the branch went.
+fn unmake_all(worktree: &Worktree) -> (bool, String) {
     let path = worktree.path.display();
     let branch = &worktree.branch;
     let folder = checked(
@@ -3649,7 +3661,7 @@ fn unmake(worktree: &Worktree) -> String {
         git_in(&worktree.checkout, &["branch", "-D", branch]),
         "git branch -D",
     );
-    match (folder, deleted) {
+    let said = match (&folder, &deleted) {
         (Ok(_), Ok(_)) => format!("removed the worktree {path} and the branch {branch}"),
         (Err(why), Ok(_)) => {
             format!("removed the branch {branch}, but the worktree {path} is left: {why}")
@@ -3660,7 +3672,8 @@ fn unmake(worktree: &Worktree) -> String {
         (Err(one), Err(two)) => {
             format!("the worktree {path} and the branch {branch} are left: {one}; {two}")
         }
-    }
+    };
+    (folder.is_ok() && deleted.is_ok(), said)
 }
 
 /// The file osti leaves in a checker's clone's git folder, so a leftover

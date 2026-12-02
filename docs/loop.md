@@ -510,8 +510,10 @@ What osti does at each limit today:
   ends the run with `stopped=usage_limit`; the attempt ends `capped`. The
   issue keeps its ready label and gets no needs-owner label, and its one
   comment says when the limit resets, in UTC, when Claude Code said so.
-  As after a signal, the worktree and the branch stay, and the comment
-  says to remove them before the next run. A limit that stops the retro
+  osti removes the attempt's worktree and branch, as it does when a
+  later step of starting fails, so the next run starts the issue fresh;
+  only when a draft is already open does it leave both, and the comment
+  says what to remove. A limit that stops the retro
   is ignored like any retro park, so the run ends at the next session.
 
 A run writes `run_started` once its first issue passes the ready rules,
