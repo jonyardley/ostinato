@@ -592,7 +592,9 @@ impl ParkIn<'_> {
                 let found = &mut rounds.found;
                 found.push((rounds.used + 1, checker.into(), text.clone()));
                 let end = "parked: findings remained after two fix rounds";
-                self.retro((found, end), watch, checking, cut, spent)?;
+                if self.draft.get().is_none() {
+                    self.retro((found, end), watch, checking, cut, spent)?;
+                }
                 let parked = findings_question(checker, &text, &self.at());
                 let why = format!(
                     "{} still found something after two fix rounds",
@@ -1067,8 +1069,8 @@ impl ParkIn<'_> {
                     sessions,
                     priced,
                     format!(
-                        "#{issue}'s {role} finished with a hand-over note, but osti opened no \
-                         draft; {left}"
+                        "#{issue}'s {role} finished with a hand-over note, but osti {}; {left}",
+                        self.at().left()
                     ),
                 ),
                 Err(err) => {
@@ -1301,7 +1303,8 @@ impl ParkIn<'_> {
         }
         if !ran.stopped.is_empty() {
             let why = format!(
-                "#{issue}'s retro ended, but osti opened no draft{}",
+                "#{issue}'s retro ended, but osti {}{}",
+                self.at().left(),
                 ran.stopped
             );
             return Err(self.ended(Outcome::Failed, sessions, priced, why));
@@ -1616,7 +1619,10 @@ impl ParkIn<'_> {
                 Err(format!("{said}{}", ran.stopped))
             }
             Watched::Finished if !ran.stopped.is_empty() => {
-                let why = format!("#{issue}'s {name} finished, but osti opened no draft; {left}");
+                let why = format!(
+                    "#{issue}'s {name} finished, but osti {}; {left}",
+                    self.at().left()
+                );
                 Err(self.ended(Outcome::Failed, sessions, priced, why))
             }
             Watched::Finished => self.verdict(checker, &ran.own, watch.dirs, (head, done), spent),

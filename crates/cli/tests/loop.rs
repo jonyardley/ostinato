@@ -2861,6 +2861,39 @@ fn loop_issue_parks_ci_failing_after_a_review_round_and_a_ci_round() -> TestResu
 }
 
 #[test]
+fn loop_issue_runs_no_second_retro_when_a_ci_round_s_review_parks_after_the_draft() -> TestResult {
+    let fakes = Fakes {
+        runs: runs("completed", "failure"),
+        retro: lesson("loop", "LOOP-LESSON"),
+        ..Fakes::default()
+    };
+    let said = [
+        (REVIEWER, "src/a.rs:3 drops the error"),
+        (REVIEWERS[2], "src/a.rs:9 still drops the error"),
+    ];
+    let (world, run) = ci_run("ci-no-second-retro", &fakes, None, &said)?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let before = [
+        ("built", SESSION),
+        ("reviewed", REVIEWER),
+        ("fixed", FIX[0]),
+        ("reviewed", REVIEWERS[1]),
+        ("qa", QA),
+        ("retro", RETRO),
+    ];
+    let after = [("fixed", FIX[1]), ("reviewed", REVIEWERS[2])];
+    assert_eq!(world.lines()?, ci_rounds_then(&before, &after, &PARKED));
+    assert_eq!(count(&run, "claude --bg retro"), 1, "{}", run.calls);
+    let filed = run
+        .calls
+        .lines()
+        .filter(|line| line.starts_with("gh issue create"))
+        .count();
+    assert_eq!(filed, 1, "{}", run.calls);
+    no_token(&world, &run)
+}
+
+#[test]
 fn loop_issue_parks_after_the_draft_when_ci_fails_after_two_fix_rounds() -> TestResult {
     let fakes = Fakes {
         runs: runs("completed", "failure"),
