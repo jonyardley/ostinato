@@ -1,5 +1,6 @@
-//! `gh api` calls an Ostinato session may send. Reads (GET) go anywhere.
-//! Writes go only to a short list of endpoints that cannot merge, mark
+//! `gh api` calls an Ostinato session may send. Reads (GET) with no header go
+//! anywhere; a header may override the method, so a call with one counts
+//! as a write. Writes go only to a short list of endpoints that cannot merge, mark
 //! ready or move a branch: issues and their comments and labels, pull
 //! request comments, and a pull request's title or body. GraphQL may read
 //! but not mutate.
@@ -37,7 +38,7 @@ pub fn check(args: &[Word]) -> Option<String> {
     if path.last().is_some_and(|last| last == "graphql") {
         return graphql(&call, args);
     }
-    if !call.writes() {
+    if !call.writes() && !call.header {
         return None;
     }
     let segments: Vec<&str> = path.iter().map(String::as_str).collect();
@@ -210,7 +211,7 @@ fn percent_decode(text: &str) -> String {
 /// ready label").
 pub fn adds_label(args: &[Word], labels: &[String]) -> Option<String> {
     let call = ApiCall::read(args);
-    if !call.writes() {
+    if !call.writes() && !call.header {
         return None;
     }
     let path = normalise(&call.endpoint);

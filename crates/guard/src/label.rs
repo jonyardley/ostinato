@@ -156,7 +156,21 @@ fn removes(group: &str, sub: Option<&str>, args: &[Word]) -> Option<String> {
         ("api", _) => crate::api::removes_label(args),
         ("label", Some(sub)) if sub != "list" => refusal(&format!("gh label {sub}")),
         ("issue" | "pr", _) => {
-            let mut value_next = false;
+            if sub == Some("edit")
+                && let Some(word) = args.iter().find(|w| w.dynamic)
+            {
+                return Some(format!(
+                    "the word {} of gh {group} edit is computed (a variable, a \
+                     substitution or a pattern), so the guard cannot tell \
+                     whether it removes a label. Write it out, or pass text by \
+                     file with --body-file.",
+                    if word.text.is_empty() {
+                        "(a computed word)"
+                    } else {
+                        word.text.as_str()
+                    }
+                ));
+            }
             for word in args {
                 let text = word.text.as_str();
                 if text == "--" && !word.dynamic {
@@ -165,40 +179,6 @@ fn removes(group: &str, sub: Option<&str>, args: &[Word]) -> Option<String> {
                 if text == "--remove-label" || text.starts_with("--remove-label=") {
                     return refusal(&format!("gh {group} --remove-label"));
                 }
-                let value = std::mem::take(&mut value_next);
-                if sub == Some("edit") && word.split {
-                    return Some(format!(
-                        "the word {} of gh {group} edit is computed or a \
-                         pattern outside double quotes, so the shell may split \
-                         it into a --remove-label flag. Put it in double quotes.",
-                        if text.is_empty() {
-                            "(a computed word)"
-                        } else {
-                            text
-                        }
-                    ));
-                }
-                if sub != Some("edit") || !word.dynamic || value {
-                    value_next = !value
-                        && !word.dynamic
-                        && (VALUE_LONG.contains(&text)
-                            || text == "--add-label"
-                            || matches!(text.strip_prefix('-'), Some(c) if c.len() == 1 && "bBFmRt".contains(c)));
-                    continue;
-                }
-                if text.starts_with("--") && text.contains('=') && !word.name_built() {
-                    continue;
-                }
-                return Some(format!(
-                    "the word {} of gh {group} edit is built from a variable \
-                     or a substitution, so the guard cannot tell whether it \
-                     removes a label. Write it out.",
-                    if text.is_empty() {
-                        "(a computed word)"
-                    } else {
-                        text
-                    }
-                ));
             }
             None
         }

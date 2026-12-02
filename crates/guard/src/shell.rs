@@ -241,6 +241,34 @@ impl<'a> Reader<'a> {
         self.src.get(self.i + ahead).copied()
     }
 
+    /// How many of zsh's `=`, `^`, `~` and `+` flags follow the `$` at the
+    /// reader's place.
+    fn zsh_flags(&self) -> usize {
+        self.src.get(self.i + 1..).map_or(0, |rest| {
+            rest.iter()
+                .take_while(|c| matches!(c, '=' | '^' | '~' | '+'))
+                .count()
+        })
+    }
+
+    /// Reads a `$` followed by a run of zsh flags and a name, as in `$^=x`.
+    fn zsh_flagged(&mut self, word: &mut Word, quoted: bool) -> Result<(), Syntax> {
+        let flags = self.zsh_flags();
+        let pattern = (1..=flags).any(|at| self.peek(at) == Some('~'));
+        if pattern && !quoted {
+            return Err(Syntax::new(
+                "zsh's $~x, which runs the variable's value as a pattern whose \
+                 glob qualifiers can run code. Write the pattern out instead",
+            ));
+        }
+        word.mark_dynamic();
+        self.i += 1 + flags;
+        while self.peek(0).is_some_and(is_name_char) {
+            self.i += 1;
+        }
+        Ok(())
+    }
+
     fn starts_with(&self, text: &str) -> bool {
         text.chars()
             .enumerate()
@@ -603,14 +631,12 @@ impl<'a> Reader<'a> {
             }
             '$' => self.dollar(parsed, word, false)?,
             '`' => {
-                word.split = true;
                 self.backtick(parsed, word)?;
             }
             _ => {
                 if matches!(c, '*' | '?') || (c == '=' && word.text.is_empty()) {
                     // A pattern, or zsh's =cmd, which expands to a path.
                     word.mark_dynamic();
-                    word.split = true;
                 }
                 if c == '[' {
                     word.bracket = true;
@@ -667,7 +693,6 @@ impl<'a> Reader<'a> {
         match self.peek(1) {
             Some('(') => {
                 word.mark_dynamic();
-                word.split |= !quoted;
                 if self.peek(2) == Some('(')
                     && let Some(end) = self.arith_end(self.i + 3)?
                 {
@@ -683,7 +708,6 @@ impl<'a> Reader<'a> {
                 // ${x:-$(cmd)}, is read like any other, so its commands are
                 // checked too.
                 word.mark_dynamic();
-                word.split |= !quoted;
                 self.i += 2;
                 if self.runs_value() {
                     return Err(Syntax::new(
@@ -744,19 +768,15 @@ impl<'a> Reader<'a> {
                 "zsh's $~x, which runs the variable's value as a pattern whose \
                  glob qualifiers can run code. Write the pattern out instead",
             )),
-            // zsh's $=x splits the value, $^x spreads it, $+x tests it.
-            Some('=' | '^' | '+') if self.peek(2).is_some_and(is_name_char) => {
-                word.mark_dynamic();
-                word.split |= !quoted;
-                self.i += 2;
-                while self.peek(0).is_some_and(is_name_char) {
-                    self.i += 1;
-                }
-                Ok(())
+            // zsh's $=x splits the value, $^x spreads it, $+x tests it, and
+            // the flags combine, as in $^=x.
+            Some('=' | '^' | '~' | '+')
+                if self.peek(1 + self.zsh_flags()).is_some_and(is_name_char) =>
+            {
+                self.zsh_flagged(word, quoted)
             }
             Some(next) if is_name_char(next) || "@*#?$!-".contains(next) => {
                 word.mark_dynamic();
-                word.split |= !quoted;
                 self.i += 2;
                 if is_name_char(next) && !next.is_ascii_digit() {
                     while self.peek(0).is_some_and(is_name_char) {
@@ -988,14 +1008,12 @@ fn has_brace_list(text: &str) -> bool {
 fn end_word(cmd: &mut Simple, word: &mut Option<Word>) {
     if let Some(mut done) = word.take() {
         if has_brace_list(&done.unquoted) {
-            done.split = true;
             done.dynamic = true;
             done.dynamic_from = Some(0);
         }
         // `[` and `[[` are the test commands; a `[` anywhere else may be a
         // pattern.
         if done.bracket && !matches!(done.unquoted.as_str(), "[" | "[[") {
-            done.split = true;
             done.dynamic = true;
             done.dynamic_from = Some(0);
         }
@@ -1042,6 +1060,18 @@ mod tests {
                 vec!["i"]
             ]
         );
+    }
+
+    #[test]
+    fn a_run_of_zsh_flags_reads_as_computed() {
+        for command in ["x $^=B", "x $=^B", "x \"$^=B\"", "x $+^=B"] {
+            let parsed = parse(command).unwrap();
+            let word = &parsed.commands[0].words[1];
+            assert!(word.dynamic, "{command}");
+            assert_eq!(word.text, "", "{command}");
+        }
+        assert!(parse("x $^~B").is_err());
+        assert!(parse("x \"$^~B\"").unwrap().commands[0].words[1].dynamic);
     }
 
     #[test]

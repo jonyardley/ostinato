@@ -242,8 +242,9 @@ Marking ready, merging and pushing to a default branch:
   auto-merge, the risk check work (#75) turns it on by its own route,
   never with the agent's token.
 - `gh api` writes, except to a short allow list. Reads (GET, the default
-  with no fields) go anywhere. A write (any method but GET, or fields or
-  `--input` with no method) may go only to an issue (create or edit), an
+  with no fields and no header) go anywhere. A write (any method but GET,
+  fields or `--input` with no method, or any `-H`, which could override
+  the method) may go only to an issue (create or edit), an
   issue's comments, labels or reactions, a pull request's review comments
   and replies, or a pull request itself when it sets only `title` or
   `body` with `-f` or `-F`. Everything else is refused: merging
@@ -815,21 +816,25 @@ and whatever the marker says:
   with a `labels` field. POST to `issues/<n>/labels` only adds, so it is
   left to the ready label rules.
 
-It fails closed: a computed word in `gh issue edit` or `gh pr edit`
-other than a flag's value (`gh issue edit "$N"`, `-b"$B"`), and on those
-endpoints a computed method, `--input`, `-H` whatever the method, `{}`
-or a computed field, are refused too. A word read as a flag's value
-never makes the next word a value, so `--title --body "$X"` still checks
-`"$X"`. In `gh issue edit` and `gh pr edit` any computed part or pattern
-outside double quotes is refused, even as a flag's value: bash splits
-`$B` and `$(cat f)`, zsh splits `${=B}`, `$=B` and `${(z)B}`, and both
-glob `~/x*`, so any of them could become a `--remove-label` flag. Quote
-it (`--body "$B"`). gh with any word holding "label" makes a line
+It fails closed. `gh issue edit` and `gh pr edit` refuse any computed
+word or pattern, quoted or not, flag or value: `"$@"`, `"${A[@]}"`,
+zsh's `"$A[@]"`, `"${(@f)B}"`, `$=B` and `$^=B` can each expand to
+several words, one of them a `--remove-label` flag, and each new spelling
+found was another way round a parser. Pass text by file (`--body-file`).
+On the issue endpoints above, a computed method, `--input`, `-H`
+whatever the method, `{}` or a computed field are refused too. Any
+`gh api` call with `-H` or `--header` counts as a write, since a header
+such as `X-HTTP-Method-Override: DELETE` can turn a GET into one, so
+`gh api -H 'X-HTTP-Method-Override: DELETE' repos/o/r/labels/x` meets the
+write allowlist and is refused. The reader takes any run of zsh's `=`,
+`^`, `~` and `+` flags after `$` as computed. gh with any word holding "label" makes a line
 strict, as ready or merge does, so these are refused as well: `timeout 5
 gh issue list --label bug`, `bash -c 'gh issue list --label bug'`, and
 `gh pr create --label bug --body "$(cat f)"`. Run them directly and pass
 long text by file. Over-refusals: `gh label ls` (only `list` is known to
-read), and `gh api -H 'Accept: application/json'` on an issue's labels.
+read), `gh api -H 'Accept: application/json'` on an issue's labels or on
+any path outside the write allowlist, and every computed word in
+`gh issue edit` or `gh pr edit`, `--body "$B"` included.
 Repository label writes and GraphQL label mutations need nothing here:
 the write allowlist and the mutation rule refuse them already. Inherited
 limits: curl and other HTTP clients, scripts, workflows or bots, gh

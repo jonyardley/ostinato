@@ -4085,7 +4085,7 @@ fn a_ready_label_with_a_control_character_is_refused() -> TestResult {
     Ok(())
 }
 
-const REMOVAL_REFUSED: [&str; 37] = [
+const REMOVAL_REFUSED: [&str; 47] = [
     "gh issue edit 44 --remove-label needs-owner",
     "gh pr edit 3 --remove-label=x",
     "gh issue edit 44 --add-label bug --remove-label x --remove-label=",
@@ -4117,6 +4117,16 @@ const REMOVAL_REFUSED: [&str; 37] = [
     "gh issue edit 44 --title=$(cat f)",
     "gh issue edit 44 --title ~/x*",
     "gh pr edit 3 --body $B",
+    "set -- x --remove-label n; gh issue edit 44 --title \"$@\"",
+    "gh issue edit 44 --title \"${A[@]}\"",
+    "gh issue edit 44 --title \"$A[@]\"",
+    "gh issue edit 44 --title \"${(@s: :)B}\"",
+    "gh issue edit 44 --title \"${(@f)B}\"",
+    "gh issue edit 44 --title $^=B",
+    "gh issue edit 44 --title $=^B",
+    "gh issue edit 44 --body \"$B\"",
+    "gh api -H 'X-HTTP-Method-Override: DELETE' repos/o/r/labels/needs-owner",
+    "gh api -H 'X-HTTP-Method-Override: PATCH' repos/o/r/labels/x -f new_name=y",
     "gh api -X GET -H 'X-HTTP-Method-Override: PATCH' repos/o/r/issues/44 -f 'labels[]=bug'",
     "gh api --header 'X-HTTP-Method-Override: PATCH' repos/o/r/issues/44",
     "gh api -X DELETE repos/o/r/labels/x",
@@ -4130,10 +4140,12 @@ const REMOVAL_REFUSED_IN_SESSION: [&str; 2] = [
     "gh api graphql -f query='mutation { updateLabel(input: {id: \"L\", name: \"x\"}) { clientMutationId } }'",
 ];
 
-const REMOVAL_ALLOWED: [&str; 6] = [
+const REMOVAL_ALLOWED: [&str; 8] = [
     "gh label list",
     "gh issue edit 44 --add-label bug",
-    "gh issue edit 44 --body \"$B\"",
+    "gh issue edit 44 --body-file f",
+    "gh issue edit 44 --title 'plain'",
+    "gh api repos/o/r/labels",
     "gh api repos/o/r/issues/44/labels",
     "gh api -X PATCH repos/o/r/issues/44 -f \"body=$B\"",
     "gh issue list --label bug",
