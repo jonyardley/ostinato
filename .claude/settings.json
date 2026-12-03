@@ -14,5 +14,23 @@
         ]
       }
     ]
-  }
+  },
+  "allowedMcpServers": [
+    {
+      "serverCommand": [
+        "npx",
+        "-y",
+        "@playwright/mcp@latest"
+      ]
+    },
+    {
+      "serverUrl": "https://api.anthropic.com/v1/pages/mcp"
+    },
+    {
+      "serverUrl": "https://mcp.notion.com/mcp"
+    },
+    {
+      "serverUrl": "https://mcp.granola.ai/mcp"
+    }
+  ]
 }
